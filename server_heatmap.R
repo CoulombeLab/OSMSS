@@ -979,6 +979,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
       .n_partial_na_rows      <- 0L
       bg <- rv$lf_batch_groups
       if (isTRUE(rv$lf_batch_corrected) && !is.null(bg) && length(bg) >= 2) {
+        if (notify_missing_pkgs("limma", "Heatmap batch correction")) return()
         require_pkg("limma")
         cn_mat <- colnames(mat)   # post-relabel: SUBJECT values
 

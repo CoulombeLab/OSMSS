@@ -375,6 +375,11 @@ server_gsea <- function(input, output, session, rv, logger) {
     }
 
     # --- Load dependencies ---
+    if (notify_missing_pkgs(c("msigdbr", "clusterProfiler",
+                              if (mode != "ranked") "limma"), "GSEA")) {
+      removeNotification("gsea_progress")
+      return()
+    }
     require_pkg("msigdbr")
     require_pkg("clusterProfiler")
 

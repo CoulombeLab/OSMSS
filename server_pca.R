@@ -682,6 +682,7 @@ server_pca <- function(input, output, session, rv, logger) {
       batch_applied <- FALSE
       bg <- rv$lf_batch_groups
       if (isTRUE(rv$lf_batch_corrected) && !is.null(bg) && length(bg) >= 2) {
+        if (notify_missing_pkgs("limma", "PCA batch correction")) return()
         require_pkg("limma")
         cn_clean <- colnames(mat_clean)
 

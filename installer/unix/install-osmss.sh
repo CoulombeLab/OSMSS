@@ -2,7 +2,7 @@
 # OSMSS installer for macOS and Linux (terminal wizard; works with the bash 3.2 that ships with macOS).
 # Started by "Install OSMSS (macOS).command" or "Install OSMSS (Linux).sh" in the OSMSS folder.
 #
-# Steps: install folder -> R check (and, on Linux, build tools) -> SAINTexpress (optional)
+# Steps: install folder -> R check and build tools (Linux packages / macOS Command Line Tools) -> SAINTexpress (optional)
 #        -> The Kinase Library (optional) -> copy files, build SAINTexpress, install R packages
 #        -> launcher and desktop shortcut.
 # This script downloads nothing itself: R installs packages from CRAN/Bioconductor, and the user
@@ -193,6 +193,27 @@ check_linux_build_tools() {
     $cmd || warn "The command did not finish; R packages that need these libraries may fail to install."
   else
     warn "Skipped. Some R packages may fail to install; the summary at the end will list them."
+  fi
+}
+
+# macOS: Apple's Command Line Tools (compiler, make). R usually downloads ready-made
+# packages on a Mac, but builds from source when none exists yet for this R version
+# (common for Bioconductor packages soon after an R release). Without these tools
+# such a build fails, e.g. a dependency of clusterProfiler, and GSEA is unavailable.
+check_mac_build_tools() {
+  [ "$OS" = "Darwin" ] || return 0
+  step "Build tools for R packages (macOS)"
+  if xcode-select -p >/dev/null 2>&1; then ok "Apple's Command Line Tools are installed."; return 0; fi
+  warn "Apple's Command Line Tools are not installed."
+  say "Some R packages may need to be compiled on this Mac, which needs these tools (free, from Apple)."
+  if ask_yn "Install them now?" y; then
+    xcode-select --install >/dev/null 2>&1 || true
+    printf 'Finish the Command Line Tools installation in the window that opened, then press Enter. '; read -r _
+    if xcode-select -p >/dev/null 2>&1; then ok "Apple's Command Line Tools are installed."
+    else warn "The Command Line Tools are still not installed. Some R packages may fail to install; the summary at the end will list them."; fi
+  else
+    warn "Skipped. Some R packages may fail to install; the summary at the end will list them."
+    say "  You can install the tools later in Terminal with:  xcode-select --install"
   fi
 }
 
@@ -582,6 +603,7 @@ done
 
 check_r
 check_linux_build_tools
+check_mac_build_tools
 choose_saint
 choose_tkl
 choose_psp
