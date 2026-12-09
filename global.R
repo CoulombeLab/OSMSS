@@ -308,6 +308,32 @@ require_pkg <- function(pkg) {
   }
 }
 
+# Helper: guard for Shiny event handlers, called before require_pkg().
+# An uncaught stop() inside an observer ends the whole session, so handlers ask
+# here first: returns TRUE, after showing an error notification that names the
+# packages and the install command, when any of `pkgs` cannot be loaded. The
+# caller then return()s. requireNamespace() (not .pkg_installed) so a package
+# whose own dependencies are missing also counts as missing.
+notify_missing_pkgs <- function(pkgs, feature) {
+  missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+  if (length(missing) == 0L) return(FALSE)
+  cmd <- paste0("BiocManager::install(c(",
+                paste0("\"", missing, "\"", collapse = ", "), "))")
+  message(">>> SYSTEM: ", feature, " needs missing package(s): ",
+          paste(missing, collapse = ", "), ". Install: ", cmd)
+  showNotification(
+    tags$div(
+      tags$strong(paste0(feature, " cannot run: missing R package(s) ",
+                         paste(missing, collapse = ", "), ".")),
+      tags$br(),
+      "Install them in R, then restart OSMSS:", tags$br(),
+      tags$code(cmd)
+    ),
+    type = "error", duration = NULL
+  )
+  TRUE
+}
+
 # === RELATIVE PATH CONFIGURATION =============================================
 DATA_DIR  <- "data"
 CACHE_DIR <- "cache"
