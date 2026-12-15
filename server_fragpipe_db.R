@@ -1083,7 +1083,7 @@ server_fragpipe_db <- function(input, output, session, rv, logger) {
                        else data.frame(), fdb_path, na = "")
       write.csv(if (!is.null(rv$fpdb_experiment_db)) rv$fpdb_experiment_db
                 else data.frame(), edb_path, row.names = FALSE)
-      zip(file, c(fdb_path, edb_path), flags = "-j")
+      osmss_zip(file, c(fdb_path, edb_path))
     },
     contentType = "application/zip"
   )

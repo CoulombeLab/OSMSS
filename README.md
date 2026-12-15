@@ -183,7 +183,7 @@ Export the files below from your search software. The wizard detects the file ty
 | | DIA-NN / FragPipe-DIA | `report.pg_matrix.tsv` (tick "Generate matrices" / `--matrices` in DIA-NN 1.x) |
 | TMT (single or multi-plex) | Proteome Discoverer | Nested protein/peptide export (CSV), one per plex |
 | | Other software | Flat peptide table with one reporter-intensity column per channel |
-| Phospho, DIA | Spectronaut | Phospho (Site) Pivot Report, made with **`OSMSS_PTM.rs`**, plus a global protein pivot made with **`OSMSS_Global.rs`** |
+| Phospho, DIA | Spectronaut | Precursor-level phospho report, made with **`OSMSS_PTM.rs`**, plus a global protein pivot made with **`OSMSS_Global.rs`** |
 | Phospho, TMT | Proteome Discoverer | Phospho-enriched and global exports for each plex |
 | No replicates (N=1) | Proteome Discoverer | CSV with individual `Abundance` columns |
 | FragPipe PTM database | FragPipe | `psm.tsv` and `peptide.tsv` |
@@ -204,14 +204,14 @@ Spectronaut's long-format reports can exceed the 1 GB upload limit. Two report s
 | File | Use it for |
 |---|---|
 | `OSMSS_Global.rs` | Protein-group pivot (`PG.Quantity` per run) for the DIA route, and the global file of the phospho DIA route |
-| `OSMSS_PTM.rs` | Site-level phospho pivot (`PTM.Quantity` per run) for the phospho DIA route |
+| `OSMSS_PTM.rs` | Precursor-level phospho report (`EG.TotalQuantity` and the `EG.PTM...` columns per run) for the phospho DIA route |
 
 **To import a scheme:**
 1. In Spectronaut, open the **Report** perspective.
 2. Import the `.rs` file as a report scheme.
 3. Select it and export the report for your experiment.
 
-The schemes were created with **Spectronaut 20.5**. Other Spectronaut versions may rename report columns; if OSMSS rejects a report, check that the `PG.Quantity` / `PTM.Quantity` columns and the identifier columns listed in the upload wizard are present.
+The schemes were created with **Spectronaut 20.5**. Other Spectronaut versions may rename report columns; if OSMSS rejects a report, check that the `PG.Quantity` / `EG.TotalQuantity` columns and the identifier columns listed in the upload wizard are present.
 
 ---
 

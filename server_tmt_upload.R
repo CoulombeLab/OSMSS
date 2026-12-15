@@ -282,7 +282,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # ── Flat peptide branch ──
     if (isTRUE(input$tmt_upload_input_format == "flat_peptide")) {
       tmt_upl_rv$flat_dfs <- lapply(seq_len(n), function(i)
-        readr::read_csv(file_info$datapath[i],
+        readr::read_delim(file_info$datapath[i],
+                        delim = if (grepl("\\.tsv$", file_info$name[i], ignore.case = TRUE)) "\t" else ",",
                         col_types = readr::cols(.default = "c"),
                         show_col_types = FALSE)
       )
@@ -1289,7 +1290,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
       saveRDS(preview, preview_path)
-      utils::zip(zipfile = file, files = c(rds_path, preview_path), flags = "-j")
+      osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
       logger("TMT Upload: Summarization exported to ZIP")
     }
