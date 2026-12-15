@@ -15133,6 +15133,18 @@ count_bundle_features <- function(bundle) {
   }, error = function(e) NA_integer_)
 }
 
+# Zips the files of an export. utils::zip() needs a zip program, which Windows does not
+# have (Rtools adds one); without it no file was written and the download showed
+# "404 Not found". Windows' own tar.exe can write .zip files.
+osmss_zip <- function(zipfile, files) {
+  if (.Platform$OS.type != "windows" || nzchar(Sys.which("zip")) || nzchar(Sys.getenv("R_ZIPCMD")))
+    return(utils::zip(zipfile, files, flags = "-j"))
+  tmp <- tempfile(fileext = ".zip")   # tar picks the format from the file ending
+  system2(file.path(Sys.getenv("SystemRoot"), "System32", "tar.exe"),
+          c("-a", "-c", "-f", shQuote(tmp), "-C", shQuote(dirname(files[1])), shQuote(basename(files))))
+  invisible(file.copy(tmp, zipfile, overwrite = TRUE))
+}
+
 # ---------------------------------------------------------------------------
 # save_prerun_preview()
 # Writes a lightweight .preview.rds sidecar to PRERUN_CACHE_DIR (server-side

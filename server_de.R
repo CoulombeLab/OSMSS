@@ -702,7 +702,7 @@ server_de <- function(input, output, session, rv, logger) {
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
       saveRDS(preview, preview_path)
-      utils::zip(zipfile = file, files = c(rds_path, preview_path), flags = "-j")
+      osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
       logger("DE: Summarization exported")
     }
@@ -2872,7 +2872,7 @@ observeEvent(input$prerun_bait_confirm, {
                   else if (identical(de_rv$analysis_mode, "saint"))  "SAINTexpress"
                   else if (identical(de_rv$analysis_mode, "welch"))  "Peptide-Level Background Z-Test (Iterative 3\u03c3 Clipping)"
                   else if (is_lod_vol) "Perseus LOD + Permutation FDR"
-                  else "Proteome Discoverer"
+                  else "limma"
 
     y_axis_title <- if (identical(de_rv$analysis_mode, "saint"))
       "\u2212log\u2081\u2080 (BFDR)"
@@ -3124,7 +3124,7 @@ observeEvent(input$prerun_bait_confirm, {
       n_capped <- sum(df$IsCapped, na.rm = TRUE)
 
       mode_label <- if (identical(mode, "imputation")) "Imputation + limma"
-                    else "Proteome Discoverer"
+                    else "limma"
       cat(paste0("Differential Expression (", mode_label, ")\n"))
       cat(paste0("Total proteins: ", nrow(df), "\n"))
       cat(paste0("  Capped/sentinel: ", n_capped, "\n"))

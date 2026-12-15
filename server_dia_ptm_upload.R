@@ -1390,7 +1390,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
       saveRDS(preview, preview_path)
-      utils::zip(zipfile = file, files = c(rds_path, preview_path), flags = "-j")
+      osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
       logger("[DIA PTM] Summarization exported to ZIP")
     }
