@@ -263,7 +263,7 @@ OSMSS scores affinity-purification data with **SAINTexpress 3.6.3** (intensity m
 |---|---|
 | Windows | Copy `Precompiled_binaries/Windows64/SAINTexpress-int.exe` into `bin/` |
 | Linux | Copy `Precompiled_binaries/Linux64/SAINTexpress-int` into `bin/`, then make it executable (see below). Alternatively, run `make -j` in the folder, which builds the binaries into `bin/`. |
-| macOS | No precompiled binary is provided upstream. Compile from source by running `make -j` in the folder (needs the Xcode command-line tools); the binaries are written to `bin/`. Compiling on macOS has not been tested by the OSMSS authors. Do **not** copy the Linux binary, as it will not run on macOS. |
+| macOS | No precompiled binary is provided upstream. Easiest: run the OSMSS installer again and point it to the download; it compiles SAINTexpress (needs the Xcode command-line tools). A plain `make -j` in the folder fails with recent command-line tools (clang 17 and later), because the bundled Boost cannot build its build tool; the installer then builds the one Boost library SAINTexpress needs directly. Tested on Apple silicon with clang 21. Do **not** copy the Linux binary, as it will not run on macOS. |
 
 Make the binary executable on Linux:
 

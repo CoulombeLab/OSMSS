@@ -53,6 +53,15 @@ if (length(missing) > 0 && is_installed("BiocManager")) {
   tryCatch(BiocManager::install(missing, lib = lib, update = FALSE, ask = FALSE),
            error = function(e) errors <<- c(errors, conditionMessage(e)))
 }
+# R compiles a package when its newest version has no ready-made (binary) copy yet, e.g. limma
+# right after a Bioconductor release; on a Mac without a Fortran compiler that fails. On Mac and
+# Windows, install the latest ready-made copy of whatever is still missing.
+retry <- missing[!vapply(missing, is_installed, logical(1))]
+if (length(retry) > 0 && .Platform$pkgType != "source" && is_installed("BiocManager")) {
+  say("Trying ready-made copies of: ", paste(retry, collapse = ", "), " ...")
+  tryCatch(install.packages(retry, lib = lib, type = "binary", repos = BiocManager::repositories()),
+           error = function(e) errors <<- c(errors, conditionMessage(e)))
+}
 for (p in names(extra)) if (!is_installed(p)) {
   say("Installing ", p, " ...")
   tryCatch(install.packages(p, lib = lib, repos = c(extra[[p]], "https://cloud.r-project.org")),
