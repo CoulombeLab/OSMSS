@@ -395,6 +395,21 @@ copy_app() {
 
 saint_runs() { "$1" >/dev/null 2>&1; [ $? -lt 126 ]; }   # 126/127 = cannot execute / missing libraries
 
+# The bundled Boost 1.57 cannot build its own build tool (b2) with newer compilers (Apple clang 17+:
+# "call to undeclared function 'file_query'"). SAINTexpress needs only Boost's program_options, so
+# compile that library directly, then nlopt and SAINTexpress-int. Run inside the SAINTexpress folder.
+saint_build_direct() {
+  rm -rf boost bpo && mkdir -p boost/include boost/lib bpo && ln -s ../../boostsrc/boost boost/include/boost || return 1
+  local f
+  for f in boostsrc/libs/program_options/src/*.cpp; do
+    c++ -O2 -std=c++11 -w -Iboostsrc -c "$f" -o "bpo/$(basename "$f" .cpp).o" || return 1
+  done
+  ar rcs boost/lib/libboost_program_options.a bpo/*.o || return 1
+  ( cd nloptsrc && ./configure --prefix="$PWD/../nlopt" CFLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-implicit-int" && make install ) || return 1
+  ( cd va && make -i )
+  ( cd SAINT-MRF-int && make clean && make CXXFLAGS="-O3 -std=c++11 -w -I../nlopt/include -I../boost/include" )
+}
+
 install_saint() {
   [ -n "$SAINT_SRC" ] || return 0
   step "Setting up SAINTexpress"
@@ -422,7 +437,8 @@ install_saint() {
   fi
   for t in make gcc g++; do command -v "$t" >/dev/null 2>&1 || { bad "'$t' is not installed; SAINTexpress was not compiled."; SAINT_STATUS="not compiled ($t missing)"; return; }; done
   say "Compiling SAINTexpress (about 10 minutes). Log: $log"
-  ( cd "$home" && make -j 4 bin/SAINTexpress-int ) > "$log" 2>&1 &
+  ( cd "$home" && { make -j 4 bin/SAINTexpress-int ||
+      { printf '\n==== make failed; building Boost program_options directly ====\n'; saint_build_direct; }; } ) > "$log" 2>&1 &
   local pid=$! t0; t0="$(date +%s)"
   while kill -0 "$pid" 2>/dev/null; do printf '\r  compiling... %d s ' "$(( $(date +%s) - t0 ))"; sleep 5; done
   wait "$pid"; local rc=$?; printf '\n'
