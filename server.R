@@ -19,6 +19,9 @@ if (!exists("server_de", mode = "function")) {
 if (!exists("server_pca", mode = "function")) {
   source("server_pca.R", local = .GlobalEnv)
 }
+if (!exists("server_qc", mode = "function")) {
+  source("server_qc.R", local = .GlobalEnv)
+}
 if (!exists("server_heatmap", mode = "function")) {
   source("server_heatmap.R", local = .GlobalEnv)
 }
@@ -3722,6 +3725,8 @@ server <- function(input, output, session) {
   server_de(input, output, session, rv, logger)
   message("[DBG] >> server_pca")
   server_pca(input, output, session, rv, logger)
+  message("[DBG] >> server_qc")
+  server_qc(input, output, session, rv, logger)
   message("[DBG] >> server_heatmap")
   server_heatmap(input, output, session, rv, logger)
   message("[DBG] >> server_protein_coverage")

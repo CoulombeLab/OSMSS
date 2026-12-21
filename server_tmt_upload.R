@@ -773,8 +773,22 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                                    "otherwise OSMSS centers them as usual."),
         borderline     = tags$span(" Tick the box only if you know the values were normalized before upload."),
         not_normalized = tags$span(" OSMSS median centering is recommended (box unticked)."),
-        NULL))
+        NULL),
+      if (is.matrix(chk$log2_matrix))
+        tagList(tags$br(), actionLink("tmt_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"))),
+      uiOutput("tmt_wiz_norm_look_ui"))
   })
+
+  # "Look at the data" (B3): the plots behind the data check
+  tmt_norm_look <- reactiveVal(FALSE)
+  observeEvent(input$tmt_wiz_norm_look, tmt_norm_look(!isTRUE(tmt_norm_look())))
+  tmt_norm_look_qc <- reactive({
+    chk <- tmt_norm_check(); req(is.matrix(chk$log2_matrix))
+    qc_from_matrix(chk$log2_matrix, chk$groups)
+  })
+  output$tmt_wiz_norm_look_ui <- renderUI({ req(isTRUE(tmt_norm_look())); qc_wizard_look_ui("tmt_wiz_norm_look") })
+  output$tmt_wiz_norm_look_ref <- plotly::renderPlotly({ qc <- tmt_norm_look_qc(); req(qc); qc_plot_vs_reference(qc, "after") })
+  output$tmt_wiz_norm_look_box <- plotly::renderPlotly({ qc <- tmt_norm_look_qc(); req(qc); qc_plot_distributions(qc) })
 
   observeEvent(input$tmt_wiz_input_normalized, {
     tmt_upl_rv$input_normalized <- isTRUE(input$tmt_wiz_input_normalized)

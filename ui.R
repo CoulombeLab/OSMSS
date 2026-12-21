@@ -278,6 +278,8 @@ title = tags$a(
                     icon("magnifying-glass-chart"), " Explore Data",
                     tags$span(class = "caret-icon", icon("caret-right"))),
         tags$div(id = "submenu_explore_data", class = "nav-submenu",
+          tags$a(class = "nav-menu-item", `data-tab` = "QC",
+                 icon("clipboard-check"), " Quality Control"),
           tags$a(class = "nav-menu-item", `data-tab` = "PCA Analysis",
                  icon("braille"), " PCA Analysis"),
           tags$a(class = "nav-menu-item", `data-tab` = "Differential Expression",
@@ -317,6 +319,8 @@ title = tags$a(
                     icon("magnifying-glass-chart"), " Explore",
                     tags$span(class = "caret-icon", icon("caret-right"))),
         tags$div(id = "submenu_ptm_explore", class = "nav-submenu",
+          tags$a(class = "nav-menu-item", `data-tab` = "QC",
+                 icon("clipboard-check"), " Quality Control"),
           tags$a(class = "nav-menu-item", `data-tab` = "PTM PCA",
                  icon("braille"), " PTM PCA"),
           tags$a(class = "nav-menu-item", `data-tab` = "PTM DE",
@@ -1837,6 +1841,21 @@ title = tags$a(
         verbatimTextOutput("ks_status_text")
       ),
 
+      # QUALITY CONTROL
+      conditionalPanel(
+        condition = "input.suite_nav == 'QC'",
+        h4(icon("clipboard-check"), " Quality Control"),
+        helpText(class = "small",
+          "Checks of the data currently loaded (proteins or PTM sites), before any test. ",
+          "Nothing here changes the data or the results."),
+        uiOutput("qc_source_ui"),
+        uiOutput("qc_status"),
+        radioButtons("qc_ref_view", "Each sample against the typical sample:",
+                     choices = c("After normalization" = "after",
+                                 "Before normalization" = "before"),
+                     selected = "after")
+      ),
+
       # PCA ANALYSIS
       conditionalPanel(
         condition = "input.suite_nav == 'PCA Analysis'",
@@ -2757,6 +2776,40 @@ title = tags$a(
             ),
             br(),
             verbatimTextOutput("tcl_status")
+          )
+        )
+      ),
+
+      tabPanel("QC",
+        navset_card_underline(
+          title = "Quality Control",
+          nav_panel("Intensities",
+            tags$h6(class = "mt-2 mb-1", "Intensity distribution per sample"),
+            tags$p(class = "small text-muted mb-1", "Each box is one sample (middle line = median, box = middle half of the proteins or sites). After normalization the boxes should line up; a sample far off its group points to a loading or run problem. Grey boxes: before OSMSS normalized the data."),
+            uiOutput("qc_dist_note"),
+            plotlyOutput("qc_dist_plot", height = "460px"),
+            tags$h6(class = "mt-4 mb-1", "Each sample against the typical sample"),
+            tags$p(class = "small text-muted mb-1", "One line per sample: how far its proteins (or sites) sit from the typical sample (the median of all samples), from low to high intensity. Flat lines near 0 mean the samples agree. A line shifted up or down is a loading difference, which normalization removes; a line that bends is a difference that depends on intensity, which median normalization does not remove. Switch between before and after normalization in the side panel."),
+            plotlyOutput("qc_ref_plot", height = "440px")
+          ),
+          nav_panel("Missing Values",
+            tags$h6(class = "mt-2 mb-1", "Missing values per sample"),
+            tags$p(class = "small text-muted mb-1", "Proteins (or sites) with no value in each sample, among those in the analysis. Samples of one condition should look alike; a sample with many more gaps than its group had fewer identifications and is worth checking."),
+            plotlyOutput("qc_missing_plot", height = "420px"),
+            tags$h6(class = "mt-4 mb-1", "Missing values by protein intensity"),
+            tags$p(class = "small text-muted mb-1", "Share of missing values from low- to high-intensity proteins (or sites). When gaps pile up at low intensity, most values are missing because they fell below detection (not at random). A protein or site absent from one condition goes to the presence/absence (NMAR) test instead of the volcano plot."),
+            plotlyOutput("qc_missing_int_plot", height = "380px")
+          ),
+          nav_panel("Sample Correlation",
+            tags$h6(class = "mt-2 mb-1", "Sample-to-sample correlation"),
+            tags$p(class = "small text-muted mb-1", "Pearson correlation of log2 intensities between every pair of samples (normalized data, proteins or sites quantified in both). Replicates of one condition should correlate most closely with each other; a sample that correlates poorly with its own group may be an outlier, a failed run or a mislabelled sample."),
+            plotlyOutput("qc_cor_plot", height = "560px")
+          ),
+          nav_panel("Variability",
+            tags$h6(class = "mt-2 mb-1", "Variability within each condition"),
+            tags$p(class = "small text-muted mb-1", "Spread of each protein (or site) across the replicates of a condition (standard deviation of log2 values; 0.1 is about a 7% coefficient of variation). Lower is more reproducible. For DIA and TMT proteins, the weight above each box is how much that condition counts in the statistical test: a noisier condition gets a lower weight, so it does not inflate the variance of the others."),
+            uiOutput("qc_var_note"),
+            plotlyOutput("qc_var_plot", height = "440px")
           )
         )
       ),

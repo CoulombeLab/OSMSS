@@ -5021,10 +5021,12 @@ qf_summarize_to_protein_matrix <- function(input_df,
   # normalised values rather than raw ones.
   # Default is FALSE to preserve existing behaviour for callers (e.g. TMT)
   # that apply their own normalisation after aggregation.
+  peptide_centering_shift <- NULL
   if (isTRUE(normalize_peptide_level)) {
     col_medians   <- apply(int_mat, 2, median, na.rm = TRUE)
     global_median <- median(col_medians, na.rm = TRUE)
     int_mat       <- sweep(int_mat, 2, col_medians - global_median)
+    peptide_centering_shift <- col_medians - global_median
     logger("qf_summarize: column-wise median centering applied at feature level (before aggregation)")
   }
 
@@ -5206,6 +5208,11 @@ qf_summarize_to_protein_matrix <- function(input_df,
 
   list(
     protein_matrix        = protein_matrix,
+    # Per-column constant subtracted at the peptide level (NULL when no
+    # centering): robustSummary, the column-mean fallback and singletons all
+    # shift a column's output by exactly a constant added to that column, so
+    # protein_matrix + this shift is the protein matrix without centering.
+    peptide_centering_shift = peptide_centering_shift,
     zero_origin_mask      = zero_origin_mask,
     acc_to_gene           = acc_to_gene,
     genes_from_data       = genes_from_data,
@@ -6898,6 +6905,7 @@ tmt_limma_protein_summarize <- function(files, annotation_map, rv,
   # (see tmt_normalization_check()); the values are then used as they are.
   # Multi-plex designs always center: IRS cannot correct within-plex loading.
   .center <- isTRUE(apply_centering) || !identical(as.integer(design_opt), 1L)
+  .pm_before_norm <- protein_matrix   # before centering and IRS (QC page)
   sample_medians <- apply(protein_matrix, 2, median, na.rm = TRUE)
   .const_cols    <- if (is.null(norm_channels)) colnames(protein_matrix) else
                     intersect(norm_channels, colnames(protein_matrix))
@@ -6935,6 +6943,8 @@ tmt_limma_protein_summarize <- function(files, annotation_map, rv,
 
   list(
     protein_matrix = protein_matrix,
+    protein_matrix_before_norm = .pm_before_norm[rownames(protein_matrix),
+                                                 colnames(protein_matrix), drop = FALSE],
     gene_names     = gene_lookup,
     conditions     = sort(conds),
     annotation_map = annotation_map,
@@ -7340,6 +7350,12 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 
   protein_matrix   <- qf_result$protein_matrix
   zero_origin_mask <- qf_result$zero_origin_mask
+  # Before normalization (QC page): undo the peptide-level centering, which the
+  # aggregation carries through as a per-channel constant (see qf_summarize).
+  .pm_before_norm <- protein_matrix
+  .pcs <- qf_result$peptide_centering_shift
+  if (!is.null(.pcs) && all(colnames(protein_matrix) %in% names(.pcs)))
+    .pm_before_norm <- sweep(protein_matrix, 2, .pcs[colnames(protein_matrix)], "+")
   # qf_summarize already applied log2 and set non-finite to NA; defense-in-depth:
   protein_matrix[!is.finite(protein_matrix)] <- NA
 
@@ -7455,6 +7471,7 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 
   list(
     protein_matrix         = protein_matrix,
+    protein_matrix_before_norm = .pm_before_norm,
     zero_origin_mask       = zero_origin_mask,
     gene_names             = gene_lookup,
     conditions             = sort(conds),
@@ -7561,6 +7578,312 @@ osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
   }
   args$marker <- marker
   do.call(plotly::plot_ly, args)
+}
+
+# === QC PAGE ==================================================================
+# Data and plots for Explore Data > Quality Control (server_qc.R). Works on the
+# protein matrix of the loaded label-free (DDA), DIA or TMT summary:
+#   qc_collect()  -> list(after, before, cond, label, colors, normalized, ...)
+#     after   log2 matrix the analysis uses (after OSMSS normalization)
+#     before  the same proteins and samples before OSMSS normalization, or NULL
+#             (summaries made before OSMSS 3.2 do not keep it)
+# Columns are ordered by condition. Box plots are drawn from precomputed
+# quartiles, so the browser never receives the whole matrix.
+
+qc_norm_label <- function(cache, source) {
+  if (!is.null(cache$qc_norm_label)) return(cache$qc_norm_label)
+  if (identical(source, "tmt")) return(cache$normalization %||% "not recorded")
+  if (identical(source, "dia"))
+    return(switch(cache$normalization %||% "",
+      median_centering         = "column median centering (log2)",
+      none_upstream_normalized = "none in OSMSS (input normalized before upload)",
+      cache$normalization %||% "not recorded"))
+  if (identical(cache$pipeline_label, "IP (SAINTexpress)")) return("none (SAINTexpress input)")
+  nm <- cache$normalization_method %||% ""
+  if (grepl("FAILED", nm)) return("none (normalization failed)")
+  switch(nm,
+    global_median                    = "global median (log2)",
+    invariant_median                 = ,
+    invariant_low_confidence         = "invariant-protein median (log2)",
+    invariant_fallback_global_median = "global median (log2; no usable invariant-protein panel)",
+    none_input_normalized            = "none in OSMSS (input normalized before upload)",
+    none                             = "none",
+    if (nzchar(nm)) nm else "not recorded")
+}
+
+# Rows and columns of `before` that match `after` (NULL when a column is missing
+# or fewer than 90% of the rows are found).
+qc_align_before <- function(before, after) {
+  if (!is.matrix(before) || !is.matrix(after) || !all(colnames(after) %in% colnames(before)))
+    return(NULL)
+  r <- intersect(rownames(after), rownames(before))
+  if (length(r) < 0.9 * nrow(after)) return(NULL)
+  before[r, colnames(after), drop = FALSE]
+}
+
+# A phospho summary (rv$dia_ptm_master_cache: DIA, TMT or MaxQuant) in the shape
+# qc_collect() reads: which = "sites" (site intensities, not adjusted for the
+# protein) or "global" (the global proteome uploaded with it).
+qc_ptm_cache <- function(pc, which = c("sites", "global")) {
+  which  <- match.arg(which)
+  is_tmt <- identical(pc$software, "pd_tmt")
+  m <- if (which == "sites") pc$ptm_abs_matrix else pc$global_matrix
+  if (!is.matrix(m)) return(NULL)
+  applied <- is_tmt || !isFALSE(if (which == "sites") pc$ptm_centering_applied else pc$global_centering_applied)
+  lbl <- if (!applied) "none in OSMSS (input normalized before upload)"
+         else paste0("column median centering (log2)",
+                     if (is_tmt && identical(as.integer(pc$design_opt %||% 1L), 2L))
+                       " followed by IRS bridge-channel alignment" else "")
+  if (identical(pc$acquisition_mode, "dda"))
+    lbl <- paste0(lbl, "; missing values were then filled by MinProb imputation (Missing Values shows them before filling)")
+  list(protein_matrix = m,
+       protein_matrix_before_norm = if (which == "sites") pc$ptm_abs_matrix_before_norm else pc$global_matrix_before_norm,
+       design_df = pc$design_df, qc_norm_label = lbl,
+       qc_feature = if (which == "sites") "sites" else "proteins")
+}
+
+qc_collect <- function(cache, source) {
+  after <- cache$protein_matrix
+  if (!is.matrix(after) || ncol(after) < 2L || nrow(after) < 2L) return(NULL)
+  cols <- colnames(after)
+  if (identical(source, "tmt")) {
+    am   <- cache$annotation_map
+    i    <- match(cols, am$ColumnName)
+    cond <- as.character(am$Condition[i])
+    lab  <- as.character(am$BioReplicate[i])
+  } else {
+    dd   <- cache$design_df
+    key  <- if (!is.null(dd$sample_name)) as.character(dd$sample_name) else rownames(dd)
+    cond <- as.character(dd$condition[match(cols, key)])
+    lab  <- cols
+    # TMT phospho columns are long PD names: show the replicate names instead
+    if (startsWith(source, "ptm") && !is.null(dd$bioreplicate) && any(nchar(cols) > 30L))
+      lab <- as.character(dd$bioreplicate[match(cols, key)])
+  }
+  cond[is.na(cond) | !nzchar(cond)] <- "unassigned"
+  if (anyNA(lab) || anyDuplicated(lab) || any(!nzchar(lab))) lab <- cols
+  ord   <- order(match(cond, unique(cond)))
+  after <- after[, ord, drop = FALSE]; cond <- cond[ord]; lab <- lab[ord]
+  after[!is.finite(after)] <- NA
+  before <- qc_align_before(cache$protein_matrix_before_norm, after)
+  if (!is.null(before)) {   # compare the same rows (a few phospho rows can be added later)
+    after <- after[rownames(before), , drop = FALSE]
+    before[!is.finite(before)] <- NA
+  }
+  shift <- if (is.null(before)) NA_real_ else
+    suppressWarnings(max(abs(after - before), na.rm = TRUE))
+  conds <- unique(cond)
+  list(after = after, before = before, cond = cond, label = lab, source = source,
+       has_before = !is.null(before), normalized = isTRUE(shift > 1e-9),
+       norm_label = qc_norm_label(cache, source), feature = cache$qc_feature %||% "proteins",
+       colors = setNames(rep_len(OSMSS_GROUP_COLORS, length(conds)), conds))
+}
+
+# The same list for a plain log2 matrix and its condition groups (the upload
+# wizards' "Look at the data", before OSMSS has changed anything).
+qc_from_matrix <- function(log2_mat, cond_groups) {
+  cols <- intersect(unlist(cond_groups, use.names = FALSE), colnames(log2_mat))
+  if (length(cols) < 2L) return(NULL)
+  cond <- rep(names(cond_groups), lengths(cond_groups))[match(cols, unlist(cond_groups, use.names = FALSE))]
+  m <- log2_mat[, cols, drop = FALSE]; m[!is.finite(m)] <- NA
+  conds <- unique(cond)
+  list(after = m, before = NULL, cond = cond, label = cols, source = "upload",
+       has_before = FALSE, normalized = FALSE, norm_label = "none yet", feature = "proteins",
+       colors = setNames(rep_len(OSMSS_GROUP_COLORS, length(conds)), conds))
+}
+
+# Explanation and plots shown under the normalization question of the DIA and
+# TMT upload wizards (B3): the evidence behind the data check, before OSMSS
+# changes anything.
+qc_wizard_look_ui <- function(prefix) {
+  tagList(
+    tags$p(class = "small text-muted mb-1 mt-2",
+      "Each line is one sample, before OSMSS changes anything: how far its proteins sit from the typical ",
+      "sample (the median of all samples), from low to high intensity. If all lines lie close to 0, the ",
+      "values were most likely normalized already. Lines that are flat but shifted up or down are loading ",
+      "differences: the values were probably not normalized, and median centering removes them. Lines that ",
+      "bend differ with intensity, which local-regression normalization (as in Spectronaut) removes but median ",
+      "centering does not."),
+    plotly::plotlyOutput(paste0(prefix, "_ref"), height = "300px"),
+    tags$p(class = "small text-muted mb-1 mt-2",
+      "The same samples as boxes (middle line = median). Boxes at the same height suggest normalized values."),
+    plotly::plotlyOutput(paste0(prefix, "_box"), height = "260px"))
+}
+
+# Five-number summary per column (Tukey whiskers), for plotly boxes.
+.qc_box_stats <- function(m) {
+  t(apply(m, 2, function(v) {
+    v <- v[!is.na(v)]
+    if (length(v) < 2L) return(rep(NA_real_, 5))
+    q <- stats::quantile(v, c(.25, .5, .75), names = FALSE); w <- 1.5 * (q[3] - q[1])
+    c(max(min(v), q[1] - w), q, min(max(v), q[3] + w))
+  }))
+}
+
+.qc_box_trace <- function(p, x, m, name, color, group, legendgroup = name, showlegend = TRUE) {
+  s <- .qc_box_stats(m)
+  plotly::add_trace(p, type = "box", x = x, lowerfence = s[, 1], q1 = s[, 2], median = s[, 3],
+                    q3 = s[, 4], upperfence = s[, 5], name = name, offsetgroup = group,
+                    legendgroup = legendgroup, showlegend = showlegend,
+                    line = list(color = color), fillcolor = grDevices::adjustcolor(color, 0.35),
+                    marker = list(color = color))
+}
+
+# 1. Intensity distribution per sample, before (grey) next to after (condition colour).
+qc_plot_distributions <- function(qc) {
+  p <- plotly::plot_ly()
+  if (isTRUE(qc$normalized))
+    p <- .qc_box_trace(p, qc$label, qc$before, "Before normalization", "#95a5a6", "before")
+  for (cn in names(qc$colors)) {
+    j <- qc$cond == cn
+    p <- .qc_box_trace(p, qc$label[j], qc$after[, j, drop = FALSE],
+                       if (isTRUE(qc$normalized)) paste0(cn, " (after)") else cn,
+                       qc$colors[[cn]], "after")
+  }
+  plotly::layout(p, boxmode = "group",
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = qc$label, tickangle = -45),
+                 yaxis = list(title = "log2 intensity"),
+                 legend = list(orientation = "h", y = 1.08))
+}
+
+# 2. Each sample against the typical sample (per-protein median over samples),
+#    across the intensity range: median difference in 20 intensity bins.
+qc_plot_vs_reference <- function(qc, which = "after", n_bins = NULL) {
+  m <- if (identical(which, "before") && isTRUE(qc$has_before)) qc$before else qc$after
+  keep <- rowSums(!is.na(m)) >= max(2L, ceiling(ncol(m) / 2))
+  m <- m[keep, , drop = FALSE]
+  # up to 20 bins with at least 50 proteins each (5 bins at least)
+  if (is.null(n_bins)) n_bins <- as.integer(max(5L, min(20L, nrow(m) %/% 50L)))
+  p <- plotly::plot_ly()
+  if (nrow(m) < 5L * n_bins)
+    return(plotly::layout(p, title = paste0("Too few ", qc$feature %||% "proteins",
+                                            " quantified in at least half of the samples")))
+  ref <- apply(m, 1, stats::median, na.rm = TRUE)
+  br  <- unique(stats::quantile(ref, seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(ref, br, include.lowest = TRUE)
+  mid <- as.numeric(tapply(ref, bin, stats::median))
+  shown <- character(0)
+  for (j in seq_len(ncol(m))) {
+    d  <- m[, j] - ref
+    y  <- as.numeric(tapply(d, bin, function(v) if (sum(!is.na(v)) >= 5L) stats::median(v, na.rm = TRUE) else NA_real_))
+    cn <- qc$cond[j]
+    p <- plotly::add_trace(p, x = mid, y = y, type = "scatter", mode = "lines", name = cn,
+                           legendgroup = cn, showlegend = !cn %in% shown,
+                           line = list(color = qc$colors[[cn]], width = 1.5),
+                           text = qc$label[j], hovertemplate = paste0(
+                             "<b>%{text}</b> (", cn, ")<br>typical intensity %{x:.1f}<br>",
+                             "difference %{y:.3f} log2<extra></extra>"))
+    shown <- c(shown, cn)
+  }
+  plotly::layout(p,
+    xaxis = list(title = "Intensity of the typical sample (log2)"),
+    yaxis = list(title = "Sample minus typical sample (log2)", zeroline = TRUE),
+    shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = 0, y1 = 0,
+                       line = list(color = "#2c3e50", dash = "dot", width = 1))),
+    legend = list(orientation = "h", y = 1.08))
+}
+
+# 3a. Missing values per sample (before normalization when available: some
+#     routes fill values later, normalization itself never does).
+qc_plot_missing <- function(qc) {
+  m <- if (isTRUE(qc$has_before)) qc$before else qc$after
+  n <- colSums(is.na(m)); pct <- 100 * n / nrow(m)
+  p <- plotly::plot_ly()
+  for (cn in names(qc$colors)) {
+    j <- qc$cond == cn
+    p <- plotly::add_trace(p, type = "bar", x = qc$label[j], y = n[j], name = cn,
+                           marker = list(color = qc$colors[[cn]]),
+                           text = sprintf("%.0f%%", pct[j]), textposition = "outside",
+                           hovertemplate = paste0("<b>%{x}</b><br>%{y} of ", nrow(m), " ",
+                                                  qc$feature %||% "proteins", " missing<extra></extra>"))
+  }
+  plotly::layout(p, barmode = "group",
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = qc$label, tickangle = -45),
+                 yaxis = list(title = paste0(tools::toTitleCase(qc$feature %||% "proteins"), " not quantified")),
+                 legend = list(orientation = "h", y = 1.08))
+}
+
+# 3b. Share of missing values by protein intensity (mean of observed values).
+qc_plot_missing_by_intensity <- function(qc, n_bins = 10L) {
+  m <- if (isTRUE(qc$has_before)) qc$before else qc$after
+  mu <- rowMeans(m, na.rm = TRUE); fr <- rowMeans(is.na(m)); ok <- is.finite(mu)
+  p <- plotly::plot_ly()
+  if (sum(ok) < 3L * n_bins) return(plotly::layout(p, title = "Too few proteins"))
+  br  <- unique(stats::quantile(mu[ok], seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(mu[ok], br, include.lowest = TRUE)
+  x <- as.numeric(tapply(mu[ok], bin, stats::median)); y <- 100 * as.numeric(tapply(fr[ok], bin, mean))
+  plotly::add_trace(p, x = x, y = y, type = "scatter", mode = "lines+markers",
+                    line = list(color = "#2c3e50"), marker = list(color = "#2c3e50"),
+                    hovertemplate = "intensity %{x:.1f}<br>%{y:.1f}% missing<extra></extra>") |>
+    plotly::layout(xaxis = list(title = paste0(if (identical(qc$feature, "sites")) "Site" else "Protein",
+                                               " intensity (log2, mean of quantified values)")),
+                   yaxis = list(title = "Values missing (%)", rangemode = "tozero"),
+                   showlegend = FALSE)
+}
+
+# 4. Sample-to-sample Pearson correlation (log2, after normalization).
+qc_correlation <- function(qc) {
+  r <- suppressWarnings(stats::cor(qc$after, use = "pairwise.complete.obs"))
+  dimnames(r) <- list(qc$label, qc$label); r
+}
+qc_plot_correlation <- function(qc) {
+  r <- qc_correlation(qc); lab <- qc$label
+  zmin <- max(-1, min(r, na.rm = TRUE))
+  txt <- outer(paste0(lab, " (", qc$cond, ")"), paste0(lab, " (", qc$cond, ")"),
+               function(a, b) paste0(a, "<br>", b))
+  plotly::plot_ly(x = lab, y = lab, z = r, type = "heatmap", colorscale = "Viridis",
+                  zmin = zmin, zmax = 1, text = txt,
+                  hovertemplate = "%{text}<br>r = %{z:.3f}<extra></extra>",
+                  colorbar = list(title = "r")) |>
+    plotly::layout(xaxis = list(title = "", categoryorder = "array", categoryarray = lab, tickangle = -45),
+                   yaxis = list(title = "", categoryorder = "array", categoryarray = rev(lab)))
+}
+
+# 5. Within-condition variability (per-protein SD of log2 values) and, for the
+#    limma routes, the per-condition weight limma::arrayWeights(var.group =
+#    condition) gives on the complete proteins (>= 50 needed), as in the DE test.
+#    The DE model may add batch or pairing terms; this one has condition only.
+qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt")) {
+  conds <- names(qc$colors)
+  sds <- lapply(conds, function(cn) {
+    x <- qc$after[, qc$cond == cn, drop = FALSE]
+    if (ncol(x) < 2L) return(numeric(0))
+    s <- apply(x, 1, function(v) if (sum(!is.na(v)) >= 2L) stats::sd(v, na.rm = TRUE) else NA_real_)
+    s[!is.na(s)]
+  })
+  names(sds) <- conds
+  w <- NULL
+  rep_conds <- conds[lengths(sds) > 0]
+  if (isTRUE(weights) && length(rep_conds) >= 2L) {
+    j  <- qc$cond %in% rep_conds
+    x  <- qc$after[, j, drop = FALSE]; g <- factor(qc$cond[j], levels = rep_conds)
+    cc <- stats::complete.cases(x)
+    if (sum(cc) >= 50L) {
+      aw <- tryCatch(limma::arrayWeights(x[cc, , drop = FALSE], stats::model.matrix(~ 0 + g), var.group = g),
+                     error = function(e) NULL)
+      if (!is.null(aw)) w <- vapply(split(as.numeric(aw), g), function(v) v[1], numeric(1))
+    }
+  }
+  list(sd = sds, weights = w,
+       median_sd = vapply(sds, function(s) if (length(s)) stats::median(s) else NA_real_, numeric(1)),
+       weights_requested = isTRUE(weights))
+}
+qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
+  conds <- names(v$sd)[lengths(v$sd) > 0]
+  p <- plotly::plot_ly()
+  if (!length(conds)) return(plotly::layout(p, title = "No condition has two or more samples"))
+  for (cn in conds) {
+    m <- matrix(v$sd[[cn]], ncol = 1, dimnames = list(NULL, cn))
+    p <- .qc_box_trace(p, cn, m, cn, qc$colors[[cn]], "sd")
+  }
+  ann <- lapply(conds, function(cn) list(
+    x = cn, y = 1.02, yref = "paper", showarrow = FALSE, font = list(size = 12),
+    text = paste0("median SD ", formatC(v$median_sd[[cn]], format = "f", digits = 3),
+                  if (!is.null(v$weights) && cn %in% names(v$weights))
+                    paste0("<br><b>weight ", formatC(v$weights[[cn]], format = "f", digits = 2), "</b>") else "")))
+  plotly::layout(p, showlegend = FALSE, annotations = ann, margin = list(t = 60),
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = conds),
+                 yaxis = list(title = "SD of log2 intensity within the condition", rangemode = "tozero"))
 }
 
 # === DE RESULTS -> GSEA RANKED LIST ==========================================
@@ -8681,6 +9004,15 @@ compute_lf_summarization <- function(
     return(list(success = FALSE, error = result$error, messages = msgs))
   }
 
+  # The log2 matrix as it came in, before OSMSS normalized it (QC page),
+  # restricted to the proteins and samples of the summarized matrix.
+  if (is.matrix(protein_matrix) && is.matrix(result$protein_matrix)) {
+    .r <- intersect(rownames(result$protein_matrix), rownames(protein_matrix))
+    .c <- intersect(colnames(result$protein_matrix), colnames(protein_matrix))
+    if (length(.r) > 1L && length(.c) > 1L)
+      result$protein_matrix_before_norm <- protein_matrix[.r, .c, drop = FALSE]
+  }
+
   # ── Replicate quality flag ─────────────────────────────────────────────────
   rep_quality_flag <- local({
     pm        <- result$protein_matrix
@@ -9134,9 +9466,14 @@ tmt_normalization_check <- function(files, annotation_map, rv = list(),
     out$message <- paste0("The check could not read protein abundances: ", pm$error)
     return(out)
   }
-  dia_normalization_check(2^pm$protein_matrix, split(bio$ColumnName, bio$Condition),
-                          feature_label = "proteins", unit = "channel",
-                          normalized_label = "cross-channel normalized")
+  res <- dia_normalization_check(2^pm$protein_matrix, split(bio$ColumnName, bio$Condition),
+                                 feature_label = "proteins", unit = "channel",
+                                 normalized_label = "cross-channel normalized")
+  # The log2 matrix the check used, for the wizard's "Look at the data" plots.
+  .bc <- intersect(bio$ColumnName, colnames(pm$protein_matrix))
+  res$log2_matrix <- pm$protein_matrix[, .bc, drop = FALSE]
+  res$groups      <- split(.bc, bio$Condition[match(.bc, bio$ColumnName)])
+  res
 }
 
 compute_tmt_summarization <- function(
@@ -10967,6 +11304,7 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
   global_median <- median(col_medians, na.rm = TRUE)
   # Largest per-sample shift the centering applies (or would apply), log2 units
   .center_max_shift <- max(abs(col_medians - global_median), na.rm = TRUE)
+  .mat_before_norm  <- mat   # log2, filtered, before centering (QC page)
   if (isTRUE(apply_centering)) {
     mat <- sweep(mat, 2, col_medians - global_median)
     logger(paste0("[DIA] Median centering constants computed on ", .norm_basis, "."))
@@ -11037,6 +11375,9 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
   list(
     processed          = list(ProteinLevelData = pld),
     protein_matrix     = mat_out,
+    # Same proteins and samples before median centering (QC page); equal to
+    # protein_matrix when centering was not applied.
+    protein_matrix_before_norm = .mat_before_norm[, valid_samples, drop = FALSE],
     design_df          = design_df,
     acc_to_gene        = acc_to_gene,
     pipeline_label     = if (isTRUE(apply_centering)) "DIA (limma, median-centered)"
@@ -12468,6 +12809,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
   .ptm_col_med <- apply(ptm_abs_mat, 2, median, na.rm = TRUE)
   .ptm_grd_med <- median(.ptm_col_med, na.rm = TRUE)
   ptm_centering_max_shift <- max(abs(.ptm_grd_med - .ptm_col_med), na.rm = TRUE)
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering
   if (!isTRUE(ptm_input_normalized)) {
     for (.j in seq_len(ncol(ptm_abs_mat)))
       if (!is.na(.ptm_col_med[.j]))
@@ -12509,6 +12851,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     global_mat <- global_cache$protein_matrix  # log2, median-centered, proteins × samples
     # Restrict to matched_samples
     global_mat <- global_mat[, intersect(colnames(global_mat), matched_samples), drop = FALSE]
+    .glob_before_norm <- global_cache$protein_matrix_before_norm   # QC page
 
     # ---------------------------------------------------------------------------
     # STEP 6: Stoichiometric adjustment + shared peptide expansion
@@ -12661,6 +13004,10 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = global_cache$acc_to_gene,
@@ -12907,6 +13254,7 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   .ptm_col_med <- apply(ptm_abs_mat, 2, median, na.rm = TRUE)
   .ptm_grd_med <- median(.ptm_col_med, na.rm = TRUE)
   ptm_centering_max_shift <- max(abs(.ptm_grd_med - .ptm_col_med), na.rm = TRUE)
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering (and before MinProb)
   if (!.ptm_norm) {
     for (.j in seq_len(ncol(ptm_abs_mat)))
       if (!is.na(.ptm_col_med[.j]))
@@ -12955,11 +13303,16 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   # Select and align global matrix columns to matched_samples.
   # In the positional-match case, global columns have different names (e.g. wp_01
   # vs pp_01); rename them to PTM sample names so downstream indexing is consistent.
+  .glob_before_norm <- global_cache$protein_matrix_before_norm   # QC page, same columns below
   if (!is.null(ptm_to_global_map)) {
     global_cols_ordered <- ptm_to_global_map[matched_samples]  # PTM->global name
     global_cols_ordered <- global_cols_ordered[global_cols_ordered %in% colnames(global_mat)]
     global_mat <- global_mat[, global_cols_ordered, drop = FALSE]
     colnames(global_mat) <- names(global_cols_ordered)         # rename to PTM names
+    if (is.matrix(.glob_before_norm) && all(global_cols_ordered %in% colnames(.glob_before_norm))) {
+      .glob_before_norm <- .glob_before_norm[, global_cols_ordered, drop = FALSE]
+      colnames(.glob_before_norm) <- names(global_cols_ordered)
+    }
   } else {
     global_mat <- global_mat[, intersect(colnames(global_mat), matched_samples), drop = FALSE]
   }
@@ -13122,6 +13475,10 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = global_cache$acc_to_gene,
@@ -13676,6 +14033,7 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
     return(list(error = paste0("Global protein summarization failed: ", glob_result$error)))
 
   global_mat  <- glob_result$protein_matrix   # log2, normalized, proteins x all_cols
+  .glob_before_norm <- glob_result$protein_matrix_before_norm   # QC page
   acc_to_gene <- glob_result$gene_names        # named char: accession -> gene
 
   # ── F. Normalize PTM abs matrix (IRS or median centering) ─────────────────
@@ -13723,6 +14081,7 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
   for (.cn in setdiff(colnames(ptm_abs_mat), .norm_cols))
     if (!is.na(.all_sm[[.cn]])) .shift_of[[.cn]] <- gm_target - .all_sm[[.cn]]
 
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering and IRS
   for (j in seq_len(ncol(ptm_abs_mat))) {
     .shift <- .shift_of[[colnames(ptm_abs_mat)[j]]]
     if (!is.na(.shift)) ptm_abs_mat[, j] <- ptm_abs_mat[, j] + .shift
@@ -13924,6 +14283,10 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = acc_to_gene,

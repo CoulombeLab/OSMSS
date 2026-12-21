@@ -399,13 +399,28 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                   not_normalized = "alert-danger", "alert-secondary")
     ic  <- switch(chk$verdict, normalized = "circle-check", inconclusive = "circle-info",
                   "triangle-exclamation")
-    tags$div(class = paste("alert py-2 px-3 small", cls),
-      icon(ic), tags$strong(" Data check: "), chk$message,
-      if (chk$verdict %in% c("borderline", "not_normalized") && !.dia_log_ok())
-        tags$span(paste0(" If cross-run normalization was switched off in ",
-                         if (identical(rv$dia_software, "diann")) "DIA-NN" else "Spectronaut",
-                         ", untick the box below.")))
+    tagList(
+      tags$div(class = paste("alert py-2 px-3 small mb-1", cls),
+        icon(ic), tags$strong(" Data check: "), chk$message,
+        if (chk$verdict %in% c("borderline", "not_normalized") && !.dia_log_ok())
+          tags$span(paste0(" If cross-run normalization was switched off in ",
+                           if (identical(rv$dia_software, "diann")) "DIA-NN" else "Spectronaut",
+                           ", untick the box below."))),
+      actionLink("dia_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"), class = "small"),
+      uiOutput("dia_wiz_norm_look_ui"))
   })
+
+  # "Look at the data" (B3): the plots behind the data check
+  dia_norm_look <- reactiveVal(FALSE)
+  observeEvent(input$dia_wiz_norm_look, dia_norm_look(!isTRUE(dia_norm_look())))
+  dia_norm_look_qc <- reactive({
+    req(!is.null(rv$dia_raw_data), is.null(rv$dia_raw_data$error))
+    m <- rv$dia_raw_data$protein_matrix; m[!is.finite(m) | m <= 0] <- NA
+    qc_from_matrix(log2(m), rv$dia_cond_groups)
+  })
+  output$dia_wiz_norm_look_ui <- renderUI({ req(isTRUE(dia_norm_look())); qc_wizard_look_ui("dia_wiz_norm_look") })
+  output$dia_wiz_norm_look_ref <- plotly::renderPlotly({ qc <- dia_norm_look_qc(); req(qc); qc_plot_vs_reference(qc, "after") })
+  output$dia_wiz_norm_look_box <- plotly::renderPlotly({ qc <- dia_norm_look_qc(); req(qc); qc_plot_distributions(qc) })
 
   # Will OSMSS apply its own median centering? DIA-NN with its log: as the log
   # records; otherwise as the user answered in step 5.
