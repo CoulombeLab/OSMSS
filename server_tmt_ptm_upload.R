@@ -198,6 +198,14 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       }
     }
 
+    # High-confidence filter on the global protein files (pd_filter_high_confidence)
+    .cf_glob <- pd_conf_filter_totals(Filter(Negate(is.null), ptm_upl_rv$global_files))
+    if (!is.null(.cf_glob) && (.cf_glob$n_medium + .cf_glob$n_low) > 0)
+      showNotification(paste0("Global protein file(s): ", .cf_glob$n_medium + .cf_glob$n_low,
+                              " Medium- or Low-confidence proteins (", .cf_glob$n_medium, " Medium, ",
+                              .cf_glob$n_low, " Low) were left out; ", .cf_glob$n_high,
+                              " High-confidence proteins kept."), type = "message", duration = 10)
+
     # Expose phospho_files as store$files so tmt_register_design_grid can assign
     # ch_file_idx correctly (maps each channel to its source plex).
     ptm_upl_rv$files <- Filter(Negate(is.null), ptm_upl_rv$phospho_files)
@@ -1155,6 +1163,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       # ---- WP2: everything the methods text must read rather than assume ----
       # Input provenance
       abundance_source       = cache$abundance_source %||% NA_character_,
+      # High-confidence protein filter on the global files (NULL: no global file)
+      pd_confidence          = pd_conf_filter_totals(Filter(Negate(is.null), ptm_upl_rv$global_files)),
       # Peptide-group identification confidence
       n_pep_groups_input     = cache$n_pep_groups_input     %||% NA_integer_,
       n_pep_groups_conf_kept = cache$n_pep_groups_conf_kept %||% NA_integer_,

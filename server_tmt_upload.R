@@ -397,7 +397,10 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                                     ": check column mappings."), type = "error")
             ok <- FALSE; break
           }
-          parsed_files[[i]] <- parse_tmt_file_structure(mock_lines, tmt_upl_rv$flat_names[i])
+          # Converted from another program: its "High" labels are placeholders, not PD's
+          # protein FDR, so the High-confidence filter is neither applied nor reported.
+          parsed_files[[i]] <- parse_tmt_file_structure(mock_lines, tmt_upl_rv$flat_names[i],
+                                                        high_confidence_only = FALSE)
           pf <- parsed_files[[i]]
           logger(paste0("TMT Upload (flat): '", tmt_upl_rv$flat_names[i], "' — ",
                         length(pf$abund_cols), " channels"))

@@ -812,8 +812,12 @@ server_heatmap <- function(input, output, session, rv, logger) {
     # --- Build title ---
     scale_label <- if (identical(hm_scale_mode, "abundance")) "log2 Abundance" else "Row Z-score"
     avg_tag <- if (avg_mode && !is.null(ctg)) " [Averaged by Condition]" else ""
+    .hm_order_lbl <- switch(.hm_col_mode %||% "",
+                            grouped = "rows clustered, columns grouped by condition",
+                            manual  = "rows clustered, columns in manual order",
+                            "Hierarchical Clustering")
     title_txt <- paste0("Top ", n_showing, " Genes \u2014 ", mode_label,
-                        " (", scale_label, ", Hierarchical Clustering)", avg_tag)
+                        " (", scale_label, ", ", .hm_order_lbl, ")", avg_tag)
 
     col_mode <- if (identical(.hm_col_mode, "grouped")) "group" else "cluster"
     if (!is.null(user_col_order) && length(user_col_order) > 0) {
@@ -850,11 +854,12 @@ server_heatmap <- function(input, output, session, rv, logger) {
       }
     }
 
-    # Same refinement for columns. A manual order is left reported as "manual":
-    # no clustering is attempted on that path, so there is no flag to consult.
+    # Same refinement for columns. Manual and grouped orders are left reported
+    # as "manual" / "grouped": no clustering is attempted on those paths, so
+    # there is no flag to consult.
     .hm_cc_applied <- .hm_built$col_clustering_applied
     if (length(existing_prov) > 0 && !is.null(.hm_cc_applied) &&
-        !identical(.hm_col_mode, "manual")) {
+        !(.hm_col_mode %in% c("manual", "grouped"))) {
       rv$provenance$heatmap$col_clustering <- if (isTRUE(.hm_cc_applied)) {
         "hierarchical (ward.D2, euclidean)"
       } else if (ncol(sub_mat) > 2) {

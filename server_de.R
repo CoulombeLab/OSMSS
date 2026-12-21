@@ -3265,8 +3265,20 @@ observeEvent(input$prerun_bait_confirm, {
       showNotification("Run the differential expression analysis first.", type = "warning")
       return()
     }
-    cmp <- paste0(de_rv$cond_test %||% isolate(input$de_cond_group) %||% "condition", " vs ",
-                  de_rv$cond_ref  %||% isolate(input$de_ctrl_group) %||% "control")
+    # The comparison that was run, as recorded with the result (not the current
+    # drop-downs, which may have changed since): DIA and TMT record a
+    # "test vs ref" label, label-free routes cond_group/ctrl_group.
+    .pde <- isolate(rv$provenance$de)
+    cmp <- if (length(.pde$comparison) == 1 && nzchar(.pde$comparison)) {
+      .pde$comparison
+    } else if (length(.pde$cond_group) == 1 && length(.pde$ctrl_group) == 1) {
+      paste0(.pde$cond_group, " vs ", .pde$ctrl_group)
+    } else if (!is.null(de_rv$cond_test) && !is.null(de_rv$cond_ref)) {
+      paste0(de_rv$cond_test, " vs ", de_rv$cond_ref)
+    } else {
+      paste0(isolate(input$de_cond_group) %||% "condition", " vs ",
+             isolate(input$de_ctrl_group) %||% "control")
+    }
     rv$gsea_incoming <- list(ranked_vec = rl, run = Sys.time(),
                              label = paste0("Differential expression results (", cmp,
                                             "), ranked by signed \u03c0-score"))

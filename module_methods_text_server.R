@@ -3840,6 +3840,10 @@ hierarchical clustering distance only."))
             "."
           ),
           tmt_excluded_sentence(t$excluded_channels %||% character(0)),
+          {
+            .cs <- pd_conf_filter_sentence(t$pd_confidence)
+            if (!is.null(.cs)) sub("^Only proteins", "In the global (unenriched) protein files, only proteins", .cs)
+          },
           if (!is.null(.n_pep_in) && identical(.pep_basis, "qvalue"))
             glue::glue(
               "Peptide groups were filtered on identification confidence using the Proteome ",
@@ -4762,7 +4766,13 @@ hierarchical clustering distance only."))
       if (sec == "de") {
         global_text <- NULL
         g <- prov$global
-        if (!is.null(g) && length(g$input_filename) > 0 && nzchar(g$input_filename)) {
+        # prov$global is written by the label-free uploads only and is not
+        # cleared when a DIA or TMT dataset is loaded later in the session, so
+        # it would describe the wrong file there. DIA and TMT write their own
+        # input sentences.
+        .de_src <- c(prov$de$source %||% "", prov$de$analysis_mode %||% "")
+        if (!is.null(g) && length(g$input_filename) > 0 && nzchar(g$input_filename) &&
+            !any(.de_src %in% c("dia", "tmt"))) {
           global_text <- glue::glue(
             "Protein-level quantification data was exported from {g$input_software_source} ",
             "(\"{g$input_filename}\", {as.integer(g$total_initial_proteins)} proteins)."

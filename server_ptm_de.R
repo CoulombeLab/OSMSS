@@ -382,7 +382,10 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_knn_values_unadjusted       = as.numeric(res$n_knn_values_unadjusted %||% NA_real_),
       n_knn_values_protein          = as.numeric(res$n_knn_values_protein %||% NA_real_),
       knn_imputation                = isTRUE(res$knn_imputation),
-      imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
+      imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de &&
+                                          identical(rv$dia_ptm_software, "maxquant"))
+        "No k-NN imputation is performed at this step (OSMSS 3.2 default). MaxQuant DDA data were already MinProb-imputed when the files were summarized, so the models are fitted on those values."
+      else if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
         "No imputation is performed (OSMSS 3.2 default): all three models are fitted by lmFit on the observed values only."
       else if (is_tmt_ptm_de)
         "No imputation is performed on any matrix on this route: dia_ptm_limma_de() disables k-NN for pd_tmt caches. All three models are fitted by lmFit on the observed values only."
@@ -421,8 +424,12 @@ server_ptm_de <- function(input, output, session, rv, logger) {
         "One limma fit: Absolute PTM. No global proteome was supplied (PTM-only mode), so there is no stoichiometry-adjusted or protein table, and a site's fold change includes any change in its parent protein's abundance."
       else if (is_tmt_ptm_de)
         "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. No matrix is imputed on this route. Adjusted still does not equal Absolute minus Protein numerically, because the adjusted matrix is column-median-centred again after the subtraction and because each fit applies its own per-comparison missingness filter."
-      else
-        "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. They are not arithmetically related either: the Absolute PTM and Protein matrices are kNN-imputed before fitting while the adjusted matrix is fitted on observed values only, so Adjusted does not equal Absolute minus Protein numerically.",
+      else paste0(
+        "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. They are not arithmetically related either: ",
+        if (isTRUE(res$knn_imputation))
+          "the Absolute PTM and Protein matrices are kNN-imputed before fitting while the adjusted matrix is fitted on observed values only, and "
+        else "",
+        "the adjusted matrix is column-median-centred again after the subtraction and each fit applies its own per-comparison missingness filter, so Adjusted does not equal Absolute minus Protein numerically."),
       fold_change_sources     = if (.ptm_only_de)
         "DE table log2FC comes from the absolute PTM limma fit."
       else

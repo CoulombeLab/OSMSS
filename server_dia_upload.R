@@ -830,9 +830,17 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     pcs$Sample <- rownames(pcs)
     pcs$Group  <- cond_map[pcs$Sample]
     var_exp    <- round(100 * summary(pca_res)$importance[2, 1:2], 1)
-    plotly::plot_ly(pcs, x = ~PC1, y = ~PC2, color = ~Group,
-                    text = ~Sample, type = "scatter", mode = "markers+text",
-                    textposition = "top center") |>
+    # Same look as the other PCA plots (osmss_pca_scatter): no sample names, and
+    # once batches are assigned, colour = batch and shape = condition, so a batch
+    # effect is visible before deciding to correct it.
+    .batched <- isTRUE(input$dia_wiz_batch_enabled)
+    if (.batched) {
+      pcs$Batch <- vapply(pcs$Sample, function(sn)
+        input[[paste0("dia_wiz_batch_sel_", make.names(sn))]] %||% "Batch 1", character(1))
+    }
+    osmss_pca_scatter(pcs, show_labels = FALSE,
+                      color_by  = if (.batched) "Batch" else "Group",
+                      symbol_by = if (.batched) "Group" else NULL) |>
       plotly::layout(
         xaxis = list(title = paste0("PC1 (", var_exp[1], "%)")),
         yaxis = list(title = paste0("PC2 (", var_exp[2], "%)")),

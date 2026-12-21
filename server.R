@@ -996,7 +996,8 @@ server <- function(input, output, session) {
       logger(paste0("PD CSV: kept ", .cf$n_high, " High-confidence proteins; left out ",
                     .cf$n_medium, " Medium and ", .cf$n_low, " Low"))
     showNotification(
-      paste0("Loaded ", length(protein_idx), " High-confidence proteins from ", orig_name,
+      paste0("Loaded ", length(protein_idx),
+             if (isTRUE(.cf$applied)) " High-confidence proteins from " else " proteins from ", orig_name,
              if (.n_out > 0) paste0("; ", .n_out, " Medium- or Low-confidence proteins (",
                                     .cf$n_medium, " Medium, ", .cf$n_low,
                                     " Low) were left out") else ""),
