@@ -479,6 +479,7 @@ server_rank_fc <- function(input, output, session, rv, logger) {
 
       # --- Provenance write ---
       rv$provenance$rank_fc <- list(
+        pd_confidence      = rv$ss_pd_conf_filter,
         n_proteins_input   = as.numeric(nrow(protein_df)),
         n_proteins_plotted = as.numeric(nrow(plot_df)),
         n_imputed          = as.numeric(sum(was_imputed, na.rm = TRUE)),

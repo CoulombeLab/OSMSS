@@ -123,7 +123,9 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         tryCatch({
           lines  <- readLines(f$datapath, warn = FALSE)
           lines  <- collapse_multiline_csv(lines)
-          struct <- parse_tmt_file_structure(lines, f$name)
+          # Phospho-enriched file: peptides are filtered on their own q-value or
+          # Confidence below, so the protein-confidence filter is not applied.
+          struct <- parse_tmt_file_structure(lines, f$name, high_confidence_only = FALSE)
           pep_df <- parse_pd_peptide_data(struct)
           struct$.peptide_df_cache <- pep_df   # cache so detect_ptm_types is fast
           list(

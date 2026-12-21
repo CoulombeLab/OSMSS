@@ -1943,7 +1943,8 @@ hierarchical clustering distance only."))
 
       # 1. Overview
       sentences <- c(sentences,
-        "Single-shot rank fold-change analysis was performed on Proteome Discoverer abundance data."
+        "Single-shot rank fold-change analysis was performed on Proteome Discoverer abundance data.",
+        pd_conf_filter_sentence(rfc$pd_confidence)
       )
 
       # 2. Conditions & FC method
@@ -2022,7 +2023,7 @@ hierarchical clustering distance only."))
       algo <- if (.has(tr$clustering_method)) tr$clustering_method else "fuzzy c-means (e1071::cmeans)"
       sentences <- c(sentences, glue::glue(
         "Single-shot protein abundance trends were analyzed using {algo} as implemented in the R package e1071."
-      ))
+      ), pd_conf_filter_sentence(tr$pd_confidence))
 
       # 2. Cluster count & fuzzifier
       has_k <- length(tr$n_clusters) > 0 && !is.na(tr$n_clusters)
@@ -2174,6 +2175,8 @@ hierarchical clustering distance only."))
 
       # Channels marked "Exclude" in the design grid (never in the matrix).
       excl_sent <- tmt_excluded_sentence(tv$excluded_channels %||% character(0))
+      # Proteome Discoverer High-confidence protein filter (applied at upload)
+      conf_sent <- pd_conf_filter_sentence(tv$pd_confidence)
 
       # Normalization description (depends on route and design)
       norm_desc <- if (identical(as.integer(design_opt), 2L)) {
@@ -2464,6 +2467,7 @@ hierarchical clustering distance only."))
         sentences <- c(sentences,
           glue::glue("Differential expression analysis was performed on protein-level TMT reporter ion intensities from {design_desc}."),
           excl_sent,
+          conf_sent,
           "Raw abundances were log2-transformed (zero and non-positive values were replaced with NA prior to transformation).",
           norm_desc,
           filter_sent,
@@ -2609,6 +2613,7 @@ hierarchical clustering distance only."))
         sentences <- c(sentences,
           glue::glue("Differential expression analysis was performed on TMT reporter ion intensities from {design_desc}."),
           excl_sent,
+          conf_sent,
           glue::glue("{data_lvl_cap}-level data were used as input, taken from raw reporter ion ",
                      "abundance columns; Proteome Discoverer's pre-scaled abundance columns were ",
                      "not used, as they are already normalised.{interf_str}"),
@@ -4727,6 +4732,8 @@ hierarchical clustering distance only."))
             "Protein-level quantification data was exported from {g$input_software_source} ",
             "(\"{g$input_filename}\", {as.integer(g$total_initial_proteins)} proteins)."
           )
+          global_text <- paste(c(global_text, pd_conf_filter_sentence(g$pd_confidence)),
+                               collapse = " ")
         }
         main_text <- paste(c(global_text, main_text), collapse = " ")
       }

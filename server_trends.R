@@ -312,6 +312,7 @@ server_trends <- function(input, output, session, rv, logger) {
 
       # --- Provenance write ---
       rv$provenance$trends <- list(
+        pd_confidence        = rv$ss_pd_conf_filter,
         n_proteins_input     = as.numeric(nrow(protein_df)),
         n_proteins_clustered = as.numeric(nrow(zscore_mat)),
         n_clusters           = as.numeric(k),

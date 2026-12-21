@@ -179,6 +179,7 @@ server <- function(input, output, session) {
     pd_filename         = NULL,   # original filename for display
     pd_gene_col         = NULL,   # user-selected gene ID column (when GN= missing)
     pd_has_gn           = TRUE,   # whether Description contains GN= tags
+    pd_conf_filter      = NULL,   # High-confidence filter counts (pd_filter_high_confidence)
     # --- Single-Shot LFQ state (independent from LF DDA wizard) ---
     ss_pd_protein_headers  = NULL,
     ss_pd_raw_lines        = NULL,
@@ -186,6 +187,7 @@ server <- function(input, output, session) {
     ss_pd_has_gn           = TRUE,
     ss_pd_gene_col         = NULL,
     ss_pd_filename         = NULL,
+    ss_pd_conf_filter      = NULL,
     # --- Label-Free input format ---
     lf_input_format     = "pd_nested",  # "pd_nested" | "maxquant"
     # --- Label-Free shared pipeline state (synced across DE/PCA/HM/TCL) ---
@@ -904,6 +906,11 @@ server <- function(input, output, session) {
       # Same step the TMT uploader applies (server_tmt_upload.R).
       all_lines <- collapse_multiline_csv(all_lines)
       incProgress(0.3, detail = "Identifying protein rows...")
+      # Keep High-confidence proteins only (and their nested peptides);
+      # Medium and Low are counted and reported.
+      .cf <- pd_filter_high_confidence(all_lines)
+      all_lines <- .cf$lines
+      .cf$lines <- NULL
       
       header_line <- all_lines[1]
       protein_headers <- as.character(
@@ -932,6 +939,7 @@ server <- function(input, output, session) {
       rv$pd_pval_cols        <- pval_cols
       rv$pd_other_cols       <- other_cols
       rv$pd_filename         <- orig_name
+      rv$pd_conf_filter      <- if (isTRUE(.cf$applied)) .cf else NULL
       rv$pd_gene_col         <- NULL   # reset on new upload
       rv$lf_cond_groups      <- list() # reset groups on new upload
       rv$lf_bait_groups      <- NULL   # reset bait groups on new upload
@@ -952,7 +960,8 @@ server <- function(input, output, session) {
       rv$provenance$global <- list(
         input_filename         = orig_name,
         total_initial_proteins = length(protein_idx),
-        input_software_source  = .prov_source
+        input_software_source  = .prov_source,
+        pd_confidence          = rv$pd_conf_filter
       )
       
       # --- Auto-detect gene ID source via shared helper ---
@@ -981,9 +990,17 @@ server <- function(input, output, session) {
     
     logger(paste0("PD CSV: Found ", length(protein_idx), " proteins, ",
                   length(protein_headers), " columns from '", orig_name, "'"))
+    .cf <- rv$pd_conf_filter
+    .n_out <- if (!is.null(.cf)) .cf$n_medium + .cf$n_low else 0L
+    if (.n_out > 0)
+      logger(paste0("PD CSV: kept ", .cf$n_high, " High-confidence proteins; left out ",
+                    .cf$n_medium, " Medium and ", .cf$n_low, " Low"))
     showNotification(
-      paste0("Loaded ", length(protein_idx), " proteins from ", orig_name),
-      type = "message")
+      paste0("Loaded ", length(protein_idx), " High-confidence proteins from ", orig_name,
+             if (.n_out > 0) paste0("; ", .n_out, " Medium- or Low-confidence proteins (",
+                                    .cf$n_medium, " Medium, ", .cf$n_low,
+                                    " Low) were left out") else ""),
+      type = "message", duration = if (.n_out > 0) 10 else 5)
     
     # If neither Gene Symbol column nor GN= tags found, prompt user
     if (!rv$pd_has_gn && is.null(rv$pd_gene_col)) {
@@ -1009,6 +1026,7 @@ server <- function(input, output, session) {
     rv$ss_pd_has_gn           <- rv$pd_has_gn
     rv$ss_pd_gene_col         <- rv$pd_gene_col
     rv$ss_pd_filename         <- rv$pd_filename
+    rv$ss_pd_conf_filter      <- rv$pd_conf_filter
   })
 
   observeEvent(input$trd_csv_file, {
@@ -1021,6 +1039,7 @@ server <- function(input, output, session) {
     rv$ss_pd_has_gn           <- rv$pd_has_gn
     rv$ss_pd_gene_col         <- rv$pd_gene_col
     rv$ss_pd_filename         <- rv$pd_filename
+    rv$ss_pd_conf_filter      <- rv$pd_conf_filter
   })
 
 
@@ -1568,7 +1587,15 @@ server <- function(input, output, session) {
         tags$div(class = "alert alert-success py-2 px-3 small mt-2",
           icon("circle-check"), tags$b(" Proteome Discoverer export: "),
           paste0(rv$pd_filename, " (", format(n_prot, big.mark = ","),
-                 " proteins; levels found: ", paste(lv, collapse = " + "), ").")),
+                 " proteins; levels found: ", paste(lv, collapse = " + "), ")."),
+          {
+            cf <- isolate(rv$pd_conf_filter)
+            if (!is.null(cf) && (cf$n_medium + cf$n_low) > 0)
+              tags$div(class = "mt-1",
+                paste0("Only High-confidence proteins (Proteome Discoverer's strict protein FDR target, 1% by default) are used: ",
+                       format(cf$n_medium + cf$n_low, big.mark = ","), " Medium- or Low-confidence proteins (",
+                       cf$n_medium, " Medium, ", cf$n_low, " Low) were left out."))
+          }),
         if (all(c("protein", "peptide") %in% lv)) {
           tagList(
             checkboxInput("wiz_pd_from_peptides",
@@ -3609,6 +3636,7 @@ server <- function(input, output, session) {
         "fragpipe" = "FragPipe",
         rv$wizard_search_program),
       data_types             = rv$wizard_data_types,
+      pd_confidence          = if (identical(rv$wizard_search_program, "pd")) rv$pd_conf_filter else NULL,
       expect_mnar            = isTRUE(rv$lf_expect_mnar),
       wizard_version         = "2.0"
     )

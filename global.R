@@ -543,12 +543,98 @@ pd_protein_row_idx <- function(all_lines, header_line = all_lines[1]) {
   idx[idx > 1]
 }
 
+# Keep only High-confidence proteins from a Proteome Discoverer export  -" -" -"
+# PD labels each protein row in its "Protein FDR Confidence" column: High = at or
+# below the strict target FDR (1% by default), Medium = up to the relaxed target
+# (5%), Low = above it. OSMSS keeps High only, so a protein list is held to 1%
+# FDR whatever result filter was set in PD. Medium and Low protein rows are
+# removed together with the peptide rows nested under them (lines that start
+# with a comma, up to the next protein row). Nested peptide header lines are
+# always kept, because readers take the first one as the peptide header.
+# A file without an FDR Confidence column (another program's table written in
+# PD layout) is returned unchanged with applied = FALSE.
+# Returns list(lines, applied, n_high, n_medium, n_low).
+pd_filter_high_confidence <- function(all_lines, header_line = all_lines[1]) {
+  out <- list(lines = all_lines, applied = FALSE,
+              n_high = NA_integer_, n_medium = 0L, n_low = 0L)
+  hdr_all <- tryCatch(as.character(
+    read.csv(text = header_line, header = FALSE,
+             stringsAsFactors = FALSE, check.names = FALSE)),
+    error = function(e) character(0))
+  conf_col_idx <- which(grepl("FDR Confidence", hdr_all))[1]
+  if (is.na(conf_col_idx)) return(out)
+
+  prot_idx <- pd_protein_row_idx(all_lines, header_line)
+  .field   <- '(?:"(?:[^"]|"")*"|[^,"]*)'
+  lvl <- sub(paste0("^(?:", .field, ",){", conf_col_idx - 1L, "}",
+                    '"?(High|Medium|Low)"?,.*$'),
+             "\\1", all_lines[prot_idx], perl = TRUE)
+  out$applied  <- TRUE
+  out$n_high   <- sum(lvl == "High")
+  out$n_medium <- sum(lvl == "Medium")
+  out$n_low    <- sum(lvl == "Low")
+  drop_prot <- prot_idx[lvl != "High"]
+  if (length(drop_prot) == 0) return(out)
+
+  # Each line belongs to the protein row at or above it; nested lines start
+  # with a comma. Drop the protein row and its nested lines, keep headers.
+  owner    <- findInterval(seq_along(all_lines), prot_idx)
+  owner_ln <- ifelse(owner > 0, prot_idx[pmax(owner, 1L)], 0L)
+  nested   <- startsWith(all_lines, ",")
+  pep_hdr  <- nested & grepl("Annotated Sequence", all_lines, fixed = TRUE)
+  drop     <- (seq_along(all_lines) %in% drop_prot) |
+              (nested & !pep_hdr & owner_ln %in% drop_prot)
+  out$lines <- all_lines[!drop]
+  out
+}
+
+# Totals of pd_filter_high_confidence() over several files (each a list with a
+# $conf_filter element, as parse_tmt_file_structure() returns). NULL when the
+# filter did not apply to any file.
+pd_conf_filter_totals <- function(files) {
+  cf <- Filter(function(x) isTRUE(x$applied), lapply(files, function(f) f$conf_filter))
+  if (length(cf) == 0) return(NULL)
+  list(applied  = TRUE,
+       n_high   = sum(vapply(cf, function(x) as.integer(x$n_high),   integer(1))),
+       n_medium = sum(vapply(cf, function(x) as.integer(x$n_medium), integer(1))),
+       n_low    = sum(vapply(cf, function(x) as.integer(x$n_low),    integer(1))),
+       n_files  = length(cf))
+}
+
+# Methods sentence for the High-confidence filter; NULL when it did not apply.
+pd_conf_filter_sentence <- function(cf) {
+  if (is.null(cf) || !isTRUE(cf$applied)) return(NULL)
+  n_med <- as.integer(cf$n_medium %||% 0L); n_low <- as.integer(cf$n_low %||% 0L)
+  n_hi  <- as.integer(cf$n_high %||% NA_integer_)
+  multi <- isTRUE((cf$n_files %||% 1L) > 1L)
+  files <- if (multi) " (summed over all files)" else ""
+  if (n_med + n_low == 0L)
+    return(paste0("Only proteins with a High protein FDR confidence in Proteome Discoverer ",
+                  "(protein FDR at or below the strict target, 1% by default) were used; ",
+                  "all ", n_hi, " proteins in the export", files, " met this threshold."))
+  paste0("Only proteins with a High protein FDR confidence in Proteome Discoverer ",
+         "(protein FDR at or below the strict target, 1% by default) were used: ",
+         n_hi, " proteins were kept and ", n_med + n_low, " were excluded (",
+         n_med, " Medium and ", n_low, " Low confidence",
+         if (multi) ", summed over all files" else "", ").")
+}
+
 # Parse the structure of a single PD TMT CSV  -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -"
 # Returns a list with: name, all_lines, header_line, headers, protein_idx,
 # pep_hdr_idx, pep_data_idx, abund_cols, ratio_cols, pval_cols,
 # log2_ratio_cols, channel_info, plex_prefix, has_peptides.
-parse_tmt_file_structure <- function(all_lines, file_name = "unknown") {
+parse_tmt_file_structure <- function(all_lines, file_name = "unknown",
+                                     high_confidence_only = TRUE) {
   header_line <- all_lines[1]
+  # Protein-level inputs keep High-confidence proteins only (see
+  # pd_filter_high_confidence). Phospho-enriched files pass FALSE: their
+  # peptides are filtered on their own q-value / Confidence later.
+  conf_filter <- NULL
+  if (isTRUE(high_confidence_only)) {
+    conf_filter <- pd_filter_high_confidence(all_lines, header_line)
+    all_lines   <- conf_filter$lines
+    conf_filter$lines <- NULL
+  }
   protein_headers <- as.character(
     read.csv(text = header_line, header = FALSE,
              stringsAsFactors = FALSE, check.names = FALSE)
@@ -598,6 +684,7 @@ parse_tmt_file_structure <- function(all_lines, file_name = "unknown") {
     protein_idx  = protein_idx,
     pep_hdr_idx  = pep_hdr_idx,
     pep_data_idx = pep_data_idx,
+    conf_filter  = conf_filter,
     abund_cols   = abund_cols,
     abundance_source = abundance_source,
     n_scaled_cols    = length(scaled_cols),
@@ -9101,6 +9188,9 @@ compute_tmt_summarization <- function(
   if (!is.null(result$error)) {
     return(list(success = FALSE, route = route, error = result$error, messages = msgs))
   }
+  # Proteome Discoverer High-confidence filter, applied when the files were read:
+  # carried in the cache for the methods text.
+  result$pd_confidence <- pd_conf_filter_totals(files)
 
   list(success = TRUE, route = route, result = result, error = NULL, messages = msgs)
 }
@@ -10011,6 +10101,7 @@ compute_tmt_de <- function(
       norm_check_n_complete      = tmt_master_cache$norm_check_n_complete %||% NA_integer_,
       # Channels marked "Exclude" in the design grid (never in the matrix).
       excluded_channels          = tmt_master_cache$excluded_channels %||% character(0),
+      pd_confidence              = tmt_master_cache$pd_confidence,
       impute_pkg_available       = impute_pkg_ok,
       timestamp              = as.character(Sys.time())
     )

@@ -306,6 +306,17 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         parsed_files[[i]] <- parse_tmt_file_structure(all_lines, name)
 
         pf <- parsed_files[[i]]
+        .cf <- pf$conf_filter
+        if (isTRUE(.cf$applied) && (.cf$n_medium + .cf$n_low) > 0) {
+          logger(paste0("TMT Upload: '", name, "' - kept ", .cf$n_high,
+                        " High-confidence proteins; left out ", .cf$n_medium,
+                        " Medium and ", .cf$n_low, " Low"))
+          showNotification(paste0(name, ": ", .cf$n_medium + .cf$n_low,
+                                  " Medium- or Low-confidence proteins (", .cf$n_medium,
+                                  " Medium, ", .cf$n_low, " Low) were left out; ",
+                                  .cf$n_high, " High-confidence proteins kept."),
+                           type = "message", duration = 10)
+        }
         logger(paste0("TMT Upload: '", name, "' - ", length(pf$protein_idx), " proteins, ",
                       length(pf$pep_data_idx), " peptides, ", length(pf$abund_cols),
                       " channels (", paste(pf$plex_prefix, collapse = ","), ")"))
