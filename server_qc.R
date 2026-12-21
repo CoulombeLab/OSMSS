@@ -130,7 +130,7 @@ server_qc <- function(input, output, session, rv, logger) {
     qc <- qc_data(); req(qc); v <- qc_var()
     tags$p(class = "small text-muted fst-italic",
       if (!is.null(v$weights))
-        "Weights from limma arrayWeights with one weight per condition (bridge channels left out), on the proteins quantified in every sample; the limma DE test estimates them the same way (its model can also hold batch, pairing or covariate terms and conditions with a single sample, which can shift them slightly; Perseus LOD mode is unweighted)."
+        "Weights from limma arrayWeights with one weight per condition (bridge channels left out), on the proteins quantified in every sample; the limma DE test estimates them the same way (its model can also hold batch, pairing or covariate terms, which can shift them slightly; Perseus LOD mode is unweighted)."
       else if (isTRUE(v$weights_requested))
         "No weights shown: they need at least 50 proteins quantified in every sample and two conditions with replicates. The DE test is then unweighted."
       else if (startsWith(qc$source, "ptm"))

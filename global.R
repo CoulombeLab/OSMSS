@@ -5252,8 +5252,15 @@ lf_read_header <- function(path) {
   first <- sub("^\ufeff", "", first)   # byte-order mark
   n_tab <- lengths(regmatches(first, gregexpr("\t", first, fixed = TRUE)))
   n_com <- lengths(regmatches(first, gregexpr(",",  first, fixed = TRUE)))
-  hdr <- if (n_tab > n_com) {
+  # 2+ tabs means tab-delimited even when names hold commas (PD TMT channels)
+  n_sem <- lengths(regmatches(first, gregexpr(";",  first, fixed = TRUE)))
+  hdr <- if (n_tab > n_com || n_tab >= 2L) {
     strsplit(first, "\t", fixed = TRUE)[[1]]
+  } else if (n_sem > n_com) {
+    # semicolon CSV (Excel in locales with a decimal comma)
+    tryCatch(as.character(utils::read.csv(text = first, header = FALSE, sep = ";",
+                                          stringsAsFactors = FALSE, check.names = FALSE)),
+             error = function(e) character(0))
   } else {
     tryCatch(as.character(utils::read.csv(text = first, header = FALSE,
                                           stringsAsFactors = FALSE, check.names = FALSE)),
@@ -5262,6 +5269,19 @@ lf_read_header <- function(path) {
   hdr <- trimws(gsub('^"|"$', "", hdr))
   hdr[!is.na(hdr) & nzchar(hdr)]
 }
+
+# Proteome Discoverer's "To Text (Tab Delimited)" export: flat tables, no nested
+# peptides. OSMSS reads the comma-separated export with peptides nested under
+# proteins. TRUE when the first line holds 2 or more tabs: a CSV header never
+# does, while TMT channel names put commas inside a tab-delimited header.
+pd_is_tab_text <- function(first_line) {
+  first_line <- sub("^\ufeff", "", first_line[1] %||% "")
+  lengths(regmatches(first_line, gregexpr("\t", first_line, fixed = TRUE))) >= 2L
+}
+PD_TAB_TEXT_MESSAGE <- paste0(
+  "This is Proteome Discoverer's tab-delimited text export, which OSMSS does not read. ",
+  "Export the Proteins table with the peptides nested under it: File > Export > To Microsoft Excel, ",
+  "Level 1 Proteins, Level 2 Peptide Groups; then save the workbook in Excel as CSV (Comma delimited).")
 
 # Returns list(kind, message, headers).
 #   kind: "pd_nested" | "mq_proteingroups" | "mq_evidence" | "fp_combined_protein" |
@@ -5308,6 +5328,9 @@ detect_lf_upload_type <- function(path) {
     return(.out("unsupported", paste("This looks like MaxQuant peptides.txt.", accepted)))
 
   # Proteome Discoverer
+  if ("Accession" %in% hdr && hasr("FDR Confidence|^Abundances?[ :(]") &&
+      pd_is_tab_text(tryCatch(readLines(path, n = 1L, warn = FALSE), error = function(e) "")))
+    return(.out("unsupported", PD_TAB_TEXT_MESSAGE))
   if ("Accession" %in% hdr && hasr("FDR Confidence|^Abundances?[ :(]")) {
     # TMT reporter channels are labelled by tag: "Abundance: F1: 126, ..."
     if (hasr("^Abundances?( \\([^)]*\\))?: F[0-9]+: (1[23][0-9][NC]?|TMT[^,]*),"))
@@ -5737,6 +5760,9 @@ build_proda_protein_matrix <- function(rv, cond_groups,
     # sample protein. Counts are sequential (a row flagged twice is counted under
     # the first flag applied).
     remove_contam <- isTRUE(rv$mq_remove_contaminants)
+    # MaxQuant before 1.5 named the flag "Contaminant"; 1.5 to 2.x write "Potential contaminant"
+    if (!"Potential.contaminant" %in% cn_norm && sum(cn_norm == "Contaminant") == 1L)
+      cn_norm[cn_norm == "Contaminant"] <- "Potential.contaminant"
     contam_idx    <- which(cn_norm == "Potential.contaminant")
     n_flagged_contam <- if (length(contam_idx) > 0)
       sum(pg_raw[[contam_idx[1]]] %in% "+") else NA_integer_
@@ -7847,7 +7873,7 @@ qc_plot_correlation <- function(qc) {
 # 5. Within-condition variability (per-protein SD of log2 values) and, for the
 #    limma routes, the per-condition weight limma::arrayWeights(var.group =
 #    condition) gives on the complete proteins (>= 50 needed), as in the DE test.
-#    The DE model may add batch or pairing terms; this one has condition only.
+#    The DE model may add batch, pairing or covariate terms; this one has condition only.
 qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt")) {
   conds <- names(qc$colors)
   sds <- lapply(conds, function(cn) {
@@ -7861,13 +7887,17 @@ qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt"
   # Bridge (Norm) channels are not in the DE model, so not in the weights either
   rep_conds <- setdiff(conds[lengths(sds) > 0], "Norm")
   if (isTRUE(weights) && length(rep_conds) >= 2L) {
-    j  <- qc$cond %in% rep_conds
-    x  <- qc$after[, j, drop = FALSE]; g <- factor(qc$cond[j], levels = rep_conds)
+    # Conditions with a single sample are in the DE model, so they enter the fit
+    # here too (they shift the other weights slightly); only conditions with
+    # replicates are shown.
+    fit_conds <- setdiff(conds[conds %in% qc$cond], "Norm")
+    j  <- qc$cond %in% fit_conds
+    x  <- qc$after[, j, drop = FALSE]; g <- factor(qc$cond[j], levels = fit_conds)
     cc <- stats::complete.cases(x)
     if (sum(cc) >= 50L) {
       aw <- tryCatch(limma::arrayWeights(x[cc, , drop = FALSE], stats::model.matrix(~ 0 + g), var.group = g),
                      error = function(e) NULL)
-      if (!is.null(aw)) w <- vapply(split(as.numeric(aw), g), function(v) v[1], numeric(1))
+      if (!is.null(aw)) w <- vapply(split(as.numeric(aw), g), function(v) v[1], numeric(1))[rep_conds]
     }
   }
   list(sd = sds, weights = w,
@@ -8808,6 +8838,7 @@ compute_proda_de <- function(
   # OSMSS 3.2 advanced setting: a minimum share of samples with a value in BOTH
   # compared conditions (default: none; proDA models the missing values).
   .n_adv_cutoff_removed <- 0L
+  .adv_removed_df <- NULL
   .adv_frac <- cache$advanced$min_valid_frac
   if (!is.null(.adv_frac) && length(.ev_ctrl_samps) && length(.ev_cond_samps)) {
     .k_ctrl <- ceiling(.adv_frac * length(.ev_ctrl_samps))
@@ -8815,6 +8846,19 @@ compute_proda_de <- function(
     .keep_adv <- rowSums(!is.na(mat_sub[, .ev_ctrl_samps, drop = FALSE])) >= .k_ctrl &
                  rowSums(!is.na(mat_sub[, .ev_cond_samps, drop = FALSE])) >= .k_cond
     .n_adv_cutoff_removed <- as.integer(sum(!.keep_adv))
+    if (.n_adv_cutoff_removed > 0L) {
+      .rm <- rownames(mat_sub)[!.keep_adv]
+      .adv_removed_df <- data.frame(
+        Protein = .rm,
+        Gene    = unname(ifelse(is.na(acc_to_gene[.rm]), "", acc_to_gene[.rm])),
+        check.names = FALSE, stringsAsFactors = FALSE)
+      .adv_removed_df[[paste0(ctrl_label, " (samples with a value)")]] <- paste0(
+        rowSums(!is.na(mat_sub[.rm, .ev_ctrl_samps, drop = FALSE])), "/", length(.ev_ctrl_samps))
+      .adv_removed_df[[paste0(cond_label, " (samples with a value)")]] <- paste0(
+        rowSums(!is.na(mat_sub[.rm, .ev_cond_samps, drop = FALSE])), "/", length(.ev_cond_samps))
+      .adv_removed_df$Reason <- paste0("fewer than ", round(100 * .adv_frac),
+                                       "% of the samples of a compared condition have a value (advanced cutoff)")
+    }
     if (!any(.keep_adv)) stop("No protein has values in at least ", round(100 * .adv_frac),
                               "% of the samples of both conditions (advanced setting).")
     mat_sub <- mat_sub[.keep_adv, , drop = FALSE]
@@ -9636,6 +9680,7 @@ compute_proda_de <- function(
     plot_data   = build_result$plot_data,
     acc_to_gene = acc_to_gene,
     provenance  = provenance,
+    adv_cutoff_removed = .adv_removed_df,
     messages    = msgs
   )
 }
@@ -11333,17 +11378,29 @@ parse_spectronaut_pivot <- function(file_path, software = "spectronaut",
   dedup_order <- match.arg(dedup_order)
   logger(paste0("[DIA] Parsing Spectronaut pivot file: ", basename(file_path)))
 
-  # 1. Read header to identify columns
-  header_raw <- readLines(file_path, n = 1, warn = FALSE)
-  all_cols   <- strsplit(header_raw, "\t")[[1]]
+  # 1. Read header to identify columns. Tab is Spectronaut's default; a report
+  #    saved as .csv (comma or semicolon) is read with its own separator.
+  header_raw <- sub("^\ufeff", "", readLines(file_path, n = 1, warn = FALSE, encoding = "UTF-8"))
+  .sep <- if (grepl("\t", header_raw)) "\t"
+          else if (lengths(regmatches(header_raw, gregexpr(";", header_raw))) >
+                   lengths(regmatches(header_raw, gregexpr(",", header_raw)))) ";" else ","
+  all_cols   <- gsub('^"|"$', "", strsplit(header_raw, .sep, fixed = TRUE)[[1]])
 
-  gene_col_idx  <- which(all_cols == "PG.Genes")[1]
+  # Accessions: PG.ProteinAccessions, or PG.ProteinGroups when a report scheme
+  # carries only that one (both hold the same UniProt accessions). Genes:
+  # PG.Genes, or the accession when the scheme has no gene column.
   acc_col_idx   <- which(all_cols == "PG.ProteinAccessions")[1]
-
-  if (is.na(gene_col_idx))
-    return(list(error = "Column 'PG.Genes' not found in file header."))
+  if (is.na(acc_col_idx)) {
+    acc_col_idx <- which(all_cols == "PG.ProteinGroups")[1]
+    if (!is.na(acc_col_idx)) logger("[DIA] No PG.ProteinAccessions column: accessions taken from PG.ProteinGroups")
+  }
   if (is.na(acc_col_idx))
-    return(list(error = "Column 'PG.ProteinAccessions' not found in file header."))
+    return(list(error = "Neither 'PG.ProteinAccessions' nor 'PG.ProteinGroups' was found in the file header."))
+  gene_col_idx  <- which(all_cols == "PG.Genes")[1]
+  if (is.na(gene_col_idx)) {
+    gene_col_idx <- acc_col_idx
+    logger("[DIA] No PG.Genes column: protein accessions are used as gene names")
+  }
 
   # 2. Find quantity columns: ends with .PG.Quantity
   quant_idx  <- grep("\\.PG\\.Quantity$", all_cols)
@@ -11359,14 +11416,16 @@ parse_spectronaut_pivot <- function(file_path, software = "spectronaut",
   sample_names  <- sub("\\.PG\\.Quantity$", "", sample_names)
 
   # 4. Read only needed columns via data.table::fread
-  cols_to_read <- c(gene_col_idx, acc_col_idx, quant_idx)
+  .same_col <- identical(gene_col_idx, acc_col_idx)
+  cols_to_read <- unique(c(gene_col_idx, acc_col_idx, quant_idx))
   dt <- tryCatch(
-    data.table::fread(file_path, select = cols_to_read,
+    data.table::fread(file_path, select = cols_to_read, sep = .sep,
                       na.strings = c("NA", "NaN", "", "Filtered"),
                       data.table = FALSE),
     error = function(e) list(error = paste0("File read error: ", conditionMessage(e)))
   )
   if (!is.null(dt$error)) return(dt)
+  if (.same_col) dt <- cbind(dt[, 1, drop = FALSE], dt)   # gene = accession
 
   # 5. Rename columns for clarity
   colnames(dt)[1] <- "Gene"
@@ -11611,7 +11670,9 @@ diann_run_name <- function(x) {
 parse_diann_pg_matrix <- function(file_path, logger = message) {
   logger(paste0("[DIA-NN] Parsing protein-group matrix: ", basename(file_path)))
   all_cols  <- strsplit(sub("\r$", "", readLines(file_path, n = 1L, warn = FALSE)), "\t")[[1]]
+  # Known annotation columns, plus DIA-NN's count columns ("N.<something>")
   run_files <- setdiff(all_cols, DIANN_PG_ANNOTATION_COLS)
+  run_files <- run_files[!grepl("^N\\.[A-Za-z.]+$", run_files)]
   if (length(run_files) < 2L)
     return(list(error = "Fewer than 2 run columns found next to Protein.Group."))
   sample_names <- diann_run_name(run_files)
@@ -11625,10 +11686,19 @@ parse_diann_pg_matrix <- function(file_path, logger = message) {
                       na.strings = c("NA", "NaN", ""), data.table = FALSE, showProgress = FALSE),
     error = function(e) list(error = paste0("File read error: ", conditionMessage(e))))
   if (!is.null(dt$error)) return(dt)
-  not_num <- run_files[!vapply(dt[run_files], is.numeric, logical(1))]
-  if (length(not_num) > 0L)
-    return(list(error = paste0("These columns are neither DIA-NN annotation columns nor numeric run ",
-                               "quantities: ", paste(utils::head(not_num, 5L), collapse = ", "), ".")))
+  # A text column OSMSS does not know (an annotation added by a newer DIA-NN) is
+  # set aside, not refused, as long as at least 2 numeric run columns remain.
+  not_num <- run_files[!vapply(dt[run_files], function(v) is.numeric(v) || all(is.na(v)), logical(1))]
+  if (length(not_num) > 0L) {
+    if (length(run_files) - length(not_num) < 2L)
+      return(list(error = paste0("These columns are neither DIA-NN annotation columns nor numeric run ",
+                                 "quantities: ", paste(utils::head(not_num, 5L), collapse = ", "), ".")))
+    logger(paste0("[DIA-NN] Text columns set aside as annotation (not runs): ",
+                  paste(utils::head(not_num, 5L), collapse = ", ")))
+    .keep_run    <- !run_files %in% not_num
+    run_files    <- run_files[.keep_run]
+    sample_names <- sample_names[.keep_run]
+  }
 
   dt$Accession_primary <- sub(";.*", "", dt$Protein.Group)
   genes <- if ("Genes" %in% names(dt)) sub(";.*", "", dt$Genes) else rep(NA_character_, nrow(dt))

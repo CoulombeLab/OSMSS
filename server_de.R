@@ -84,6 +84,7 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$result_df     <- result$result_df
     de_rv$plot_data     <- result$plot_data
     de_rv$acc_to_gene   <- result$acc_to_gene
+    de_rv$proda_adv_removed <- result$adv_cutoff_removed   # proteins left out by the advanced cutoff
     de_rv$analysis_mode <- "proda"
     de_rv$render_count  <- isolate(de_rv$render_count) + 1L
     rv$provenance$de    <- result$provenance
@@ -442,6 +443,7 @@ server_de <- function(input, output, session, rv, logger) {
     n_f_nv <- if (n_f > 0L) sum(fdf$Stage == TMT_STAGE_NO_VALUES) else 0L       # never quantified
     n_f_mf <- n_f - n_f_pc - n_f_nv                                              # missingness filter
     .dopt  <- as.integer(rv$tmt_limma_cache$design_option %||% rv$tmt_design_option %||% 1L)
+    .pct   <- paste0(round(100 * (rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)), "%")   # advanced setting
     odf_disp <- tmt_low_coverage_display(odf, de_rv$result_df)
     n_o_yes  <- if (n_o > 0L) sum(startsWith(odf_disp[["In DE table & volcano"]], "Yes")) else 0L
 
@@ -468,7 +470,7 @@ server_de <- function(input, output, session, rv, logger) {
             "in all channels of a plex or in none, so a protein missing from most plexes ",
             "rests on a minority of the experiment. ", tags$br()),
           if (n_f_mf > 0L) tagList(tags$b("Before DE (missingness filter): "),
-            "at least 50% of a condition's channels must be observed in at least one ",
+            "at least ", .pct, " of a condition's channels must be observed in at least one ",
             "condition", if (.dopt > 1L) " (on a balanced multi-plex design, about half of the plexes)" else "",
             " (", n_f_mf, " removed). ", tags$br()),
           if (n_f_nv > 0L) tagList(tags$b(paste0(TMT_STAGE_NO_VALUES, ": ")),
@@ -494,7 +496,7 @@ server_de <- function(input, output, session, rv, logger) {
     low_cov_ui <- if (n_o == 0L) {
       tags$div(class = "alert alert-success my-3", icon("circle-check"),
         tags$b(" No tested protein has one-sided coverage."),
-        " Every tested protein had at least 50% of its channels observed in both ",
+        " Every tested protein had at least ", .pct, " of its channels observed in both ",
         tags$b(cond_test), " and ", tags$b(cond_ref), ".")
     } else tagList(
       tags$div(
@@ -502,7 +504,7 @@ server_de <- function(input, output, session, rv, logger) {
         style = "border-left: 4px solid #0d6efd;",
         icon("circle-info", class = "mt-1 flex-shrink-0"),
         tags$div(
-          tags$b(paste0(n_o, " protein(s) have at least 50% of their channels observed in only one of ",
+          tags$b(paste0(n_o, " protein(s) have at least ", .pct, " of their channels observed in only one of ",
                         cond_test, " and ", cond_ref, ".")),
           tags$br(),
           tags$b(paste0(n_o_yes, " are in the DE results and the volcano plot")),
@@ -516,7 +518,7 @@ server_de <- function(input, output, session, rv, logger) {
           tags$br(), tags$br(),
           tags$span(class = "text-muted small",
             tags$b("Columns: "), "channels observed = channels with a value / channels of that ",
-            "condition; Adequately covered in = the condition with at least 50% observed; ",
+            "condition; Adequately covered in = the condition with at least ", .pct, " observed; ",
             "Zero values in input = gaps where the file held a zero (reporter ion present but at ",
             "the noise floor) rather than a blank; Peptides = peptides behind the protein ",
             "(1 = single-peptide protein). ",
@@ -3202,6 +3204,22 @@ observeEvent(input$prerun_bait_confirm, {
     !is.null(.nmar_export_df())
   })
   outputOptions(output, "de_nmar_download_ready", suspendWhenHidden = FALSE)
+
+  # Label-free proDA: proteins left out by the advanced-settings cutoff (not tested)
+  .proda_removed_df <- reactive({
+    if (!identical(de_rv$analysis_mode, "proda")) return(NULL)
+    df <- de_rv$proda_adv_removed
+    if (is.null(df) || !nrow(df)) NULL else df
+  })
+  output$de_proda_removed_ready <- reactive(!is.null(.proda_removed_df()))
+  outputOptions(output, "de_proda_removed_ready", suspendWhenHidden = FALSE)
+  output$de_download_proda_removed <- downloadHandler(
+    filename = function() paste0("DE_not_tested_cutoff_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    content  = function(file) {
+      df <- .proda_removed_df()
+      if (is.null(df)) df <- data.frame(Note = "No protein was left out by the cutoff.")
+      utils::write.csv(df, file, row.names = FALSE, na = "")
+    })
 
   output$de_download_nmar <- downloadHandler(
     filename = function() {

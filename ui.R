@@ -818,6 +818,12 @@ title = tags$a(
               condition = "output.de_nmar_download_ready",
               downloadButton("de_download_nmar", "Download NMAR Analysis",
                              class = "btn-primary btn-sm w-100 mb-2")
+            ),
+            # Label-free proDA with the advanced cutoff: the proteins it left out
+            conditionalPanel(
+              condition = "output.de_proda_removed_ready",
+              downloadButton("de_download_proda_removed", "Download proteins left out by the cutoff",
+                             class = "btn-outline-secondary btn-sm w-100 mb-2")
             )
           )
         ),

@@ -1396,6 +1396,9 @@ caution."))
           "values reflect the log\u2082-transformed intensities used for SAINT scoring ",
           "(SAINTexpress incorporates its own internal normalisation model)."
         )
+        # Display correction (batch, covariates): applied to every protein PCA, SAINT included
+        .pcs_saint <- pca_correction_sentence(pc$batch_corrected, pc$covariates_removed)
+        if (nzchar(.pcs_saint)) sentences <- c(sentences, .pcs_saint)
         sentences <- c(sentences, paste0(
           "Data were submitted to prcomp with centering (mean subtracted) and no ",
           "unit-variance scaling",

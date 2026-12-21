@@ -270,7 +270,14 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     if (isTRUE(input$tmt_upload_input_format == "flat_peptide")) {
       tmt_upl_rv$flat_dfs <- lapply(seq_len(n), function(i)
         readr::read_delim(file_info$datapath[i],
-                        delim = if (grepl("\\.tsv$", file_info$name[i], ignore.case = TRUE)) "\t" else ",",
+                        # separator from the header line (tab, semicolon or comma), not the extension:
+                        # MaxQuant writes tab-separated .txt, Excel in some locales semicolon .csv
+                        delim = local({
+                          .h <- tryCatch(readLines(file_info$datapath[i], n = 1L, warn = FALSE), error = function(e) "")
+                          .n <- vapply(c("\t", ";", ","), function(d)
+                            lengths(regmatches(.h, gregexpr(d, .h, fixed = TRUE))), integer(1))
+                          if (max(.n) == 0L) "," else names(.n)[which.max(.n)]
+                        }),
                         col_types = readr::cols(.default = "c"),
                         show_col_types = FALSE)
       )
@@ -301,6 +308,10 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         })
         if (is.null(all_lines) || length(all_lines) < 2) {
           showNotification(paste0("Could not read file: ", name), type = "error")
+          next
+        }
+        if (pd_is_tab_text(all_lines[1])) {
+          showNotification(paste0(name, ": ", PD_TAB_TEXT_MESSAGE), type = "error", duration = 20)
           next
         }
 
@@ -797,13 +808,35 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
   }, ignoreInit = TRUE)
 
   output$tmt_wiz_norm_step <- renderUI({
-    skip <- isTRUE(input$tmt_wiz_input_normalized %||% tmt_upl_rv$input_normalized)
+    .adv <- tmt_adv$get()
+    if (!is.null(.adv$normalization))
+      return(paste0(ADVANCED_NORM_LABELS[[.adv$normalization]], " of the protein values (advanced setting; ",
+                    "replaces the OSMSS median centering)"))
+    # "already normalized" is honoured on single-plex designs only (see apply_centering below)
+    skip <- identical(as.integer(tmt_upl_rv$design_option %||% 1L), 1L) &&
+            isTRUE(input$tmt_wiz_input_normalized %||% tmt_upl_rv$input_normalized)
     if (identical(tmt_upl_rv$analysis_route, "limma_qf"))
       if (skip) "No median centering in OSMSS (input reported as already normalized across channels)"
       else "Peptide-level column-wise median centering (before aggregation)"
     else
       if (skip) "No median centering in OSMSS (input reported as already normalized across channels)"
       else "Column-wise median centering (each channel shifted to the median of the channel medians)"
+  })
+
+  # Filter and imputation lines of the step list follow the advanced settings panel
+  output$tmt_wiz_filter_step <- renderUI({
+    .pct <- round(100 * (tmt_adv$get()$min_valid_frac %||% 0.5))
+    paste0("Global missingness filter: a protein is kept if at least ", .pct, "% of its channels ",
+           "are observed in at least one condition (the same protein set for every contrast)",
+           if (.pct != 50) " (advanced setting)" else "")
+  })
+  output$tmt_wiz_impute_step <- renderUI({
+    .imp <- tmt_adv$get()$imputation
+    if (identical(.imp, "knn"))
+      "k-nearest-neighbour imputation (k = 10) of proteins missing at most one value per condition (advanced setting)"
+    else if (identical(.imp, "minprob"))
+      "Left-censored imputation (MinProb: draws from a down-shifted normal distribution) (advanced setting)"
+    else "No imputation (missing values stay missing; limma fits the observed values)"
   })
 
   .tmt_wiz_step6_summary_ui <- function() {
@@ -835,12 +868,10 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # imputation in tmt_prepare_matrix_for_de(); the model in compute_tmt_de()
     # -> dia_limma_de(). Keep in step with those functions when they change.
     dopt <- as.integer(design_opt)
-    .filter_step <- tags$li(paste0(
-      "Global missingness filter: a protein is kept if at least 50% of its channels ",
-      "are observed in at least one condition (the same protein set for every contrast)"))
+    # Live lines (see tmt_wiz_filter_step / tmt_wiz_impute_step above): they follow the advanced settings.
+    .filter_step <- uiOutput("tmt_wiz_filter_step", container = tags$li)
     # OSMSS 3.2: no k-NN by default on any design (compute_tmt_de(knn_imputation = FALSE)).
-    .impute_step <- tags$li(
-      "No imputation (missing values stay missing; limma fits the observed values)")
+    .impute_step <- uiOutput("tmt_wiz_impute_step", container = tags$li)
     .limma_step <- tags$li(paste0(
       "Limma DE: one model over all conditions",
       if (identical(dopt, 3L)) " plus a plex covariate" else "",
@@ -853,11 +884,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         tags$li("Zero and negative abundances \u2192 missing; log2 transformation"),
         if (!identical(dopt, 1L))
           tags$li("Plex coverage filter: a protein must be quantified in at least half of the plexes"),
-        if (identical(dopt, 1L)) uiOutput("tmt_wiz_norm_step", container = tags$li)
-        else tags$li(if (identical(dopt, 2L))
-          "Column-wise median centering, then IRS normalization (bridge-channel alignment across plexes)"
-        else
-          "Column-wise median centering (each channel shifted to the median of the channel medians)"),
+        if (!identical(dopt, 2L)) uiOutput("tmt_wiz_norm_step", container = tags$li)
+        else tags$li("Column-wise median centering, then IRS normalization (bridge-channel alignment across plexes)"),
         .filter_step, .impute_step, .limma_step
       ),
       limma_qf = tags$ol(class = "small mb-0",

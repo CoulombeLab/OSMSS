@@ -1052,14 +1052,7 @@ server <- function(input, output, session) {
   # Cache invalidation — any change to pipeline config or data clears the
   # summarization cache so the user must re-summarize before running.
   # ===========================================================================
-  observeEvent({
-    rv$lf_pipeline; rv$lf_ip_sub; rv$lf_bait_protein
-    rv$lf_igg_conditions; rv$lf_skip_impute
-    rv$lf_cond_groups; rv$pd_raw_lines
-    rv$lf_shared_peptides; rv$lf_apply_normalization
-    # OSMSS 3.2: covariates and advanced settings are part of the summary too
-    rv$lf_covariates; rv$lf_advanced
-  }, {
+  .lf_invalidate_cache <- function() {
     if (isTRUE(rv$lf_import_in_progress)) return()
     # Skip if the change was triggered by a TMT or PTM upload (pd_raw_lines is
     # shared between DDA and TMT; TMT writes it during its own file upload).
@@ -1104,6 +1097,21 @@ server <- function(input, output, session) {
         ))
       }
     }
+  }
+  observeEvent({
+    rv$lf_pipeline; rv$lf_ip_sub; rv$lf_bait_protein
+    rv$lf_igg_conditions; rv$lf_skip_impute
+    rv$lf_cond_groups; rv$pd_raw_lines
+    rv$lf_shared_peptides; rv$lf_apply_normalization
+  }, .lf_invalidate_cache(), ignoreInit = TRUE)
+  # OSMSS 3.2: covariates and advanced settings are part of the summary too. They
+  # are NULL by default (hence ignoreNULL = FALSE). Values equal to those of the
+  # summary in memory (refilled from a reopened analysis) keep it.
+  observeEvent({ rv$lf_covariates; rv$lf_advanced }, {
+    .c <- rv$lf_master_cache
+    if (!is.null(.c) && advanced_same(.c$advanced, rv$lf_advanced) &&
+        identical(covariates_for_cache(rv$lf_covariates, .c$design_df), .c$covariates)) return()
+    .lf_invalidate_cache()
   }, ignoreInit = TRUE, ignoreNULL = FALSE)   # lf_advanced / lf_covariates are NULL by default
 
 
@@ -1348,13 +1356,32 @@ server <- function(input, output, session) {
     logger("LF Wizard: New file uploaded - previous experiment state reset")
   }
 
+  # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+  .lf_refill_settings <- function() {
+    .c <- rv$lf_master_cache
+    if (is.null(.c)) return(invisible())
+    .d <- .c$design_df
+    if (!length(lf_cov$get()) && length(.c$covariates) && !is.null(.d) &&
+        all(c("sample", "sample_name") %in% names(.d))) {
+      .cv <- covariates_rekey(.c$covariates, setNames(as.character(.d$sample_name), as.character(.d$sample)))
+      lf_cov$set(.cv)
+      rv$lf_covariates <- .cv   # what the covariate step would set; matches the summary
+    }
+    if (is.null(lf_adv$get()) && !is.null(.c$advanced)) {
+      lf_adv$set(advanced_store_from(.c$advanced))
+      rv$lf_advanced <- lf_adv$get()   # set now, together with the covariates, so the
+    }                                  # comparison observer sees both at once
+  }
+
   observeEvent(input$wiz_open, {
+    .lf_refill_settings()
     rv$wizard_step <- 3L
     rv$wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
   })
 
   observeEvent(input$wiz_reopen, {
+    .lf_refill_settings()
     rv$wizard_step <- 3L
     rv$wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
