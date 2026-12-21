@@ -1104,7 +1104,7 @@ server <- function(input, output, session) {
     rv$lf_cond_groups; rv$pd_raw_lines
     rv$lf_shared_peptides; rv$lf_apply_normalization
   }, .lf_invalidate_cache(), ignoreInit = TRUE)
-  # OSMSS 3.2: covariates and advanced settings are part of the summary too. They
+  # OSMSS 4.0: covariates and advanced settings are part of the summary too. They
   # are NULL by default (hence ignoreNULL = FALSE). Values equal to those of the
   # summary in memory (refilled from a reopened analysis) keep it.
   observeEvent({ rv$lf_covariates; rv$lf_advanced }, {

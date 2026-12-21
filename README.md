@@ -25,6 +25,7 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 - [Running OSMSS on a server](#running-osmss-on-a-server)
 - [Troubleshooting](#troubleshooting)
 - [Developer](#developer)
+- [Versions](#versions)
 - [Citing OSMSS](#citing-osmss)
 - [License](#license)
 
@@ -300,6 +301,8 @@ Under **Saved Experiments**, OSMSS saves a finished analysis as a `.zip` file so
 
 Reloading is currently supported for the protein routes and for the DIA-PTM and TMT-PTM routes.
 
+From OSMSS 4.0, every saved experiment records the OSMSS version that made it. Opening one made with an earlier version shows a notice: OSMSS 4.0 changed default analyses after peer review, so upload the data again and save a new experiment for results that match the current version.
+
 ---
 
 ## Data sent to external services
@@ -355,6 +358,20 @@ University of Michigan Medical School, Ann Arbor, MI\
 [erezco@umich.edu](mailto:erezco@umich.edu)
 
 2026
+
+---
+
+## Versions
+
+OSMSS releases are numbered *major.minor.patch* (for example 4.0.0, written 4.0). The number is a promise about results: within one major version, the same data and the same choices give the same results.
+
+- **Major (5.0):** the default results change for the same input (a different default model, filter, normalization or imputation), or experiments saved with the previous version can no longer be used as they are.
+- **Minor (4.1):** new features, inputs or options; the default results do not change.
+- **Patch (4.0.1):** corrections that change no result, or the correction of a documented error, stated in the release notes.
+
+Every release is archived on Zenodo with its own DOI, and the methods text names the version that produced it. OSMSS's self-test checks known answers on simulated data for every upload route; when those answers change, the release is a major one.
+
+OSMSS 4.0 is a major release: it changed default analyses after peer review (no k-NN imputation by default; one weighted limma model across all conditions for DIA; Proteome Discoverer proteins with High FDR confidence only). Results from 3.x and 4.0 are therefore not directly comparable.
 
 ---
 

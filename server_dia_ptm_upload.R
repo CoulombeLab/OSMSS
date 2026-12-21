@@ -1026,7 +1026,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
     rv$dia_ptm_master_cache <- advanced_apply(result, ptm_adv$get(), logger)
     logger(paste0("[DIA PTM] Summarization stored (",
                   toupper(sw), if (ptm_only) ", PTM only" else "", "): ",
@@ -1431,8 +1431,11 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
 
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- OSMSS_VERSION
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- OSMSS_VERSION
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

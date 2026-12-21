@@ -390,9 +390,9 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de &&
                                           identical(rv$dia_ptm_software, "maxquant") &&
                                           identical(cache$acquisition_mode, "dda"))
-        "No k-NN imputation is performed at this step (OSMSS 3.2 default). MaxQuant DDA data were already imputed (left-censored, as in Perseus) when the files were summarized, so the models are fitted on those values."
+        "No k-NN imputation is performed at this step (OSMSS 4.0 default). MaxQuant DDA data were already imputed (left-censored, as in Perseus) when the files were summarized, so the models are fitted on those values."
       else if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
-        "No imputation is performed (OSMSS 3.2 default): all three models are fitted by lmFit on the observed values only."
+        "No imputation is performed (OSMSS 4.0 default): all three models are fitted by lmFit on the observed values only."
       else if (is_tmt_ptm_de)
         "No imputation is performed on any matrix on this route: dia_ptm_limma_de() disables k-NN for pd_tmt caches. All three models are fitted by lmFit on the observed values only."
       else paste0(

@@ -2495,7 +2495,7 @@ title = tags$a(
           card_header("Welcome to OSMSS"),
           card_body(
             h3("One Stop MS Shop (OSMSS)"),
-            p(paste0("Version ", OSMSS_VERSION, " (July 8th, 2026)"), br(), br(), "A bioinformatics suite for analysis of protein-level MS data and phosphoproteomics.",
+            p(paste0("Version ", OSMSS_VERSION, " (", OSMSS_RELEASE_DATE, ")"), br(), br(), "A bioinformatics suite for analysis of protein-level MS data and phosphoproteomics.",
               br(), "Select a module from the navigation to begin."),
             # News & updates: collapsed by default, newest first
             tags$details(class = "alert alert-info py-2 px-3 mb-3",

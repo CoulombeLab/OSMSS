@@ -293,6 +293,12 @@ server_prerun <- function(input, output, session, rv, logger) {
     # This prevents old dataset settings (like Bait proteins) from bleeding over!
     rv$reset_experiment_state()
 
+    .ver_note <- saved_version_notice(bundle$osmss_version)
+    if (!is.null(.ver_note)) {
+      showNotification(.ver_note, type = "warning", duration = NULL)
+      logger(paste0("[Prerun] Saved experiment from OSMSS ", bundle$osmss_version %||% "< 4.0", ": version notice shown"))
+    }
+
     type <- bundle$type %||% "unknown"
     is_ptm <- FALSE
     

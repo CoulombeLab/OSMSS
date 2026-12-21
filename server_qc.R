@@ -89,7 +89,7 @@ server_qc <- function(input, output, session, rv, logger) {
       paste0("Normalization: ", qc$norm_label, "."),
       if (!isTRUE(qc$has_before))
         tagList(tags$br(), tags$i("No copy of the data before normalization is available for this summary ",
-                                  "(summaries made before OSMSS 3.2 do not keep one); summarize again to see it.")),
+                                  "(summaries made before OSMSS 4.0 do not keep one); summarize again to see it.")),
       if (!is.null(chk) && nzchar(chk$message %||% ""))
         tagList(tags$br(), "Before normalization: ", chk$message))
   })

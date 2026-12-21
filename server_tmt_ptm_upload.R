@@ -1133,7 +1133,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
     result <- advanced_apply(result, tmt_ptm_adv$get(), logger)
     rv$dia_ptm_master_cache            <- result
     ptm_upl_rv$summarization_done      <- TRUE
@@ -1376,8 +1376,11 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
 
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- OSMSS_VERSION
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- OSMSS_VERSION
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

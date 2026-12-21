@@ -661,8 +661,11 @@ server_de <- function(input, output, session, rv, logger) {
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- OSMSS_VERSION
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- OSMSS_VERSION
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
@@ -1181,7 +1184,7 @@ observeEvent(input$prerun_bait_confirm, {
           subject_pairing  = rv$dia_subject_pairing,
           factorial_design = rv$dia_factorial_design,
           perseus_lod      = isTRUE(de_rv$dia_use_lod),
-          # OSMSS 3.2: one limma model over all conditions with per-condition
+          # OSMSS 4.0: one limma model over all conditions with per-condition
           # sample weights (arrayWeights, var.group). Perseus LOD mode is a
           # two-group Welch test and keeps the two compared conditions.
           fit_all_groups    = !isTRUE(de_rv$dia_use_lod),

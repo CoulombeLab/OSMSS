@@ -49,7 +49,7 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
         saveRDS(list(type = "lf_summarization_empty", error = "No cache"), file)
         return()
       }
-      saveRDS(list(type = "lf_summarization", version = 1L,
+      saveRDS(list(type = "lf_summarization", version = 1L, osmss_version = OSMSS_VERSION,
                    cache = cache, meta = rv$lf_master_cache_meta), file)
       logger("TCL: Summarization exported")
     }

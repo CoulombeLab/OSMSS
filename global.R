@@ -3,8 +3,27 @@
 # Shared libraries, constants, and helper functions used across all modules.
 # ============================================================================
 
-# OSMSS release version: shown on the welcome screen and printed in the methods text.
-OSMSS_VERSION <- "3.1"
+# OSMSS release version: shown on the welcome screen, printed in the methods text
+# and stored in every saved experiment. How to number a release: README, "Versions".
+OSMSS_VERSION <- "4.0"
+# Release date for the welcome screen; set when the release is made.
+OSMSS_RELEASE_DATE <- "in preparation"
+
+# Notice for a saved experiment made before OSMSS 4.0 (no osmss_version, or an
+# older one): 4.0 changed default analyses, so its results may differ from what
+# the current version gives for the same data. NULL when no notice is needed.
+saved_version_notice <- function(bundle_version) {
+  v <- as.character(bundle_version %||% "")[1]
+  older <- !nzchar(v) || is.na(v) ||
+           isTRUE(tryCatch(suppressWarnings(utils::compareVersion(v, "4.0")) < 0, error = function(e) TRUE))
+  if (!older) return(NULL)
+  paste0("This saved experiment was made with ",
+         if (nzchar(v) && !is.na(v)) paste0("OSMSS ", v) else "an OSMSS version before 4.0",
+         ". OSMSS ", OSMSS_VERSION, " changed default analyses after peer review (no k-NN imputation ",
+         "by default, one weighted limma model across all DIA conditions, Proteome Discoverer proteins ",
+         "with High FDR confidence only), so its results can differ from what this version gives for ",
+         "the same data. We strongly suggest uploading the data again and saving a new experiment.")
+}
 
 # === PERSISTENT FILE LOGGING ==================================================
 # Writes structured log entries to logs/ directory. Survives crashes.
@@ -7623,13 +7642,13 @@ osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
 #   qc_collect()  -> list(after, before, cond, label, colors, normalized, ...)
 #     after   log2 matrix the analysis uses (after OSMSS normalization)
 #     before  the same proteins and samples before OSMSS normalization, or NULL
-#             (summaries made before OSMSS 3.2 do not keep it)
+#             (summaries made before OSMSS 4.0 do not keep it)
 # Columns are ordered by condition. Box plots are drawn from precomputed
 # quartiles, so the browser never receives the whole matrix.
 
 qc_norm_label <- function(cache, source) {
   if (!is.null(cache$qc_norm_label)) return(cache$qc_norm_label)
-  # OSMSS 3.2: a normalization chosen in the wizard's advanced settings
+  # OSMSS 4.0: a normalization chosen in the wizard's advanced settings
   if (isTRUE(cache$advanced$normalization_applied) && !is.null(cache$advanced$normalization))
     return(paste0(ADVANCED_NORM_LABELS[[cache$advanced$normalization]], " (advanced setting)"))
   if (identical(source, "tmt")) return(cache$normalization %||% "not recorded")
@@ -7932,7 +7951,7 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
 }
 
 # === ADVANCED SETTINGS ========================================================
-# OSMSS 3.2 (reviewer points A6 / B2). A closed "Advanced settings" panel in the
+# OSMSS 4.0 (reviewer points A6 / B2). A closed "Advanced settings" panel in the
 # summarize step of every upload wizard lets a person replace three defaults:
 # normalization, imputation before a limma test, and the missing-value cutoff.
 # The defaults stay as benchmarked; every override is kept with the summary as
@@ -8867,7 +8886,7 @@ compute_proda_de <- function(
                      " protein(s) with no observation in either ", ctrl_label,
                      " or ", cond_label, "; ", nrow(mat_sub), " retained"))
   }
-  # OSMSS 3.2 advanced setting: a minimum share of samples with a value in BOTH
+  # OSMSS 4.0 advanced setting: a minimum share of samples with a value in BOTH
   # compared conditions (default: none; proDA models the missing values).
   .n_adv_cutoff_removed <- 0L
   .adv_removed_df <- NULL
@@ -9142,7 +9161,7 @@ compute_proda_de <- function(
     else if (subject_in_model)             ~ subject + condition
     else                                   ~ condition
   }
-  # ── Covariates from the upload wizard (OSMSS 3.2, reviewer point A3) ─────
+  # ── Covariates from the upload wizard (OSMSS 4.0, reviewer point A3) ─────
   # Added as numeric model columns (dummies for categories, centred numbers);
   # dropped with a reason when confounded for the samples fitted here.
   .cov_res <- list(used = NULL, dropped = NULL)
@@ -10347,7 +10366,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
                                       knn_k                = 10L,
                                       impute_knn           = FALSE,
                                       logger               = message) {
-  # impute_knn: OSMSS 3.2 fits limma on observed values by default (reviewer
+  # impute_knn: OSMSS 4.0 fits limma on observed values by default (reviewer
   # point B1); k-NN imputation runs only when the person turns it on.
 
   n_before        <- nrow(protein_matrix)
@@ -10600,7 +10619,7 @@ compute_tmt_de <- function(
     tmt_analysis_route = NULL,
     acc_to_gene        = NULL,
     logger_fn          = message,
-    # OSMSS 3.2: off by default; limma fits observed values. The wizard's advanced
+    # OSMSS 4.0: off by default; limma fits observed values. The wizard's advanced
     # settings (tmt_master_cache$advanced) can turn on k-NN or MinProb and change
     # the cutoff; bridge (IRS) designs never impute.
     knn_imputation     = identical(tmt_master_cache$advanced$imputation, "knn"),
@@ -10652,7 +10671,7 @@ compute_tmt_de <- function(
       # one-condition-missing table flags single-peptide proteins, which appear
       # there disproportionately for mechanical reasons. Never used in the model.
       pep_count      = tmt_master_cache$pep_count_per_protein,
-      # Covariates from the upload wizard, keyed by channel column (OSMSS 3.2)
+      # Covariates from the upload wizard, keyed by channel column (OSMSS 4.0)
       covariates     = tmt_master_cache$covariates
     )
       # For design_opt=3: build run-covariate batch_groups from Mixture column
@@ -10713,7 +10732,7 @@ compute_tmt_de <- function(
     route_imputation         <- .prep$route_imputation
     # The spine always filters, on every route.
     global_filter_applied    <- TRUE
-    # OSMSS 3.2 advanced setting: left-censored (MinProb) fill of every missing
+    # OSMSS 4.0 advanced setting: left-censored (MinProb) fill of every missing
     # value that passed the cutoff, once for all contrasts. Bridge designs never impute.
     if (isTRUE(minprob_imputation) && !identical(as.integer(design_opt), 2L)) {
       .mp <- advanced_minprob_fill(tmt_cache$protein_matrix)
@@ -11919,7 +11938,7 @@ diann_read_fp_workflow <- function(path) {
 # unit / normalized_label only change the wording of the message (TMT passes
 # "channel" / "cross-channel normalized"); the defaults give the DIA wording.
 # -----------------------------------------------------------------------------
-# Run against reference across intensities (OSMSS 3.2, reviewer point on the
+# Run against reference across intensities (OSMSS 4.0, reviewer point on the
 # run-median check). For each condition with at least 2 runs, the reference is
 # the per-protein mean (log2) of its runs (a median would hide offsets when a
 # condition has 3 runs, as the middle run becomes the reference); each run's log2 ratio to that reference is
@@ -12332,7 +12351,7 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
 # Returns: list(result_df, fit_object, contrast, n_tested, n_imputed, comparison)
 # -----------------------------------------------------------------------------
 dia_limma_de <- function(cache, cond_test, cond_ref,
-                          # OSMSS 3.2 (A6): the wizard's advanced settings, kept with
+                          # OSMSS 4.0 (A6): the wizard's advanced settings, kept with
                           # the summary, can change the cutoff and the imputation
                           min_valid_frac   = cache$advanced$min_valid_frac %||% 0.5,
                           require_both     = TRUE,
@@ -12340,7 +12359,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           impute_max_miss_per_cond = NULL,   # DEPRECATED - see max_missing_per_cond
                           max_missing_per_cond     = 1L,
                           knn_k                    = 10L,
-                          # OSMSS 3.2 (reviewer point B1): no k-NN imputation unless
+                          # OSMSS 4.0 (reviewer point B1): no k-NN imputation unless
                           # the person turns it on; limma fits observed values.
                           knn_imputation           = identical(cache$advanced$imputation, "knn"),
                           minprob_imputation       = identical(cache$advanced$imputation, "minprob"),
@@ -12351,7 +12370,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           perseus_lod      = FALSE,
                           observed_mat     = NULL,
                           use_array_weights = FALSE,
-                          # OSMSS 3.2 (reviewer point A3): sample covariates from the
+                          # OSMSS 4.0 (reviewer point A3): sample covariates from the
                           # upload wizard, kept with the summary; list() turns them off
                           covariates       = cache$covariates,
                           logger           = message) {
@@ -12381,7 +12400,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   # and gives every comparison one consistent empirical Bayes prior.
   #
   # CURRENT STATE:
-  #   - TMT (compute_tmt_de) and the DIA DE screen (OSMSS 3.2+) pass TRUE together
+  #   - TMT (compute_tmt_de) and the DIA DE screen (OSMSS 4.0+) pass TRUE together
   #     with use_array_weights = TRUE: one model over every condition, with
   #     per-condition sample weights (limma::arrayWeights, var.group = condition),
   #     so a noisier condition contributes less to the pooled residual variance.
@@ -12511,7 +12530,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                       "retained."))
     }
 } else if (n_before_imp > 0 && isTRUE(minprob_imputation) && !isTRUE(knn_imputation)) {
-    # OSMSS 3.2 advanced setting: left-censored (MinProb) fill of every missing
+    # OSMSS 4.0 advanced setting: left-censored (MinProb) fill of every missing
     # value that passed the cutoff, in the compared conditions' columns (as k-NN).
     .imp_cols_mp <- if (isTRUE(fit_all_groups) && !.is_factorial)
                       sort(c(which(group_vec == cond_test), which(group_vec == cond_ref)))
@@ -15434,13 +15453,13 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               batch_groups     = NULL,
                               batch_for_model  = FALSE,
                               subject_pairing  = NULL,
-                              # OSMSS 3.2 (reviewer point B1): k-NN only when the
+                              # OSMSS 4.0 (reviewer point B1): k-NN only when the
                               # person turns it on; limma fits observed values.
-                              # OSMSS 3.2 (A6): the wizard's advanced settings, kept
+                              # OSMSS 4.0 (A6): the wizard's advanced settings, kept
                               # with the summary, choose k-NN or MinProb and the cutoff.
                               knn_imputation   = identical(cache$advanced$imputation, "knn"),
                               minprob_imputation = identical(cache$advanced$imputation, "minprob"),
-                              # OSMSS 3.2 (reviewer point A3): covariates from the
+                              # OSMSS 4.0 (reviewer point A3): covariates from the
                               # upload wizard, keyed by design_df$sample_name
                               covariates       = cache$covariates,
                               logger           = message) {
@@ -15598,7 +15617,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     .scale_thr    <- !isTRUE(cache$software == "pd_tmt") &&
                      !identical(cache$acquisition_mode, "dda")
     .grp_sizes    <- table(group_vec)
-    # OSMSS 3.2 (A6): an advanced cutoff replaces the 50% share on every route,
+    # OSMSS 4.0 (A6): an advanced cutoff replaces the 50% share on every route,
     # keeping the floor of de_min_valid_per_cond.
     .adv_frac     <- cache$advanced$min_valid_frac
     de_min_valid_effective <- vapply(names(.grp_sizes), function(.g)
@@ -15690,7 +15709,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_minprob_values   <- 0L
     knn_scope          <- "none"
     if (isTRUE(use_minprob) && !use_knn && n_before_imp > 0) {
-      # OSMSS 3.2 advanced setting: left-censored (MinProb) fill; the column
+      # OSMSS 4.0 advanced setting: left-censored (MinProb) fill; the column
       # statistics come from the whole matrix (every site of that sample).
       .mp <- advanced_minprob_fill(sub_mat, ref = mat)
       sub_mat          <- .mp$mat

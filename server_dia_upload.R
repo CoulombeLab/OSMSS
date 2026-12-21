@@ -840,7 +840,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
     rv$dia_master_cache <- advanced_apply(result, dia_adv$get(), logger)
     rv$dia_master_cache_meta <- list(
       pipeline      = "dia",
@@ -1205,8 +1205,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- OSMSS_VERSION
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- OSMSS_VERSION
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

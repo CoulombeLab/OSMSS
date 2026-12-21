@@ -118,7 +118,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # Channels left out at the design step (not in annotation_map): reported in
     # the methods text, and kept with the cache so an exported bundle carries them.
     result$excluded_channels <- tmt_upl_rv$excluded_channels %||% character(0)
-    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
     result <- advanced_apply(result, tmt_adv$get(), logger)
     tmt_upl_rv$limma_cache   <- result
     rv$tmt_limma_cache       <- result
@@ -866,7 +866,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     dopt <- as.integer(design_opt)
     # Live lines (see tmt_wiz_filter_step / tmt_wiz_impute_step above): they follow the advanced settings.
     .filter_step <- uiOutput("tmt_wiz_filter_step", container = tags$li)
-    # OSMSS 3.2: no k-NN by default on any design (compute_tmt_de(knn_imputation = FALSE)).
+    # OSMSS 4.0: no k-NN by default on any design (compute_tmt_de(knn_imputation = FALSE)).
     .impute_step <- uiOutput("tmt_wiz_impute_step", container = tags$li)
     .limma_step <- tags$li(paste0(
       "Limma DE: one model over all conditions",
@@ -1364,8 +1364,11 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- OSMSS_VERSION
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- OSMSS_VERSION
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

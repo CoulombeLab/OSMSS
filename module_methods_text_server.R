@@ -604,7 +604,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "variance moderation (eBayes with trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE) and ",
             "Benjamini\u2013Hochberg p-value adjustment. The trend\u2009=\u2009TRUE option explicitly models the ",
             "mean-intensity variance relationship common in label-free mass spectrometry data.",
-            # Model scope. OSMSS 3.2+: always all conditions, with per-condition
+            # Model scope. OSMSS 4.0+: always all conditions, with per-condition
             # weights (array_weights_applied present). Results from 3.1 carry
             # fit_scope_reason from the former 1.5-fold rule and keep that text.
             if (!is.null(de$array_weights_applied) && isTRUE(de$fit_all_groups)) {
@@ -1104,7 +1104,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
           )
           sentences <- c(sentences, subj_sent)
         }
-        # Covariates (OSMSS 3.2)
+        # Covariates (OSMSS 4.0)
         .cvs <- covariate_methods_sentence(de$covariates_used, de$covariates_dropped, engine = "proDA")
         if (nzchar(.cvs)) {
           if (length(de$covariates_used) && isTRUE(as.integer(de$n_test_welch_t %||% 0L) > 0L))
@@ -2347,7 +2347,7 @@ hierarchical clustering distance only."))
       # Each route has its own failure mechanism: per-plex k-NN failure within
       # plexes, a channel over the colmax limit globally.
       .route_failed <- if (isTRUE(tv$within_plex_knn)) .n_pfail > 0L else .n_cmax > 0L
-      # OSMSS 3.2+: imputation is off unless the person turned it on. Results made
+      # OSMSS 4.0+: imputation is off unless the person turned it on. Results made
       # before (no knn_imputation field) keep the descriptions below.
       impute_sent <- if (identical(tv$route_imputation, "minprob")) {
         paste0("Missing values among the proteins that passed the coverage filter were imputed by ",
