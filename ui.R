@@ -2708,6 +2708,9 @@ title = tags$a(
           nav_panel("Methods",
             methodsTextUI("de_methods")
           ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("de_script")
+          ),
           # NMAR tab -- DIA only; content managed server-side via de_nmar_content_ui
           nav_panel(
             title = tagList(icon("microscope"), " NMAR Analysis"),

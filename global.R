@@ -11482,6 +11482,7 @@ compute_tmt_de <- function(
 # === REUSABLE UI/SERVER MODULES ===============================================
 source("module_methods_text_ui.R",     local = FALSE)
 source("module_methods_text_server.R", local = FALSE)
+source("module_script.R",               local = FALSE)   # OSMSS 4.0: Script tab (A8)
 
 # =============================================================================
 # DIA LABEL-FREE FUNCTIONS

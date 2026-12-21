@@ -187,6 +187,17 @@ server_de <- function(input, output, session, rv, logger) {
   # ===========================================================================
   methodsTextServer("de_methods", provenance = rv$provenance, section = "de")
 
+  # OSMSS 4.0 (A8): Script tab - R code of what ran, from the step log
+  scriptServer("de_script",
+    log_fn    = reactive(rv$dia_step_log),
+    target_fn = reactive(de_rv$dia_script_target),
+    note_fn   = reactive({
+      src <- rv$data_source %||% ""
+      if (nzchar(src) && !identical(src, "dia"))
+        "The script is written for DIA data so far; the other data types follow before the OSMSS 4.0 release."
+      else NULL
+    }))
+
   # ===========================================================================
   # DIA  -" expose reactive flags for conditionalPanel
   # ===========================================================================
@@ -1207,6 +1218,7 @@ observeEvent(input$prerun_bait_confirm, {
     if (!is.null(result$error)) {
       showNotification(paste0("DE failed: ", result$error), type = "error"); return()
     }
+    de_rv$dia_script_target <- .dia_de_id   # the presence/absence step, when it runs, replaces this below
 
     rdf <- result$result_df
     n_res <- nrow(rdf)
@@ -1371,6 +1383,9 @@ observeEvent(input$prerun_bait_confirm, {
         error = function(e) { logger(paste0("[NMAR] Error: ", e$message)); NULL }
       )
       de_rv$dia_nmar_result <- nmar_df
+      .pa_id <- paste0("presence/absence: ", cond_test, " vs ", cond_ref)
+      if (!is.null(nmar_df) && .pa_id %in% vapply(isolate(rv$dia_step_log)$steps %||% list(), `[[`, "", "id"))
+        de_rv$dia_script_target <- .pa_id
       # Provenance was written above, before NMAR ran, so n_nmar was stale
       # (0 on first run, previous comparison's count thereafter). Correct it now.
       rv$provenance$de$n_nmar <- if (!is.null(nmar_df)) nrow(nmar_df) else 0L

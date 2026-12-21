@@ -1,0 +1,219 @@
+# module_script.R ==============================================================
+# OSMSS 4.0 (reviewer point A8): the Script tab. Writes the step log (global.R,
+# "STEP LOG") out as R code that reruns an analysis outside OSMSS:
+#   Part 1 - the source of every OSMSS function and constant the analysis uses
+#            (found by following calls from the logged functions), copied from
+#            the running code, with the packages they need;
+#   Part 2 - the run: the input file location, then one call per logged step,
+#            with the choices that were made, in the order they ran.
+# The script stops at the analysis result (tables), not at plots.
+# ==============================================================================
+
+.SCRIPT_BASE_PKGS <- c("base", "stats", "utils", "methods", "graphics", "grDevices", "datasets")
+
+# R code for a value: deparse without line noise.
+.script_deparse <- function(x) {
+  d <- deparse(x, width.cutoff = 70L,
+               control = c("keepNA", "keepInteger", "niceNames", "showAttributes"))
+  paste(d, collapse = "\n")
+}
+
+# A step id as an R variable name ("de: Treated vs Control" -> de_Treated_vs_Control).
+.script_var <- function(ids) {
+  v <- gsub("^_+|_+$", "", gsub("[^A-Za-z0-9]+", "_", ids))
+  v[!grepl("^[A-Za-z]", v)] <- paste0("step_", v[!grepl("^[A-Za-z]", v)])
+  make.unique(v, sep = "_")
+}
+
+.script_ref <- function(var, path) {
+  out <- var
+  for (p in path) out <- paste0(out, if (make.names(p) == p) paste0("$", p) else paste0("[[", .script_deparse(p), "]]"))
+  out
+}
+
+# OSMSS functions and constants that `names` use, directly or through each
+# other, in the order found. Calls by name in a string (do.call("f"), get("f"))
+# are followed when the string names an OSMSS function.
+osmss_script_dependencies <- function(names, env = globalenv()) {
+  is_osmss <- function(x) exists(x, envir = env, inherits = FALSE)
+  found <- character(0); queue <- names; pkgs <- character(0)
+  while (length(queue)) {
+    nm <- queue[1]; queue <- queue[-1]
+    if (nm %in% found || !is_osmss(nm)) next
+    found <- c(found, nm)
+    obj <- get(nm, envir = env, inherits = FALSE)
+    if (!is.function(obj)) next
+    g <- codetools::findGlobals(obj, merge = FALSE)
+    used <- unique(c(g$functions, g$variables))
+    txt  <- paste(deparse(obj), collapse = "\n")
+    strs <- unique(regmatches(txt, gregexpr('"[A-Za-z.][A-Za-z0-9._]*"', txt))[[1]])
+    strs <- gsub('"', "", strs)
+    strs <- strs[vapply(strs, function(s) is_osmss(s) && is.function(get(s, envir = env)), logical(1))]
+    own  <- c(used[vapply(used, is_osmss, logical(1))], strs)
+    queue <- c(queue, setdiff(own, c(found, queue)))
+    other <- setdiff(used, own)
+    for (o in other) {
+      w <- tryCatch(find(o), error = function(e) character(0))
+      w <- sub("^package:", "", w[startsWith(w, "package:")])
+      if (length(w) && !(w[1] %in% .SCRIPT_BASE_PKGS)) pkgs <- c(pkgs, w[1])
+    }
+  }
+  list(objects = found, packages = unique(pkgs))
+}
+
+.script_object_source <- function(nm, env = globalenv()) {
+  obj <- get(nm, envir = env, inherits = FALSE)
+  if (is.function(obj)) {
+    sr <- attr(obj, "srcref")
+    body <- if (!is.null(sr)) paste(as.character(sr), collapse = "\n") else paste(deparse(obj), collapse = "\n")
+    lhs  <- if (make.names(nm) == nm) nm else paste0("`", nm, "`")
+    return(paste0(lhs, " <- ", body))
+  }
+  if (utils::object.size(obj) > 2e5)
+    return(paste0("# ", nm, ": a data object of ", format(utils::object.size(obj), units = "auto"),
+                  " used by OSMSS; load it from OSMSS's global.R"))
+  paste0(nm, " <- ", .script_deparse(obj))
+}
+
+# The script behind step `target` of `log`. Returns list(functions, run) as
+# text, or list(error = "...") when the log cannot give a complete script.
+osmss_script <- function(log, target, env = globalenv()) {
+  if (is.null(log) || !length(log$steps))
+    return(list(error = paste0("This analysis has no record of its steps. Analyses reopened from a saved ",
+      "experiment made before OSMSS 4.0 have none: upload the data again to get the script.")))
+  ids <- vapply(log$steps, `[[`, "", "id")
+  if (!(target %in% ids)) return(list(error = "Run the analysis to see its script."))
+  steps <- osmss_log_chain(log, target)
+  sids  <- vapply(steps, `[[`, "", "id")
+  srcs  <- unlist(lapply(steps, function(s) vapply(s$from, function(r) r$step, "")))
+  if (length(setdiff(srcs, sids)) || !any(vapply(steps, function(s)
+        any(vapply(s$args, inherits, logical(1), "osmss_input")), logical(1))))
+    return(list(error = paste0("Part of this analysis was reopened from a saved experiment made before ",
+      "OSMSS 4.0, which has no record of how its summary was made: upload the data again to get the full script.")))
+  vars <- stats::setNames(.script_var(sids), sids)
+  fns  <- unique(vapply(steps, `[[`, "", "fn"))
+  dep  <- osmss_script_dependencies(fns, env)
+  objs <- dep$objects
+  # Constants first (functions may refer to them when called, not when defined)
+  is_fun <- vapply(objs, function(o) is.function(get(o, envir = env, inherits = FALSE)), logical(1))
+  objs <- c(objs[!is_fun], sort(objs[is_fun]))
+  pk <- log$session$packages %||% character(0)
+  pk_txt <- if (length(pk)) paste(paste0(names(pk), " ", pk), collapse = ", ") else "not recorded"
+
+  functions <- paste(c(
+    paste0("# ==== Part 1 of 2: the OSMSS functions this analysis uses ====================="),
+    paste0("# Copied unchanged from OSMSS ", log$osmss_version %||% OSMSS_VERSION, " (", OSMSS_URL, ", file global.R),"),
+    "# GPL-3.0-or-later. Run this part first: it loads the packages and defines the functions.",
+    paste0("# The analysis ran with R ", log$session$R %||% "?", "; ", pk_txt, "."),
+    if (length(dep$packages)) c(
+      "suppressPackageStartupMessages({",
+      paste0("  library(", sort(dep$packages), ")"),
+      "})"),
+    "",
+    unlist(lapply(objs, function(o) c(.script_object_source(o, env), ""))),
+    "# ==== End of part 1 ============================================================"
+  ), collapse = "\n")
+
+  run <- character(0)
+  run <- c(run,
+    "# ==== Part 2 of 2: the analysis as it ran in OSMSS ============================",
+    paste0("# Recorded by OSMSS ", log$osmss_version %||% OSMSS_VERSION, " on ", log$created %||% "?",
+           ". Every call below is a step OSMSS ran, with the choices made in the app."),
+    "# Steps that use random numbers set a fixed seed themselves, so a rerun gives the same numbers.",
+    "",
+    "# Where your input file is: replace the text in quotes with the file's location on this computer.")
+  used_inputs <- unique(unlist(lapply(steps, function(s)
+    vapply(Filter(function(a) inherits(a, "osmss_input"), s$args), function(a) a$input, ""))))
+  for (k in used_inputs) {
+    fp <- log$files[[k]]
+    run <- c(run,
+      paste0(k, " <- \"INPUT FILE LOCATION\"   # ", fp$role, ", ",
+             format(fp$bytes, big.mark = ","), " bytes, ", fp$n_columns, " columns"),
+      paste0("if (!identical(unname(tools::md5sum(", k, ")), \"", fp$md5, "\"))"),
+      paste0("  warning(\"", k, " is not the file that was analysed in OSMSS (its checksum differs).\")"))
+  }
+  for (i in seq_along(steps)) {
+    s <- steps[[i]]
+    args <- c(
+      lapply(s$args, function(a) if (inherits(a, "osmss_input")) a$input else .script_deparse(a)),
+      lapply(s$from, function(r) .script_ref(vars[[r$step]], r$path)))
+    args <- args[c(intersect(names(formals(get(s$fn, envir = env))), names(args)),
+                   setdiff(names(args), names(formals(get(s$fn, envir = env)))))]
+    al <- vapply(names(args), function(n) {
+      v <- gsub("\n", "\n    ", args[[n]], fixed = TRUE)
+      paste0("  ", n, " = ", v)
+    }, "")
+    run <- c(run, "",
+      paste0("# Step ", i, ": ", s$id),
+      paste0(vars[[s$id]], " <- ", s$fn, "("),
+      paste0(paste(al, collapse = ",\n"), ")"))
+  }
+  run <- c(run, "",
+    paste0("# The result: ", vars[[target]], " (the same object OSMSS used to show this analysis)."),
+    "# ==== End of part 2 ============================================================")
+  list(functions = functions, run = paste(run, collapse = "\n"), target_var = vars[[target]],
+       n_steps = length(steps), n_objects = length(objs))
+}
+
+# ---- UI and server ------------------------------------------------------------
+scriptUI <- function(id) {
+  ns <- NS(id)
+  # Copies Part 1 + Part 2. The Clipboard API needs a secure page (https or
+  # localhost); on a server reached over plain http, fall back to execCommand.
+  copy_js <- paste0(
+    "(function(){ var a = document.getElementById('", ns("part1"), "'), b = document.getElementById('", ns("part2"), "');",
+    "if (!a || !b) return; var txt = a.textContent + '\\n\\n' + b.textContent;",
+    "var btn = document.getElementById('", ns("copy_btn"), "'), lab = btn.innerHTML;",
+    "var done = function() { btn.innerHTML = '<i class=\"fa fa-check\"></i> Copied!'; setTimeout(function() { btn.innerHTML = lab; }, 2000); };",
+    "var old = function() { var t = document.createElement('textarea'); t.value = txt; t.style.position = 'fixed'; t.style.opacity = '0';",
+    "  document.body.appendChild(t); t.select(); var ok = false; try { ok = document.execCommand('copy'); } catch (e) {}",
+    "  document.body.removeChild(t); if (ok) done(); else alert('Copying is blocked in this browser. Please use Download .R instead.'); };",
+    "if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt).then(done, old); else old(); })();")
+  tags$div(class = "card mt-3",
+    tags$div(class = "card-header d-flex justify-content-between align-items-center flex-wrap gap-2",
+      tags$span(icon("code"), " R script of this analysis"),
+      tags$div(class = "d-flex gap-2",
+        tags$button(id = ns("copy_btn"), class = "btn btn-outline-secondary btn-sm", onclick = copy_js,
+                    icon("copy"), " Copy full script and functions for manual audit/run"),
+        downloadButton(ns("download"), "Download .R", class = "btn-outline-secondary btn-sm"))),
+    tags$div(class = "card-body", uiOutput(ns("body"))))
+}
+
+# log_fn: reactive giving the step log; target_fn: reactive giving the id of
+# the step whose result this tab's analysis shows.
+# note_fn (optional): a reactive giving a message to show instead (e.g. a data
+# type whose steps are not logged yet), or NULL.
+scriptServer <- function(id, log_fn, target_fn, note_fn = function() NULL) {
+  moduleServer(id, function(input, output, session) {
+    ns <- session$ns
+    script <- reactive({
+      nt <- note_fn()
+      if (!is.null(nt)) return(list(error = nt))
+      tg <- target_fn()
+      if (is.null(tg) || !nzchar(tg)) return(list(error = "Run the analysis to see its script."))
+      tryCatch(osmss_script(log_fn(), tg),
+               error = function(e) list(error = paste0("The script could not be written: ", conditionMessage(e))))
+    })
+    pre_style <- "max-height: 420px; overflow: auto; font-size: 0.78em; background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 6px; padding: 10px; white-space: pre;"
+    output$body <- renderUI({
+      s <- script()
+      if (!is.null(s$error)) return(tags$p(class = "text-muted fst-italic", s$error))
+      tagList(
+        tags$p(class = "small text-muted mb-2",
+          "R code that reruns this analysis outside OSMSS, from your input file to the result shown here, ",
+          "with the choices you made. Part 1 holds the OSMSS functions it uses, copied from OSMSS; Part 2 is the ",
+          "run. Copy both into R (or download them), set the input file location at the top of Part 2, and run. ",
+          "Plots and display options are not included."),
+        tags$h6(class = "mt-2", paste0("Part 1: OSMSS functions used (", s$n_objects, ")")),
+        tags$pre(id = ns("part1"), style = pre_style, s$functions),
+        tags$h6(class = "mt-3", paste0("Part 2: the run (", s$n_steps, " steps)")),
+        tags$pre(id = ns("part2"), style = pre_style, s$run))
+    })
+    output$download <- downloadHandler(
+      filename = function() paste0("OSMSS_script_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".R"),
+      content = function(file) {
+        s <- script()
+        writeLines(if (!is.null(s$error)) paste0("# ", s$error) else c(s$functions, "", s$run), file)
+      })
+  })
+}
