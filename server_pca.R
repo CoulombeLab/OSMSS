@@ -184,6 +184,29 @@ server_pca <- function(input, output, session, rv, logger) {
   # =========================================================================
   # RUN PCA - Dispatcher
   # =========================================================================
+  # Uncorrected PCA tab: kept whenever batch or covariates were removed from the
+  # main PCA, so the two can be compared. mat_ps: samples x features, before.
+  .pca_save_uncorrected <- function(mat_ps, groups, batch, covs, cc, labels = rownames(mat_ps)) {
+    if (!isTRUE(cc$batch_removed) && !isTRUE(cc$covariates_removed)) {
+      pca_rv$pca_result_de <- NULL; pca_rv$pca_scores_de <- NULL; return(invisible())
+    }
+    pr <- prcomp(mat_ps, center = TRUE, scale. = FALSE)
+    sc <- as.data.frame(pr$x)
+    sc$Sample <- labels; sc$Group <- groups
+    if (isTRUE(cc$batch_removed)) sc$Batch <- batch
+    sc <- pca_add_covariate_cols(sc, covs, rownames(mat_ps))
+    pca_rv$pca_result_de <- pr; pca_rv$pca_scores_de <- sc
+  }
+  .pca_extra_cols <- function(df) if (is.null(df)) character(0) else
+    setdiff(names(df), c(grep("^PC[0-9]+$", names(df), value = TRUE), "Sample", "Group", "hover"))
+
+  output$pca_color_by_ui <- renderUI({
+    ex <- union(.pca_extra_cols(pca_rv$pca_scores), .pca_extra_cols(pca_rv$pca_scores_de))
+    if (!length(ex)) return(NULL)
+    selectInput("pca_color_by", "Colour points by:", choices = c("Condition" = "Group", setNames(ex, ex)),
+                selected = isolate(input$pca_color_by) %||% "Group")
+  })
+
   .pca_dispatch <- function() {
     pipeline <- isolate(rv$lf_pipeline)
     if (is.null(pipeline)) pipeline <- "global"
@@ -268,50 +291,23 @@ server_pca <- function(input, output, session, rv, logger) {
                         "plex holds a single non-reference channel (correction would set ",
                         "each such sample to its condition mean)."))
 
-        if (n_plexes >= 2 && plex_ok_pca && requireNamespace("limma", quietly = TRUE)) {
-          # 1. Save uncorrected PCA
-          pca_raw          <- prcomp(mat, center = TRUE, scale. = FALSE)
-          scores_raw       <- as.data.frame(pca_raw$x)
-          scores_raw$Sample <- rownames(scores_raw)
-          scores_raw$Group  <- sample_groups
-          scores_raw$Batch  <- paste("Plex", mixture_vec)
-          pca_rv$pca_result_de <- pca_raw
-          pca_rv$pca_scores_de <- scores_raw
-
-          # 2. Batch-correct (proteins × samples, then transpose back)
-          # The flag is set on the SUCCESS path only. It used to be set
-          # unconditionally after the tryCatch, so a caught failure still recorded
-          # batch_corrected = TRUE in provenance and the methods text asserted a
-          # correction that never happened.
-          mat_t_bc <- tryCatch({
-            .pca_bc <- limma::removeBatchEffect(
-              t(mat),
-              batch  = factor(mixture_vec),
-              design = model.matrix(~ factor(sample_groups))
-            )
-            did_bc_tmt <- TRUE
-            .pca_bc
-          },
-            error = function(e) {
-              logger(paste0("PCA [TMT limma]: removeBatchEffect failed: ", e$message,
-                            "  -  PCA shown WITHOUT plex batch correction."))
-              did_bc_tmt <<- FALSE
-              t(mat)
-            }
-          )
-          mat        <- t(mat_t_bc)   # back to samples × proteins
-          if (isTRUE(did_bc_tmt))
-            logger(paste0("PCA [TMT limma]: plex batch correction applied (",
-                          n_plexes, " plexes)."))
-        } else {
-          pca_rv$pca_result_de <- NULL
-          pca_rv$pca_scores_de <- NULL
-        }
+        # Plex (multi-plex) and covariate correction, display only; conditions kept
+        .bt  <- if (n_plexes >= 2 && plex_ok_pca) paste("Plex", mixture_vec) else NULL
+        .covs <- lc$covariates
+        .cc  <- pca_display_correct(mat, sample_groups, .bt, .covs,
+                                    logger = function(m) logger(paste0("PCA [TMT limma]: ", m)))
+        .pca_save_uncorrected(mat, sample_groups, .bt, .covs, .cc)
+        mat        <- .cc$mat
+        did_bc_tmt <- isTRUE(.cc$batch_removed)
+        if (did_bc_tmt)
+          logger(paste0("PCA [TMT limma]: plex batch correction applied (", n_plexes, " plexes)."))
 
         pca_out   <- prcomp(mat, center = TRUE, scale. = FALSE)
         scores_df <- as.data.frame(pca_out$x)
         scores_df$Sample <- rownames(scores_df)
         scores_df$Group  <- sample_groups
+        if (!is.null(.bt)) scores_df$Batch <- .bt
+        scores_df <- pca_add_covariate_cols(scores_df, .covs, rownames(mat))
         pca_rv$pca_result <- pca_out
         pca_rv$pca_scores <- scores_df
         pca_rv$pca_mat    <- mat
@@ -327,6 +323,7 @@ server_pca <- function(input, output, session, rv, logger) {
           centering       = TRUE,
           scaling         = FALSE,
           batch_corrected = did_bc_tmt,
+          covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
           pc1_var         = as.numeric(.pca_var[1]),
           pc2_var         = as.numeric(.pca_var[min(2, length(.pca_var))]),
           condition_names = as.character(unique(scores_df$Group)),
@@ -481,20 +478,21 @@ server_pca <- function(input, output, session, rv, logger) {
       mat <- mat[complete.cases(mat), , drop = FALSE]
       n_prots <- nrow(mat)
 
-      # Optional batch correction
-      if (isTRUE(rv$dia_batch_corrected) && !is.null(rv$dia_batch_groups) &&
-          requireNamespace("limma", quietly = TRUE)) {
+      # Batch and covariate correction (display only; conditions kept)
+      batch_vec <- NULL
+      if (isTRUE(rv$dia_batch_corrected) && !is.null(rv$dia_batch_groups)) {
         bat_map <- setNames(
           rep(names(rv$dia_batch_groups),
               vapply(rv$dia_batch_groups, length, integer(1))),
           unlist(rv$dia_batch_groups)
         )
-        batch_vec <- bat_map[colnames(mat)]
-        mat <- tryCatch(
-          limma::removeBatchEffect(mat, batch = batch_vec),
-          error = function(e) mat
-        )
+        batch_vec <- unname(bat_map[colnames(mat)])
       }
+      .covs <- rv$dia_master_cache$covariates
+      .cc <- pca_display_correct(t(mat), cond_map[colnames(mat)], batch_vec, .covs,
+                                 logger = function(m) logger(paste0("[PCA DIA] ", m)))
+      .pca_save_uncorrected(t(mat), cond_map[colnames(mat)], batch_vec, .covs, .cc)
+      mat <- t(.cc$mat)
       incProgress(0.5)
 
       pca_res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
@@ -503,6 +501,8 @@ server_pca <- function(input, output, session, rv, logger) {
       pca_df <- as.data.frame(pca_res$x[, 1:min(2, ncol(pca_res$x))])
       pca_df$Sample <- rownames(pca_df)
       pca_df$Group  <- cond_map[pca_df$Sample]   # rename Condition -> Group for LF DDA compat
+      if (!is.null(batch_vec)) pca_df$Batch <- batch_vec
+      pca_df <- pca_add_covariate_cols(pca_df, .covs, pca_df$Sample)
 
       # t(mat): rows=samples, cols=proteins — expected format for pca_rv$pca_mat
       mat_sp <- t(mat)
@@ -518,7 +518,8 @@ server_pca <- function(input, output, session, rv, logger) {
         pipeline_label  = "DIA proteomics pipeline",
         n_proteins      = n_prots,
         n_samples       = ncol(mat),
-        batch_corrected = isTRUE(rv$dia_batch_corrected),
+        batch_corrected = isTRUE(.cc$batch_removed),
+        covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
         centering       = TRUE,
         scaling         = FALSE,
         pc1_var         = round(var_exp[1], 1),
@@ -706,36 +707,30 @@ server_pca <- function(input, output, session, rv, logger) {
         for (bl in names(bg_remapped)) {
           batch_vec[cn_clean %in% bg_remapped[[bl]]] <- bl
         }
-        # Only correct if all runs have a batch and ≥2 batches present
-        if (!any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2) {
-          # Save uncorrected PCA BEFORE applying correction
-          mat_t_raw   <- t(mat_clean)
-          pca_raw     <- prcomp(mat_t_raw, center = TRUE, scale. = FALSE)
-          labels_raw  <- run_to_label[colnames(mat_clean)]
-          labels_raw[is.na(labels_raw)] <- colnames(mat_clean)[is.na(labels_raw)]
-          groups_raw  <- run_to_group[colnames(mat_clean)]
-          groups_raw[is.na(groups_raw)] <- "Unknown"
-          scores_raw  <- as.data.frame(pca_raw$x)
-          scores_raw$Sample <- labels_raw
-          scores_raw$Group  <- groups_raw
-          scores_raw$Batch  <- batch_vec
-          pca_rv$pca_result_de <- pca_raw
-          pca_rv$pca_scores_de <- scores_raw
-
-          mat_clean <- limma::removeBatchEffect(mat_clean, batch = batch_vec)
-          batch_applied <- TRUE
-          logger(paste0("PCA [Cache]: removeBatchEffect applied (",
-                        length(unique(batch_vec)), " batches)"))
-        } else {
-          pca_rv$pca_result_de <- NULL
-          pca_rv$pca_scores_de <- NULL
+        if (any(is.na(batch_vec)) || length(unique(batch_vec)) < 2) {
           logger(paste0("PCA [Cache]: batch correction skipped (",
                         sum(is.na(batch_vec)), " runs unmatched to any batch)"))
+          batch_vec <- NULL
         }
-      } else {
-        pca_rv$pca_result_de <- NULL
-        pca_rv$pca_scores_de <- NULL
-      }
+      } else batch_vec <- NULL
+
+      # One display-only correction for batch and covariates; the conditions are
+      # kept in the design (OSMSS 3.1 removed batch without protecting them).
+      .lab_cc <- run_to_label[colnames(mat_clean)]
+      .lab_cc[is.na(.lab_cc)] <- colnames(mat_clean)[is.na(.lab_cc)]
+      .grp_cc <- run_to_group[colnames(mat_clean)]
+      .grp_cc[is.na(.grp_cc)] <- "Unknown"
+      .covs <- cache$covariates
+      .cc <- pca_display_correct(t(mat_clean), .grp_cc, batch_vec, .covs,
+                                 logger = function(m) logger(paste0("PCA [Cache]: ", m)))
+      .pca_save_uncorrected(t(mat_clean), .grp_cc, batch_vec, .covs, .cc, labels = .lab_cc)
+      mat_clean <- t(.cc$mat)
+      batch_applied <- isTRUE(.cc$batch_removed)
+      if (batch_applied || isTRUE(.cc$covariates_removed))
+        logger(paste0("PCA [Cache]: removeBatchEffect applied (",
+                      if (batch_applied) paste0(length(unique(batch_vec)), " batches") else "",
+                      if (batch_applied && isTRUE(.cc$covariates_removed)) ", " else "",
+                      if (isTRUE(.cc$covariates_removed)) "covariates" else "", ")"))
 
       # Match run IDs in column names to labels
       cn         <- colnames(mat_clean)
@@ -760,6 +755,8 @@ server_pca <- function(input, output, session, rv, logger) {
       scores_df <- as.data.frame(pca_out$x)
       scores_df$Sample <- labels
       scores_df$Group  <- groups_vec
+      if (!is.null(batch_vec)) scores_df$Batch <- batch_vec
+      scores_df <- pca_add_covariate_cols(scores_df, .covs, colnames(mat_clean))
       pca_rv$pca_scores <- scores_df
       pca_rv$cv_groups  <- split(seq_len(nrow(scores_df)), groups_vec)
 
@@ -807,6 +804,7 @@ server_pca <- function(input, output, session, rv, logger) {
         ebn_ref_proteins = cache$ebn_ref_vector %||% character(0),
         igg_conditions   = rv$lf_igg_conditions %||% character(0),
         batch_corrected  = batch_applied,
+        covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
         centering        = TRUE, scaling = FALSE,
         pc1_var          = round(pca_var[1], 1),
         pc2_var          = round(pca_var[2], 1),
@@ -834,10 +832,17 @@ server_pca <- function(input, output, session, rv, logger) {
     pc1_var <- round(var_explained[1], 1)
     pc2_var <- round(var_explained[2], 1)
 
-    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$pca_show_labels))
+    .col <- input$pca_color_by %||% "Group"
+    if (!.col %in% names(scores_df)) .col <- "Group"
+    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$pca_show_labels),
+                           color_by = .col, symbol_by = if (.col != "Group") "Group" else NULL)
 
     pipeline <- pca_rv$pipeline
+    # DIA and TMT runs do not set pca_rv$pipeline (it keeps the label-free default)
+    if (isTRUE(isolate(rv$data_source) %in% c("dia", "tmt"))) pipeline <- isolate(rv$data_source)
     pipeline_title <- switch(pipeline,
+      "dia"       = "DIA proteins",
+      "tmt"       = "TMT proteins",
       "global"    = "Global (eqMedians + AFT)",
       "ip"        = if (identical(isolate(rv$lf_ip_sub), "invariant")) "Invariant-protein median (ProDA)" else "IP (SAINTexpress input, no normalization)",
       "PCA"
@@ -872,14 +877,20 @@ server_pca <- function(input, output, session, rv, logger) {
 
     # Before batch correction: colour = batch, shape = condition, so a batch
     # effect shows as points clustering by colour rather than by shape.
+    # Default colour: batch, else the first covariate; the person can choose another
+    .ex  <- .pca_extra_cols(scores_df)
+    .col <- input$pca_color_by %||% "Group"
+    if (.col == "Group" || !.col %in% names(scores_df)) .col <- if (length(.ex)) .ex[1] else "Group"
     p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$pca_show_labels),
-                           color_by = "Batch", symbol_by = "Group")
+                           color_by = .col, symbol_by = if (.col != "Group") "Group" else NULL)
+    .what <- paste(c(if ("Batch" %in% names(scores_df)) "batch", if (length(setdiff(.ex, "Batch"))) "covariate"),
+                   collapse = " and ")
 
     p %>% layout(
       title = list(
-        text = if ("Batch" %in% names(scores_df))
-          "PCA \u2014 before batch correction<br><sub>colour = batch, shape = condition</sub>"
-        else "PCA \u2014 before batch correction",
+        text = paste0("PCA \u2014 before ", .what, " correction",
+                      if (.col != "Group") paste0("<br><sub>colour = ", if (.col == "Batch") "batch" else .col,
+                                                  ", shape = condition</sub>") else ""),
         font = list(size = 16)),
       xaxis = list(title = paste0("PC1 (", pc1_var, "% variance)"),
                    zeroline = TRUE, zerolinecolor = "#ccc"),

@@ -1311,6 +1311,8 @@ observeEvent(input$prerun_bait_confirm, {
       array_weights_applied    = isTRUE(result$array_weights_applied),
       array_weights_by_condition = result$array_weights_by_condition,
       n_array_weights_failed   = result$n_array_weights_failed   %||% 0L,
+      covariates_used          = result$covariates_used,
+      covariates_dropped       = result$covariates_dropped,
       n_conditions_fitted      = result$n_conditions_fitted      %||% NA_integer_,
       n_samples_fitted         = result$n_samples_fitted         %||% NA_integer_,
       n_sig         = .lod_n_sig,
@@ -2124,7 +2126,8 @@ observeEvent(input$prerun_bait_confirm, {
         n_peptides_dropped_no_unique_evidence = mat_result$n_peptides_dropped_no_unique_evidence,
         razor_basis                           = mat_result$razor_basis)
 
-    # Store in shared cache (ProDA format)
+    # Store in shared cache (ProDA format), with the wizard's covariates
+    cache_result$covariates <- covariates_for_cache(rv$lf_covariates, cache_result$design_df)
     rv$lf_master_cache <- cache_result
     rv$lf_master_cache_meta <- list(
       pipeline    = pipeline,

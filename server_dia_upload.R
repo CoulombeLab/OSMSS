@@ -74,7 +74,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     step    <- rv$dia_wizard_step
     n_steps <- 6L
     step_labels <- c("File Upload", "Condition Groups",
-                     "Paired Samples", "Factorial Design",
+                     "Pairing & Covariates", "Factorial Design",
                      "Summary & Summarize", "Batch Correction")
     lbl <- if (step >= 1L && step <= n_steps) step_labels[[step]] else ""
     tagList(
@@ -259,7 +259,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         ),
         uiOutput("dia_wiz_pairing_inputs"),
         uiOutput("dia_wiz_pairing_validation")
-      )
+      ),
+      tags$hr(),
+      covariate_step_ui("dia_wiz")
     )
   }
 
@@ -503,6 +505,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   # ── File input observer: parse on upload ──
   observeEvent(input$dia_wiz_file, {
     req(input$dia_wiz_file)
+    dia_cov$set(list())   # a new file: covariates of the previous one no longer apply
     f   <- input$dia_wiz_file
     det <- detect_dia_upload_type(f$datapath)
     logger(paste0("[DIA] Upload detected as: ", det$kind))
@@ -604,6 +607,12 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     tags$div(class = "alert alert-success py-2 mt-2",
              icon("circle-check"), " ", n_grps, " groups defined. Ready to proceed.")
   })
+
+  # ── Step 3: Covariates (shared step, global.R) ──
+  .dia_cov_samples <- reactive(unlist(rv$dia_cond_groups, use.names = FALSE))
+  dia_cov <- covariate_step_server(input, output, "dia_wiz",
+    samples_fn = function() .dia_cov_samples(),
+    cond_fn    = function() rep(names(rv$dia_cond_groups), lengths(rv$dia_cond_groups)))
 
   # ── Step 3: Pairing inputs ──
   output$dia_wiz_pairing_inputs <- renderUI({
@@ -932,6 +941,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       }
       rv$dia_wizard_step <- 3L
     } else if (step == 3L) {
+      .ck <- dia_cov$check()
+      if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+        showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+        return()
+      }
       rv$dia_wizard_step <- 4L
     } else if (step == 4L) {
       rv$dia_wizard_step <- 5L
@@ -986,6 +1000,18 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       rv$dia_batch_groups    <- NULL
       rv$dia_batch_corrected <- FALSE
       rv$dia_batch_for_model <- FALSE
+    }
+
+    # Covariates travel with the summary (keyed by its sample columns), so tests,
+    # PCA and saved experiments all see the same set. They do not change the summary.
+    .covs <- dia_cov$get()
+    .ck   <- dia_cov$check()
+    if (!is.null(rv$dia_master_cache)) {
+      .mc <- rv$dia_master_cache
+      .mc$covariates <- if (length(.covs) && isTRUE(.ck$ok)) .covs else NULL
+      rv$dia_master_cache <- .mc
+      if (length(.mc$covariates))
+        logger(paste0("[DIA] Covariates: ", paste(vapply(.covs, `[[`, "", "name"), collapse = ", ")))
     }
 
     rv$dia_wizard_completed  <- TRUE

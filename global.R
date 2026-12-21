@@ -7554,6 +7554,8 @@ osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
     "<b>Sample:</b> ", scores_df$Sample,
     "<br><b>Group:</b> ", scores_df$Group,
     if (has_batch) paste0("<br><b>Batch:</b> ", scores_df$Batch) else "",
+    if (color_by %in% names(scores_df) && !color_by %in% c("Group", "Batch"))
+      paste0("<br><b>", color_by, ":</b> ", scores_df[[color_by]]) else "",
     "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
     "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
   )
@@ -7886,6 +7888,319 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
                  xaxis = list(title = "", categoryorder = "array", categoryarray = conds),
                  yaxis = list(title = "SD of log2 intensity within the condition", rangemode = "tozero"))
 }
+
+# === COVARIATES ===============================================================
+# Known properties of each sample (sex, age, disease stage, ...) entered in an
+# optional step of the upload wizards and added to the DE model as additive
+# terms (no interactions), so the comparison between conditions is adjusted for
+# them. Batch and pairing keep their own steps. A covariate set is a list of
+#   list(name = "Sex", type = "categorical" | "numeric",
+#        values = c(sample_name = "F", ...))
+# Numeric covariates are centred; categorical ones use treatment contrasts.
+
+covariate_col_name <- function(x) make.names(paste0("cov_", gsub("[^A-Za-z0-9]+", "_", x)))
+
+# Model columns (no intercept) for the given samples, or NULL.
+covariate_model_columns <- function(covs, samples) {
+  if (!length(covs)) return(NULL)
+  df <- data.frame(row.names = samples)
+  for (cv in covs) {
+    v  <- trimws(as.character(cv$values[samples]))
+    nm <- covariate_col_name(cv$name)
+    if (identical(cv$type, "numeric")) {
+      x <- suppressWarnings(as.numeric(v)); df[[nm]] <- x - mean(x, na.rm = TRUE)
+    } else df[[nm]] <- factor(v)
+  }
+  mm <- stats::model.matrix(~ ., data = df)
+  mm[, colnames(mm) != "(Intercept)", drop = FALSE]
+}
+
+# Checks before a covariate set is used. cond: condition per sample (same
+# order as samples); other_cols: model columns already in the design (batch).
+# Returns list(ok, errors, warnings, df_residual).
+covariate_check <- function(covs, samples, cond, other_cols = NULL) {
+  errs <- warns <- character(0)
+  if (!length(covs)) return(list(ok = TRUE, errors = errs, warnings = warns, df_residual = NA_integer_))
+  for (cv in covs) {
+    v <- trimws(as.character(cv$values[samples])); v[is.na(v)] <- ""
+    miss <- samples[!nzchar(v)]
+    if (length(miss)) {
+      errs <- c(errs, paste0(cv$name, ": no value for ", paste(utils::head(miss, 3), collapse = ", "),
+                             if (length(miss) > 3) paste0(" and ", length(miss) - 3, " more") else "", "."))
+      next
+    }
+    if (identical(cv$type, "numeric")) {
+      x <- suppressWarnings(as.numeric(v))
+      if (anyNA(x)) errs <- c(errs, paste0(cv$name, ": not a number for ",
+                                           paste(utils::head(samples[is.na(x)], 3), collapse = ", "), "."))
+      else if (length(unique(x)) < 2L) errs <- c(errs, paste0(cv$name, ": every sample has the same value, so it cannot explain anything."))
+    } else if (length(unique(v)) < 2L) {
+      errs <- c(errs, paste0(cv$name, ": every sample has the same value, so it cannot explain anything."))
+    }
+  }
+  if (length(errs)) return(list(ok = FALSE, errors = errs, warnings = warns, df_residual = NA_integer_))
+  base <- stats::model.matrix(~ 0 + factor(cond))
+  full <- cbind(base, other_cols, covariate_model_columns(covs, samples))
+  rk   <- qr(full)$rank
+  if (rk < ncol(full))
+    errs <- c(errs, paste0("A covariate is fully determined by the conditions",
+                           if (!is.null(other_cols)) ", the batches" else "",
+                           " or another covariate (for example, all Treated samples are female), so its effect ",
+                           "cannot be told apart from the difference you want to test. Remove it or check the values."))
+  dfr <- length(samples) - rk
+  if (!length(errs)) {
+    if (dfr < 2L) errs <- c(errs, paste0("With these covariates only ", dfr, " degree(s) of freedom are left ",
+                                         "for estimating variability: remove a covariate or add samples."))
+    else if (dfr < 4L) warns <- c(warns, paste0("Only ", dfr, " degrees of freedom are left for estimating ",
+                                                "variability, so the test will have little power. Keep only covariates you expect to matter."))
+  }
+  list(ok = !length(errs), errors = errs, warnings = warns, df_residual = dfr)
+}
+
+# Append covariate columns to a limma design for `samples`. Returns
+# list(design, used = summaries for the methods text, dropped = reason or NULL).
+# A rank-deficient result drops every covariate and says why.
+covariate_add_to_design <- function(design_mat, covs, samples, logger = message) {
+  if (!length(covs)) return(list(design = design_mat, used = NULL, dropped = NULL))
+  ok <- vapply(covs, function(cv) all(samples %in% names(cv$values)), logical(1))
+  if (!all(ok)) {
+    msg <- "covariate values are missing for some samples in this comparison"
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  cm <- tryCatch(covariate_model_columns(covs, samples), error = function(e) NULL)
+  if (is.null(cm) || anyNA(cm)) {
+    msg <- "covariate values could not be read for every sample"
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  d2 <- cbind(design_mat, cm)
+  if (qr(d2)$rank < ncol(d2) || nrow(d2) - ncol(d2) < 2L) {
+    msg <- "for the samples fitted, a covariate is confounded with the conditions (or too few samples remain)"
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  logger(paste0("[Covariates] Added to the model: ", paste(colnames(cm), collapse = ", ")))
+  list(design = d2, used = covariate_summary(covs, samples), dropped = NULL)
+}
+
+# Short description per covariate, for provenance and the methods text.
+covariate_summary <- function(covs, samples) {
+  lapply(covs, function(cv) {
+    v <- trimws(as.character(cv$values[samples]))
+    if (identical(cv$type, "numeric")) {
+      x <- as.numeric(v)
+      list(name = cv$name, type = "numeric", range = range(x))
+    } else list(name = cv$name, type = "categorical", levels = sort(unique(v)))
+  })
+}
+
+# "The model also included ..." sentence, or "" when no covariate was used.
+covariate_methods_sentence <- function(used, dropped = NULL, engine = "limma") {
+  if (!length(used))
+    return(if (!is.null(dropped)) paste0(" Covariates entered in the upload wizard were not used in this ",
+                                         "comparison: ", dropped, ".") else "")
+  parts <- vapply(used, function(u) {
+    if (identical(u$type, "numeric"))
+      paste0(u$name, " (numeric, centred; ", signif(u$range[1], 3), "\u2013", signif(u$range[2], 3), ")")
+    else paste0(u$name, " (categorical: ", paste(u$levels, collapse = ", "), ")")
+  }, character(1))
+  paste0(" The ", engine, " model also included the covariate", if (length(parts) > 1) "s" else "", " ",
+         paste(parts, collapse = " and "), if (length(parts) > 1) " as additive terms" else " as an additive term",
+         ", as entered in the upload wizard, so the differences between conditions were estimated ",
+         "adjusting for ", if (length(parts) > 1) "them" else "it", ".")
+}
+
+# Numeric matrix of covariate columns for limma::removeBatchEffect (corrected
+# PCA), or NULL.
+covariate_display_matrix <- function(covs, samples) {
+  if (!length(covs) || !all(vapply(covs, function(cv) all(samples %in% names(cv$values)), TRUE))) return(NULL)
+  tryCatch(covariate_model_columns(covs, samples), error = function(e) NULL)
+}
+
+# Covariates entered per original sample name (design_df$sample) re-keyed to a
+# summary's own column names (design_df$sample_name), as label-free summaries
+# rename samples "<Group>_Rep<i>". Keeps the keys when there is no mapping.
+covariates_for_cache <- function(covs, design_df) {
+  if (!length(covs)) return(NULL)
+  if (is.null(design_df) || !all(c("sample", "sample_name") %in% names(design_df))) return(covs)
+  covariates_rekey(covs, setNames(as.character(design_df$sample), as.character(design_df$sample_name)))
+}
+
+# Re-key a covariate set to other sample names. map: names = new keys,
+# values = the keys the covariates were entered with.
+covariates_rekey <- function(covs, map) {
+  if (!length(covs)) return(covs)
+  lapply(covs, function(cv) { v <- cv$values[unname(map)]; names(v) <- names(map)
+    cv$values <- v[!is.na(v)]; cv })
+}
+
+# Display-only correction for PCA (and heatmaps): removes batch and covariate
+# effects in one fit while keeping the condition differences (design =
+# condition). mat_ps: samples x features, complete. Returns list(mat,
+# batch_removed, covariates_removed, note).
+pca_display_correct <- function(mat_ps, groups, batch = NULL, covs = NULL, logger = message) {
+  samples <- rownames(mat_ps)
+  use_batch <- !is.null(batch) && !anyNA(batch) && length(unique(batch)) >= 2L
+  covm <- covariate_display_matrix(covs, samples)
+  if (!is.null(covm) && anyNA(covm)) covm <- NULL
+  out <- list(mat = mat_ps, batch_removed = FALSE, covariates_removed = FALSE, note = NULL)
+  if (!use_batch && is.null(covm)) return(out)
+  design <- stats::model.matrix(~ factor(groups))
+  bm <- if (use_batch) stats::model.matrix(~ factor(batch))[, -1, drop = FALSE] else NULL
+  if (!is.null(covm) && qr(cbind(design, bm, covm))$rank < ncol(cbind(design, bm, covm))) {
+    out$note <- "covariates not removed from the PCA: confounded with the conditions or batches for these samples"
+    logger(paste0("PCA: ", out$note)); covm <- NULL
+    if (!use_batch) return(out)
+  }
+  res <- tryCatch(t(limma::removeBatchEffect(t(mat_ps), batch = if (use_batch) factor(batch) else NULL,
+                                             covariates = covm, design = design)),
+                  error = function(e) { logger(paste0("PCA: correction failed: ", conditionMessage(e))); NULL })
+  if (is.null(res)) return(out)
+  out$mat <- res; out$batch_removed <- use_batch; out$covariates_removed <- !is.null(covm)
+  out
+}
+
+# Methods sentence for the display correction of a PCA, or "".
+pca_correction_sentence <- function(batch_removed, covariates_removed = NULL) {
+  cv <- covariates_removed[nzchar(covariates_removed %||% character(0))]
+  what <- c(if (isTRUE(batch_removed)) "batch effects",
+            if (length(cv)) paste0("the effect of the covariate", if (length(cv) > 1) "s " else " ",
+                                   paste(cv, collapse = " and ")))
+  if (!length(what)) return("")
+  paste0("Before PCA, ", paste(what, collapse = " and "), " ", if (length(what) > 1 || isTRUE(batch_removed)) "were" else "was",
+         " removed for display with limma::removeBatchEffect, with condition membership kept in the design; ",
+         "the uncorrected PCA is shown in a separate tab. This affects the plot only, not the statistical tests.")
+}
+
+# Add one column per covariate (named after it) to PCA scores, for colouring.
+# keys: covariate key of each scores row.
+pca_add_covariate_cols <- function(scores_df, covs, keys = scores_df$Sample) {
+  for (cv in covs %||% list()) {
+    nm <- cv$name; if (nm %in% names(scores_df)) nm <- paste0(nm, " (covariate)")
+    v <- unname(cv$values[keys])
+    scores_df[[nm]] <- if (identical(cv$type, "numeric")) suppressWarnings(as.numeric(v)) else v
+  }
+  scores_df
+}
+
+# ── Wizard step (shared by the DIA, label-free, TMT and PTM upload wizards) ──
+# UI: call inside the wizard step; server: call once in the module.
+covariate_step_ui <- function(prefix, note = NULL) {
+  tagList(
+    tags$h5(class = "mt-3", "Covariates (optional)"),
+    tags$p(class = "small text-muted mb-2",
+      "Other things known about each sample that can change protein levels, such as sex, age or disease ",
+      "stage. OSMSS adds them to the statistical model, so the comparison between conditions is adjusted for ",
+      "them. Batch and pairing have their own settings. Each covariate costs statistical power: add only those ",
+      "you expect to matter, and not one that simply repeats the conditions.",
+      if (!is.null(note)) tags$span(class = "d-block mt-1", note)),
+    fluidRow(
+      column(5, textInput(paste0(prefix, "_cov_name"), NULL, placeholder = "Covariate name, e.g. Sex or Age")),
+      column(4, radioButtons(paste0(prefix, "_cov_type"), NULL, inline = TRUE,
+                             choices = c("Categories" = "categorical", "Numbers" = "numeric"))),
+      column(3, actionButton(paste0(prefix, "_cov_add"), "Add covariate", icon = icon("plus"),
+                             class = "btn-outline-primary btn-sm w-100"))),
+    uiOutput(paste0(prefix, "_cov_table")),
+    uiOutput(paste0(prefix, "_cov_status")),
+    # tells the server the step is on screen again, so the table is redrawn with the stored values
+    tags$script(HTML(sprintf(
+      "setTimeout(function(){ if (window.Shiny && Shiny.setInputValue) Shiny.setInputValue('%s_cov_shown', Date.now()); }, 50);",
+      prefix))))
+}
+
+# samples_fn / cond_fn: reactive functions giving the sample names and their
+# condition (same order). Returns list(get = function() current covariate set,
+# set = function(covs) restore, check = function() covariate_check() or NULL).
+# The value boxes are plain HTML inputs that send an edit event per keystroke;
+# the server keeps the values, and the table is redrawn from them whenever the
+# step is shown again (a wizard rebuilds its window on Back/Next, and Shiny
+# would otherwise re-bind empty boxes over the typed values).
+covariate_step_server <- function(input, output, prefix, samples_fn, cond_fn,
+                                  other_cols_fn = function() NULL, labels_fn = NULL) {
+  p     <- function(...) paste0(prefix, ...)
+  defs  <- reactiveVal(list())   # list(list(name, type))
+  vals  <- reactiveVal(list())   # name -> named character vector (sample -> value)
+
+  observeEvent(input[[p("_cov_add")]], {
+    nm <- trimws(input[[p("_cov_name")]] %||% "")
+    if (!nzchar(nm)) { showNotification("Give the covariate a name first.", type = "warning"); return() }
+    if (tolower(nm) %in% tolower(vapply(defs(), `[[`, "", "name"))) {
+      showNotification(paste0("There is already a covariate called ", nm, "."), type = "warning"); return() }
+    if (tolower(nm) %in% c("condition", "batch", "subject", "group")) {
+      showNotification(paste0("'", nm, "' is set elsewhere in the wizard; choose another name."), type = "warning"); return() }
+    defs(c(defs(), list(list(name = nm, type = input[[p("_cov_type")]] %||% "categorical"))))
+    updateTextInput(getDefaultReactiveDomain(), p("_cov_name"), value = "")
+  })
+  observeEvent(input[[p("_cov_del")]], {
+    nm <- input[[p("_cov_del")]]
+    defs(Filter(function(d) !identical(d$name, nm), defs()))
+    v <- vals(); v[[nm]] <- NULL; vals(v)
+  })
+  observeEvent(input[[p("_cov_edit")]], {
+    e <- input[[p("_cov_edit")]]
+    if (is.null(e$n) || is.null(e$s)) return()
+    v <- vals(); cur <- v[[e$n]] %||% character(0)
+    cur[[e$s]] <- as.character(e$v %||% ""); v[[e$n]] <- cur; vals(v)
+  })
+
+  current <- reactive({
+    s <- samples_fn(); v <- vals()
+    lapply(defs(), function(d) {
+      x <- unname((v[[d$name]] %||% character(0))[s]); x[is.na(x)] <- ""
+      list(name = d$name, type = d$type, values = setNames(trimws(x), s))
+    })
+  })
+
+  output[[p("_cov_table")]] <- renderUI({
+    input[[p("_cov_shown")]]                       # redraw each time the step is shown
+    d <- defs(); s <- samples_fn(); cd <- cond_fn()
+    if (!length(d) || !length(s)) return(NULL)
+    lab <- if (is.null(labels_fn)) s else labels_fn()
+    v0  <- isolate(vals())
+    js  <- sprintf("Shiny.setInputValue('%s', {n: this.dataset.cov, s: this.dataset.sample, v: this.value}, {priority: 'event'})",
+                   p("_cov_edit"))
+    hdr <- tags$tr(tags$th("Sample"), tags$th("Condition"),
+      lapply(d, function(x) tags$th(x$name, tags$span(class = "text-muted small",
+                                     if (identical(x$type, "numeric")) " (number)" else " (category)"),
+        tags$a(href = "#", class = "text-danger ms-1", title = "Remove this covariate",
+               onclick = sprintf("Shiny.setInputValue('%s', %s, {priority: 'event'}); return false;",
+                                 p("_cov_del"), jsonlite::toJSON(x$name, auto_unbox = TRUE)),
+               icon("xmark")))))
+    rows <- lapply(seq_along(s), function(i) {
+      tags$tr(tags$td(class = "small", lab[i]), tags$td(class = "small text-muted", cd[i]),
+        lapply(d, function(x) {
+          val <- (v0[[x$name]] %||% character(0))[s[i]]
+          tags$td(tags$input(type = "text", class = "form-control form-control-sm", style = "width: 110px;",
+                             value = if (length(val) && !is.na(val)) val else "",
+                             placeholder = if (identical(x$type, "numeric")) "e.g. 54" else "e.g. F",
+                             `data-cov` = x$name, `data-sample` = s[i], oninput = js))
+        }))
+    })
+    tags$div(style = "max-height: 320px; overflow-y: auto;",
+      tags$table(class = "table table-sm align-middle mb-1", tags$thead(hdr), tags$tbody(rows)))
+  })
+
+  chk <- reactive({
+    covs <- current(); if (!length(covs)) return(NULL)
+    covariate_check(covs, samples_fn(), cond_fn(), other_cols_fn())
+  })
+  output[[p("_cov_status")]] <- renderUI({
+    r <- chk(); if (is.null(r)) return(NULL)
+    if (!r$ok) return(tags$div(class = "alert alert-danger small py-2", icon("triangle-exclamation"),
+                               tags$b(" Covariates cannot be used yet: "), tags$ul(class = "mb-0", lapply(r$errors, tags$li))))
+    tags$div(class = paste("alert small py-2", if (length(r$warnings)) "alert-warning" else "alert-success"),
+      icon(if (length(r$warnings)) "triangle-exclamation" else "circle-check"),
+      paste0(" Covariates can be used (", r$df_residual, " degrees of freedom left for variability). "),
+      if (length(r$warnings)) r$warnings)
+  })
+
+  list(
+    get   = function() isolate(current()),
+    check = function() isolate(chk()),
+    set   = function(covs) {
+      vals(setNames(lapply(covs %||% list(), `[[`, "values"), vapply(covs %||% list(), `[[`, "", "name")))
+      defs(lapply(covs %||% list(), function(cv) list(name = cv$name, type = cv$type)))
+    })
+}
+
 
 # === DE RESULTS -> GSEA RANKED LIST ==========================================
 # Signed ranking metric for GSEA Pre-Ranked: sign(log2FC) x pi-score, where
@@ -8381,6 +8696,23 @@ compute_proda_de <- function(
     else if (subject_in_model)             ~ subject + condition
     else                                   ~ condition
   }
+  # ── Covariates from the upload wizard (OSMSS 3.2, reviewer point A3) ─────
+  # Added as numeric model columns (dummies for categories, centred numbers);
+  # dropped with a reason when confounded for the samples fitted here.
+  .cov_res <- list(used = NULL, dropped = NULL)
+  if (length(cache$covariates)) {
+    .mm0 <- tryCatch(stats::model.matrix(design_formula, data = design_sub), error = function(e) NULL)
+    if (!is.null(.mm0)) {
+      .cov_res <- covariate_add_to_design(.mm0, cache$covariates, as.character(design_sub$sample_name),
+                                          logger = function(m) logger_fn(paste0("[ProDA] ", m)))
+      if (length(.cov_res$used)) {
+        .cm <- covariate_model_columns(cache$covariates, as.character(design_sub$sample_name))
+        for (.cn in colnames(.cm)) design_sub[[.cn]] <- unname(.cm[, .cn])
+        design_formula <- stats::update(design_formula,
+                                        stats::as.formula(paste("~ . +", paste(colnames(.cm), collapse = " + "))))
+      }
+    }
+  }
   logger_fn(paste0("[ProDA] Formula: ", deparse(design_formula),
                    if (is_factorial) paste0(" (",
                      if (use_interaction) "interaction" else "additive", ")") else ""))
@@ -8753,6 +9085,8 @@ compute_proda_de <- function(
          n_cond           = n_cond,
          batch_in_model   = batch_in_model,
          subject_in_model = subject_in_model,
+         covariates_used    = .cov_res$used,
+         covariates_dropped = .cov_res$dropped,
          n_zero_obs_ctrl    = sum(round(ctrl_detect * n_ctrl) == 0L),
          n_zero_obs_cond    = sum(round(cond_detect * n_cond) == 0L),
          n_test_proda_wald  = sum(test_source == "proda_wald"),
@@ -8898,6 +9232,8 @@ compute_proda_de <- function(
     factorial_f2         = if (isTRUE(is_factorial)) fd$f2_name %||% "" else character(),
     expect_mnar          = isTRUE(expect_mnar),
     ebn_fallback         = isTRUE(cache$ebn_fallback),
+    covariates_used      = build_result$covariates_used,
+    covariates_dropped   = build_result$covariates_dropped,
     subject_pairing_used = isTRUE(build_result$subject_in_model),
     subject_n            = if (isTRUE(build_result$subject_in_model) &&
                                 "subject" %in% colnames(design_sub))
@@ -9861,7 +10197,9 @@ compute_tmt_de <- function(
       # Peptides aggregated per protein. Reporting only - the
       # one-condition-missing table flags single-peptide proteins, which appear
       # there disproportionately for mechanical reasons. Never used in the model.
-      pep_count      = tmt_master_cache$pep_count_per_protein
+      pep_count      = tmt_master_cache$pep_count_per_protein,
+      # Covariates from the upload wizard, keyed by channel column (OSMSS 3.2)
+      covariates     = tmt_master_cache$covariates
     )
       # For design_opt=3: build run-covariate batch_groups from Mixture column
       if (identical(design_opt, 3L)) {
@@ -10402,6 +10740,8 @@ compute_tmt_de <- function(
       array_weights_applied      = isTRUE(limma_res$array_weights_applied),
       array_weights              = limma_res$array_weights %||% NA_real_,
       residual_var_ratio         = residual_var_ratio,
+      covariates_used            = limma_res$covariates_used,
+      covariates_dropped         = limma_res$covariates_dropped,
       # Silent-degradation counters (T12). Each records a fallback that was
       # previously logged but absent from the reported provenance.
       n_array_weights_failed     = limma_res$n_array_weights_failed %||% 0L,
@@ -11420,6 +11760,9 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           perseus_lod      = FALSE,
                           observed_mat     = NULL,
                           use_array_weights = FALSE,
+                          # OSMSS 3.2 (reviewer point A3): sample covariates from the
+                          # upload wizard, kept with the summary; list() turns them off
+                          covariates       = cache$covariates,
                           logger           = message) {
   if (is.null(cache) || is.null(cache$protein_matrix))
     return(list(error = "No DIA summarization cache found. Please run the wizard first."))
@@ -11792,7 +12135,10 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
       raw_mat     = orig_sub_mat,   # legacy key, retained for existing consumers
       imputed_mat = sub_mat,        # post-imputation (NAs filled)
       observed_mat = orig_sub_mat,  # nothing was imputed upstream on this exit
-      model_mat   = sub_mat         # exactly what the LOD t-test consumed
+      model_mat   = sub_mat,        # exactly what the LOD t-test consumed
+      covariates_used    = NULL,
+      covariates_dropped = if (length(covariates))
+        "Perseus LOD mode compares two groups with a t-test, which cannot adjust for covariates" else NULL
     ))
   }
 
@@ -11839,6 +12185,11 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     design_mat <- model.matrix(~ 0 + group_f)
     colnames(design_mat) <- make.names(levels(group_f))
   }
+
+  # 3a. Covariates (additive terms; dropped with a reason if confounded here)
+  .cov_res   <- covariate_add_to_design(design_mat, covariates, use_samples,
+                                        logger = function(m) logger(paste0("[DIA] ", m)))
+  design_mat <- .cov_res$design
 
   # 3b. Sample/group variance weights (opt-in; DIA leaves this FALSE)
   # eBayes with a single fit assumes a common residual variance across groups.
@@ -12049,6 +12400,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     } else NULL,
     n_samples_fitted        = length(use_samples),
     n_conditions_fitted     = length(unique(group_vec)),
+    covariates_used         = .cov_res$used,
+    covariates_dropped      = .cov_res$dropped,
     # Exported per-sample abundances stay on the two compared conditions in an
     # all-conditions fit (the model matrix below keeps every fitted sample).
     raw_mat      = if (isTRUE(fit_all_groups) && !.is_factorial)
@@ -14478,7 +14831,11 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               # OSMSS 3.2 (reviewer point B1): k-NN only when the
                               # person turns it on; limma fits observed values.
                               knn_imputation   = FALSE,
+                              # OSMSS 3.2 (reviewer point A3): covariates from the
+                              # upload wizard, keyed by design_df$sample_name
+                              covariates       = cache$covariates,
                               logger           = message) {
+  .cov_info <- list()   # per model: what covariate_add_to_design() did
 
   if (is.null(cache) || is.null(cache$ptm_abs_matrix))
     return(list(error = "No DIA PTM cache found. Please run the upload wizard first."))
@@ -14786,6 +15143,10 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
       design_mat <- model.matrix(~ 0 + group_f)
       colnames(design_mat) <- make.names(levels(group_f))
     }
+    .cr <- covariate_add_to_design(design_mat, covariates, use_samples,
+                                   logger = function(m) logger(paste0("[DIA PTM DE] ", mat_label, ": ", m)))
+    design_mat <- .cr$design
+    .cov_info[[mat_label]] <<- .cr[c("used", "dropped")]
 
     # Fit model (with optional duplicateCorrelation for pairing)
     if (!is.null(subject_pairing)) {
@@ -14986,6 +15347,11 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_estimable_unadjusted = unadj_res$n_estimable,
     n_estimable_protein    = prot_res$n_estimable,
     n_detect_fallback_adjusted = adj_res$n_detect_fallback,
+    # Covariates: the first model that used them, and any model that dropped them
+    covariates_used    = { .u <- Filter(function(x) length(x$used), .cov_info)
+                           if (length(.u)) .u[[1]]$used else NULL },
+    covariates_dropped = { .d <- Filter(function(x) !is.null(x$dropped), .cov_info)
+                           if (length(.d)) paste0(.d[[1]]$dropped, " (", paste(names(.d), collapse = ", "), ")") else NULL },
     knn_max_missing_per_cond   = knn_max_missing_per_cond,
     n_knn_rows_skipped_unadjusted = unadj_res$n_knn_rows_skipped,
     n_knn_rows_skipped_protein    = prot_res$n_knn_rows_skipped,

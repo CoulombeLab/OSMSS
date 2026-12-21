@@ -918,7 +918,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
           route_steps
         )
       ),
-      tags$p(class = "small text-muted",
+      covariate_step_ui("tmt_wiz", note = "Enter one value per channel (bridge channels are left out)."),
+      tags$p(class = "small text-muted mt-2",
         "Click Summarize to process your data. Once complete, the ",
         tags$strong("Done"), " button will turn green."),
       actionButton("tmt_wiz_summarize_btn",
@@ -927,6 +928,25 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       uiOutput("tmt_wiz_summarize_status")
     )
   }
+
+  # ── Covariates (shared step, global.R): biological channels, keyed by column ──
+  .tmt_cov_ann <- function() {
+    a <- tmt_upl_rv$annotation_map
+    if (is.null(a)) return(NULL)
+    a[!is.na(a$Condition) & nzchar(a$Condition) & !a$Condition %in% "Norm", , drop = FALSE]
+  }
+  tmt_cov <- covariate_step_server(input, output, "tmt_wiz",
+    samples_fn = function() { a <- .tmt_cov_ann(); if (is.null(a)) character(0) else a$ColumnName },
+    cond_fn    = function() { a <- .tmt_cov_ann(); if (is.null(a)) character(0) else a$Condition },
+    labels_fn  = function() { a <- .tmt_cov_ann(); a$BioReplicate %||% a$ColumnName },
+    # plex-as-covariate design: the plex term is in the model too
+    other_cols_fn = function() {
+      a <- .tmt_cov_ann()
+      if (identical(as.integer(tmt_upl_rv$design_option), 3L) && !is.null(a) &&
+          length(unique(a$Mixture)) >= 2)
+        stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
+    })
+  isolate(rv$on_experiment_reset)(function() tmt_cov$set(list()))
 
   # ── Wizard title bar ──
   output$tmt_wiz_modal_title <- renderUI({
@@ -1165,6 +1185,20 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
   # Done — mark wizard complete, set rv$data_source, clear other caches
   observeEvent(input$tmt_wiz_close, {
+    .ck <- tmt_cov$check()
+    if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+      showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+      return()
+    }
+    # Covariates travel with the summary (keyed by channel column); no re-summarizing needed
+    if (!is.null(tmt_upl_rv$limma_cache)) {
+      .lc <- tmt_upl_rv$limma_cache
+      .lc$covariates <- if (!is.null(.ck)) tmt_cov$get() else NULL
+      tmt_upl_rv$limma_cache <- .lc
+      rv$tmt_limma_cache     <- .lc
+      if (length(.lc$covariates))
+        logger(paste0("TMT Wizard: covariates ", paste(vapply(.lc$covariates, `[[`, "", "name"), collapse = ", ")))
+    }
     removeModal()
     tmt_upl_rv$wizard_modal_open <- FALSE
     tmt_upl_rv$wizard_completed  <- TRUE

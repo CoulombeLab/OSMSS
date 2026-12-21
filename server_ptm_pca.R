@@ -93,7 +93,10 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
     pc1_var <- round(var_ex[1], 1)
     pc2_var <- round(var_ex[min(2, length(var_ex))], 1)
 
-    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$ptm_pca_show_labels))
+    .col <- input$ptm_pca_color_by %||% "Group"
+    if (!.col %in% names(scores_df)) .col <- "Group"
+    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$ptm_pca_show_labels),
+                           color_by = .col, symbol_by = if (.col != "Group") "Group" else NULL)
 
     feat_label <- format(n_features %||% 0, big.mark = ",")
     p %>% layout(
@@ -316,32 +319,25 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
       # ── Multi-plex batch correction (TMT PTM with ≥2 plexes) ───────────────
       # removeBatchEffect removes the plex mean shift while preserving condition
       # effects, matching the behaviour of the TMT protein PCA (server_pca.R).
-      did_bc_ptm  <- FALSE
       is_tmt_ptm  <- isTRUE(isolate(rv$ptm_data$source) == "tmt_ptm_upload")
-      if (is_tmt_ptm && "mixture" %in% colnames(design_df)) {
-        mix_map     <- setNames(as.character(design_df$mixture),
-                                as.character(design_df$sample_name))
-        mix_vec_ptm <- mix_map[colnames(ptm_mat_f)]
-        n_plexes_bc <- length(unique(mix_vec_ptm[!is.na(mix_vec_ptm)]))
-        if (n_plexes_bc >= 2 && requireNamespace("limma", quietly = TRUE)) {
-          cond_bc <- run_cond_map[colnames(ptm_mat_f)]
-          cond_bc[is.na(cond_bc)] <- "Unknown"
-          ptm_mat_f <- tryCatch(
-            limma::removeBatchEffect(
-              ptm_mat_f,
-              batch  = factor(mix_vec_ptm),
-              design = model.matrix(~ factor(cond_bc))
-            ),
-            error = function(e) {
-              logger(paste0("PTM PCA: removeBatchEffect failed: ", e$message))
-              ptm_mat_f
-            }
-          )
-          did_bc_ptm <- TRUE
-          logger(paste0("PTM PCA [TMT]: plex batch correction applied (",
-                        n_plexes_bc, " plexes)."))
+      .covs <- cache$covariates
+      # Plex (multi-plex TMT PTM) and covariate correction, display only;
+      # conditions kept in the design (as in the protein PCA, server_pca.R)
+      .ptm_bc <- function(m, label) {
+        bt <- NULL
+        if (is_tmt_ptm && "mixture" %in% colnames(design_df)) {
+          mm <- setNames(as.character(design_df$mixture), as.character(design_df$sample_name))[colnames(m)]
+          if (!anyNA(mm) && length(unique(mm)) >= 2) bt <- mm
         }
+        cnd <- run_cond_map[colnames(m)]; cnd[is.na(cnd)] <- "Unknown"
+        cc <- pca_display_correct(t(m), cnd, bt, .covs,
+                                  logger = function(x) logger(paste0("PTM PCA [", label, "]: ", x)))
+        cc$mat <- t(cc$mat); cc
       }
+      .cc_s      <- .ptm_bc(ptm_mat_f, "sites")
+      ptm_mat_f  <- .cc_s$mat
+      did_bc_ptm <- isTRUE(.cc_s$batch_removed)
+      if (did_bc_ptm) logger("PTM PCA [TMT]: plex batch correction applied.")
 
       incProgress(0.45, detail = paste0("Running PTM PCA (", n_sites, " sites)..."))
       ptm_pca_res <- .run_prcomp(ptm_mat_f)
@@ -352,6 +348,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
       scores_df <- as.data.frame(ptm_pca_res$pca$x)
       scores_df$Sample <- colnames(ptm_mat_f)
       scores_df$Group  <- cond_vec
+      scores_df <- pca_add_covariate_cols(scores_df, .covs, colnames(ptm_mat_f))
 
       ptm_pca_rv$ptm_result    <- ptm_pca_res$pca
       ptm_pca_rv$ptm_scores    <- scores_df
@@ -359,6 +356,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
       ptm_pca_rv$n_sites_used  <- n_sites
       ptm_pca_rv$cv_groups     <- split(colnames(ptm_mat_f), cond_vec)
       ptm_pca_rv$batch_corrected <- did_bc_ptm
+      ptm_pca_rv$covariates_removed <- isTRUE(.cc_s$covariates_removed)
 
       # ── Global protein PCA ─────────────────────────────────────────────────
       incProgress(0.65, detail = "Running global protein PCA...")
@@ -369,28 +367,8 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
         if (!is.null(global_mat_f) &&
             nrow(global_mat_f) >= 2 && ncol(global_mat_f) >= 3) {
 
-          # Apply the same plex batch correction to the global protein matrix
-          if (is_tmt_ptm && "mixture" %in% colnames(design_df)) {
-            mix_map_g  <- setNames(as.character(design_df$mixture),
-                                   as.character(design_df$sample_name))
-            mix_vec_g  <- mix_map_g[colnames(global_mat_f)]
-            n_plexes_g <- length(unique(mix_vec_g[!is.na(mix_vec_g)]))
-            if (n_plexes_g >= 2 && requireNamespace("limma", quietly = TRUE)) {
-              cond_g <- run_cond_map[colnames(global_mat_f)]
-              cond_g[is.na(cond_g)] <- "Unknown"
-              global_mat_f <- tryCatch(
-                limma::removeBatchEffect(
-                  global_mat_f,
-                  batch  = factor(mix_vec_g),
-                  design = model.matrix(~ factor(cond_g))
-                ),
-                error = function(e) {
-                  logger(paste0("PTM PCA: global removeBatchEffect failed: ", e$message))
-                  global_mat_f
-                }
-              )
-            }
-          }
+          # Same plex and covariate correction for the global protein matrix
+          global_mat_f <- .ptm_bc(global_mat_f, "global")$mat
 
           prt_pca_res  <- .run_prcomp(global_mat_f)
           prt_cond_vec <- run_cond_map[colnames(global_mat_f)]
@@ -399,6 +377,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
           prot_scores <- as.data.frame(prt_pca_res$pca$x)
           prot_scores$Sample <- colnames(global_mat_f)
           prot_scores$Group  <- prt_cond_vec
+          prot_scores <- pca_add_covariate_cols(prot_scores, .covs, colnames(global_mat_f))
 
           ptm_pca_rv$prot_result  <- prt_pca_res$pca
           ptm_pca_rv$prot_scores  <- prot_scores
@@ -442,10 +421,20 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
   # ============================================================================
   # Outputs — PTM PCA scatter
   # ============================================================================
+  output$ptm_pca_color_by_ui <- renderUI({
+    df <- ptm_pca_rv$ptm_scores
+    ex <- if (is.null(df)) character(0) else
+      setdiff(names(df), c(grep("^PC[0-9]+$", names(df), value = TRUE), "Sample", "Group", "hover"))
+    if (!length(ex)) return(NULL)
+    selectInput("ptm_pca_color_by", "Colour points by:", choices = c("Condition" = "Group", setNames(ex, ex)),
+                selected = isolate(input$ptm_pca_color_by) %||% "Group")
+  })
+
   output$ptm_pca_ptm_scatter <- renderPlotly({
     req(ptm_pca_rv$ptm_result, ptm_pca_rv$ptm_scores)
-    title_str <- if (isTRUE(ptm_pca_rv$batch_corrected))
-      "PTM PCA \u2014 Absolute Intensities (Plex Batch-Corrected)"
+    .corr <- c(if (isTRUE(ptm_pca_rv$batch_corrected)) "Plex", if (isTRUE(ptm_pca_rv$covariates_removed)) "Covariate")
+    title_str <- if (length(.corr))
+      paste0("PTM PCA \u2014 Absolute Intensities (", paste(.corr, collapse = " and "), "-Corrected)")
     else
       "PTM PCA \u2014 Absolute Intensities (Unadjusted)"
     .render_scatter(

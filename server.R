@@ -2070,9 +2070,18 @@ server <- function(input, output, session) {
           "For ProDA: Subject ID is added as a fixed covariate in the design formula."
         ),
         uiOutput("wiz_pairing_table")
-      )
+      ),
+      tags$hr(class = "my-3"),
+      covariate_step_ui("wiz", note = paste0("Used by the proDA test. IP experiments analysed with ",
+                                             "SAINTexpress or the background test do not use covariates."))
     )
   }
+
+  # ── Covariates (shared step, global.R) ──
+  lf_cov <- covariate_step_server(input, output, "wiz",
+    samples_fn = function() unlist(rv$lf_cond_groups, use.names = FALSE),
+    cond_fn    = function() rep(names(rv$lf_cond_groups), lengths(rv$lf_cond_groups)))
+  isolate(rv$on_experiment_reset)(function() lf_cov$set(list()))
 
   # ── Pairing table: one row per sample, Subject ID selectize ──
   output$wiz_pairing_table <- renderUI({
@@ -2770,8 +2779,13 @@ server <- function(input, output, session) {
         }
       },
       "4" = {
+        .ck <- lf_cov$check()
         if (length(rv$lf_cond_groups) < 2) {
           showNotification("Define at least 2 condition groups.", type = "warning")
+          FALSE
+        } else if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+          showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")),
+                           type = "warning", duration = 10)
           FALSE
         } else TRUE
       },
@@ -2835,6 +2849,8 @@ server <- function(input, output, session) {
         }
       },
       "4" = {
+        # ── Covariates (checked in the validation step above) ──
+        rv$lf_covariates <- if (!is.null(lf_cov$check())) lf_cov$get() else NULL
         # ── Collect pairing assignments ──
         if (isTRUE(input$wiz_enable_pairing)) {
           grps_all <- rv$lf_cond_groups
@@ -3559,6 +3575,8 @@ server <- function(input, output, session) {
     use_saint <- identical(rv$lf_de_engine, "saint") && isTRUE(.SAINT_AVAILABLE)
 
     rv$lf_master_cache <- result
+    # Covariates from the wizard, keyed by the summary's sample columns
+    rv$lf_master_cache$covariates <- covariates_for_cache(rv$lf_covariates, result$design_df)
     # Carried from the synchronous matrix build; the async task does not see it.
     rv$lf_master_cache$shared_peptide_stats <- rv$lf_shared_pep_stats
     # Route provenance, matching what the DE-module build attaches (server_de.R).

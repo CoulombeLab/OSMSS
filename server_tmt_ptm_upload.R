@@ -722,12 +722,32 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
           pipeline_steps
         )
       ),
+      covariate_step_ui("tmt_ptm_wiz", note = paste0("Enter one value per channel (bridge channels are left out). ",
+                                                     "Used in all three models (adjusted sites, sites, global proteome).")),
       actionButton("tmt_ptm_wiz_summarize_btn",
         tagList(icon("gears"), " Summarize"),
-        class = "btn-primary w-100 mb-2"),
+        class = "btn-primary w-100 mb-2 mt-2"),
       uiOutput("tmt_ptm_wiz_summarize_status")
     )
   }
+
+  # Covariates (shared step, global.R): biological channels, keyed by column
+  .ptm_cov_ann <- function() {
+    a <- ptm_upl_rv$annotation_map
+    if (is.null(a)) return(NULL)
+    a[!is.na(a$Condition) & nzchar(a$Condition) & !a$Condition %in% "Norm", , drop = FALSE]
+  }
+  tmt_ptm_cov <- covariate_step_server(input, output, "tmt_ptm_wiz",
+    samples_fn = function() { a <- .ptm_cov_ann(); if (is.null(a)) character(0) else a$ColumnName },
+    cond_fn    = function() { a <- .ptm_cov_ann(); if (is.null(a)) character(0) else a$Condition },
+    labels_fn  = function() { a <- .ptm_cov_ann(); a$BioReplicate %||% a$ColumnName },
+    other_cols_fn = function() {
+      a <- .ptm_cov_ann()
+      if (identical(as.integer(ptm_upl_rv$design_option), 3L) && !is.null(a) &&
+          !is.null(a$Mixture) && length(unique(a$Mixture)) >= 2)
+        stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
+    })
+  isolate(rv$on_experiment_reset)(function() tmt_ptm_cov$set(list()))
 
   output$tmt_ptm_wiz_summarize_status <- renderUI({
     if (ptm_upl_rv$summarization_done) {
@@ -1116,6 +1136,16 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       showNotification("Please run Summarize first.", type = "warning")
       return()
     }
+    .ck <- tmt_ptm_cov$check()
+    if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+      showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+      return()
+    }
+    # Covariates travel with the summary (keyed by channel column); they do not change it
+    cache$covariates <- if (!is.null(.ck)) tmt_ptm_cov$get() else NULL
+    rv$dia_ptm_master_cache <- cache
+    if (length(cache$covariates))
+      logger(paste0("[TMT PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
 
     removeModal()
     ptm_upl_rv$wizard_modal_open <- FALSE

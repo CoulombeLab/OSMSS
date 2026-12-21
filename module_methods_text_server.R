@@ -631,7 +631,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
                 "")
             } else "",
             if (is_paired) " A within-subject paired design was accommodated using limma::duplicateCorrelation." else "",
-            if (is_batch)  " Batch effects were included as a fixed covariate in the limma design matrix." else ""
+            if (is_batch)  " Batch effects were included as a fixed covariate in the limma design matrix." else "",
+            covariate_methods_sentence(de$covariates_used, de$covariates_dropped)
           )
         }
 
@@ -1077,6 +1078,14 @@ methodsTextServer <- function(id, provenance, section = "de") {
           )
           sentences <- c(sentences, subj_sent)
         }
+        # Covariates (OSMSS 3.2)
+        .cvs <- covariate_methods_sentence(de$covariates_used, de$covariates_dropped, engine = "proDA")
+        if (nzchar(.cvs)) {
+          if (length(de$covariates_used) && isTRUE(as.integer(de$n_test_welch_t %||% 0L) > 0L))
+            .cvs <- paste0(.cvs, " Proteins that proDA could not fit and that were tested with Welch's t-test ",
+                           "instead (", as.integer(de$n_test_welch_t), ") are not adjusted for covariates.")
+          sentences <- c(sentences, trimws(.cvs))
+        }
 
         # Factorial design notation
         if (isTRUE(de$factorial_enabled)) {
@@ -1513,6 +1522,10 @@ only\u2014proteins quantified in every sample",
           ". These substituted values are retained in the matrix submitted to ",
           "prcomp and contribute to the component loadings."))
       }
+
+      # Display correction (batch, covariates)
+      .pcs <- pca_correction_sentence(pc$batch_corrected, pc$covariates_removed)
+      if (nzchar(.pcs)) sentences <- c(sentences, .pcs)
 
       # 6. PCA settings
       settings <- c(
@@ -2508,7 +2521,9 @@ hierarchical clustering distance only."))
           if (identical(as.integer(design_opt), 3L))
             plex_covariate_str
           else character(0),
-          model_sent
+          model_sent,
+          { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) }
         )
       } else {
         # limma_qf (peptide/PSM aggregation route)
@@ -2666,7 +2681,9 @@ hierarchical clustering distance only."))
           if (identical(as.integer(design_opt), 3L))
             plex_covariate_str
           else character(0),
-          model_sent
+          model_sent,
+          { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) }
         )
       }
 
@@ -2859,6 +2876,8 @@ hierarchical clustering distance only."))
           "Inter-plex batch effects were removed prior to PCA using limma::removeBatchEffect, with condition membership as a design covariate."
         )
       }
+      if (length(tp$covariates_removed))
+        sentences <- c(sentences, pca_correction_sentence(FALSE, tp$covariates_removed))
 
       # 5. PCA settings
       sentences <- c(sentences,
@@ -3472,8 +3491,7 @@ hierarchical clustering distance only."))
       n_s   <- as.integer(p$n_samples)
       pc1v  <- if (.has(p$pc1_var)) round(p$pc1_var, 1) else "?"
       pc2v  <- if (.has(p$pc2_var)) round(p$pc2_var, 1) else "?"
-      batch_str <- if (isTRUE(p$batch_corrected))
-        " Batch effects were removed for visualization using limma::removeBatchEffect()." else ""
+      batch_str <- pca_correction_sentence(p$batch_corrected, p$covariates_removed)
 
       sentences <- c(
         glue::glue(
@@ -3756,6 +3774,8 @@ hierarchical clustering distance only."))
           if (paired)
             "A paired experimental design was accounted for using limma::duplicateCorrelation()."
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",
             "moderation with robust = TRUE throughout. An intensity-variance trend ",
@@ -4109,6 +4129,8 @@ hierarchical clustering distance only."))
           if (paired)
             "A paired experimental design was accounted for using limma::duplicateCorrelation()."
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}). Linear models were fitted ",
             "by lmFit and moderated by empirical Bayes with robust = TRUE throughout, at limma's ",
@@ -4467,6 +4489,8 @@ hierarchical clustering distance only."))
           if (paired)
             "A paired experimental design was accounted for using limma::duplicateCorrelation()."
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
           if (.ptm_only)
             glue::glue(
               "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",

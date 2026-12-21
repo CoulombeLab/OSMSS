@@ -34,7 +34,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     "Input Type",
     "File Upload",
     "Condition Groups",
-    "Paired Samples",
+    "Pairing & Covariates",
     "Probability Threshold",
     "Summary & Summarize",
     "Review"
@@ -543,9 +543,17 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
         ),
         uiOutput("dia_ptm_wiz_pairing_inputs"),
         uiOutput("dia_ptm_wiz_pairing_validation")
-      )
+      ),
+      tags$hr(),
+      covariate_step_ui("dia_ptm_wiz", note = "Used in all three models (adjusted sites, sites, global proteome).")
     )
   }
+
+  # Covariates (shared step, global.R), keyed by sample name as in the summary
+  ptm_cov <- covariate_step_server(input, output, "dia_ptm_wiz",
+    samples_fn = function() unlist(rv$dia_ptm_cond_groups, use.names = FALSE),
+    cond_fn    = function() rep(names(rv$dia_ptm_cond_groups), lengths(rv$dia_ptm_cond_groups)))
+  isolate(rv$on_experiment_reset)(function() ptm_cov$set(list()))
 
   output$dia_ptm_wiz_pairing_inputs <- renderUI({
     req(isTRUE(input$dia_ptm_wiz_pairing_enabled))
@@ -1137,6 +1145,11 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       rv$dia_ptm_wizard_step <- 4L
 
     } else if (step == 4L) {
+      .ck <- ptm_cov$check()
+      if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+        showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+        return()
+      }
       rv$dia_ptm_wizard_step <- 5L
 
     } else if (step == 5L) {
@@ -1183,6 +1196,12 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       showNotification("Run Summarize first.", type = "warning")
       return()
     }
+    # Covariates travel with the summary; they do not change it
+    .ck <- ptm_cov$check()
+    cache$covariates <- if (!is.null(.ck) && isTRUE(.ck$ok)) ptm_cov$get() else NULL
+    rv$dia_ptm_master_cache <- cache
+    if (length(cache$covariates))
+      logger(paste0("[DIA PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
 
     # ── Set active data source ──
     rv$data_source              <- "dia_ptm"

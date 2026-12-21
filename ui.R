@@ -1299,6 +1299,7 @@ title = tags$a(
         ),
 
         checkboxInput("ptm_pca_show_labels", "Show sample names on the plot", value = FALSE),
+        uiOutput("ptm_pca_color_by_ui"),
 
         # ── Run ──
         shinyjs::disabled(
@@ -1882,6 +1883,7 @@ title = tags$a(
 
 
         checkboxInput("pca_show_labels", "Show sample names on the plot", value = FALSE),
+        uiOutput("pca_color_by_ui"),
 
         # Run Button
         actionButton("pca_run_btn", "Run PCA",

@@ -364,6 +364,8 @@ server_ptm_de <- function(input, output, session, rv, logger) {
                             "spectronaut_pivot" = "DIA (Spectronaut Pivot)",
                             "DIA (Spectronaut)"),
       comparison        = as.character(comparison),
+      covariates_used    = res$covariates_used,
+      covariates_dropped = res$covariates_dropped,
       # Counts of the primary table: adjusted, or absolute PTM in PTM-only mode
       n_ptm_sites             = as.numeric(res[[paste0("n_tested_", .primary)]] %||% 0),
       n_ptm_sites_estimable   = as.numeric(res[[paste0("n_estimable_", .primary)]] %||% NA_real_),
