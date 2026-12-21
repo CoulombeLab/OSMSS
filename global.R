@@ -8763,6 +8763,167 @@ osmss_progress <- function(detail, value = NA_real_) {
   invisible(NULL)
 }
 
+# === STEP LOG (OSMSS 4.0, reviewer point A8) =================================
+# Every step that turns the input file into a result is recorded as it runs:
+# the OSMSS function, the choices passed to it, which earlier step's output it
+# used, and a fingerprint of each input file (checksum, size, columns; never
+# its name or path). The log travels with saved experiments; the Script tab
+# writes it out as R code, and osmss_replay() reruns it, so the script is what
+# ran, not a description of it. Randomness: functions that use random numbers
+# set a fixed seed themselves (42, or the seed stored with the result).
+#
+# A log is list(osmss_version, created, session = list(R, packages),
+#               files = list(input_1 = fingerprint, ...), steps = list(step, ...)).
+# A step is list(id, fn, args, from, result_hash, time). `from` maps argument
+# names to osmss_ref(step id, path within that step's result).
+
+OSMSS_LOG_PACKAGES <- c("limma", "proDA", "statmod", "imputeLCMD", "vsn",
+                        "preprocessCore", "fgsea", "msigdbr", "data.table")
+
+osmss_log_new <- function() {
+  pk <- OSMSS_LOG_PACKAGES[vapply(OSMSS_LOG_PACKAGES, requireNamespace, logical(1), quietly = TRUE)]
+  list(osmss_version = OSMSS_VERSION, created = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+       session = list(R = paste(R.version$major, R.version$minor, sep = "."),
+                      packages = vapply(pk, function(p) as.character(utils::packageVersion(p)), "")),
+       files = list(), steps = list())
+}
+
+# Where an argument's value comes from: a step's result, or a part of it
+# (osmss_ref("de", "result_df", "Protein") is that step's result$result_df$Protein).
+osmss_ref <- function(step, ...) structure(list(step = step, path = c(...)), class = "osmss_ref")
+# An input file, by its role in the log (input_1, input_2, ...), never its name.
+osmss_input <- function(key) structure(list(input = key), class = "osmss_input")
+
+osmss_file_fingerprint <- function(path, role) {
+  first <- tryCatch(readLines(path, n = 1L, warn = FALSE), error = function(e) "")
+  sep   <- tryCatch(header_separator(first), error = function(e) "\t")
+  list(role = role, md5 = unname(tools::md5sum(path)), bytes = unname(file.size(path)),
+       n_columns = length(strsplit(first, sep, fixed = TRUE)[[1]]),
+       extension = tolower(tools::file_ext(path)))
+}
+
+.osmss_hash <- function(x) tryCatch(rlang::hash(x), error = function(e) NA_character_)
+
+# Steps that depend on `id`, directly or through other steps.
+.osmss_log_dependents <- function(steps, id) {
+  out <- character(0); frontier <- id
+  while (length(frontier)) {
+    nxt <- character(0)
+    for (s in steps) {
+      srcs <- vapply(s$from, function(r) r$step, "")
+      if (any(srcs %in% frontier) && !(s$id %in% out)) nxt <- c(nxt, s$id)
+    }
+    out <- c(out, nxt); frontier <- nxt
+  }
+  unique(out)
+}
+
+# Runs fn(args) and records it in rv[[key]]. `from` names the arguments whose
+# value is (part of) an earlier step's result: they are run with the value
+# given in args but recorded as a reference. A step with the same id replaces
+# the earlier one and removes the steps that used it, unless nothing changed.
+osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = NULL) {
+  f <- get(fn, mode = "function")
+  run_args <- args
+  if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+  res <- do.call(f, run_args)
+  rec <- list(id = id, fn = fn, args = args[setdiff(names(args), names(from))],
+              from = from, result_hash = .osmss_hash(res),
+              time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  big <- names(rec$args)[vapply(rec$args, function(a) utils::object.size(a) > 2e5, logical(1))]
+  if (length(big) && !is.null(logger))
+    logger(paste0("[Step log] ", id, ": argument(s) ", paste(big, collapse = ", "),
+                  " recorded as data, not as a step: the script will be large."))
+  shiny::isolate(rv[[key]] <- osmss_log_add(rv[[key]], rec))
+  res
+}
+
+osmss_log_add <- function(log, rec) {
+  if (is.null(log)) log <- osmss_log_new()
+  ids <- vapply(log$steps, `[[`, "", "id")
+  old <- match(rec$id, ids)
+  if (!is.na(old)) {
+    same <- identical(log$steps[[old]][c("fn", "args", "from", "result_hash")],
+                      rec[c("fn", "args", "from", "result_hash")])
+    if (same) return(log)
+    drop <- c(rec$id, .osmss_log_dependents(log$steps, rec$id))
+    log$steps <- log$steps[!(ids %in% drop)]
+  }
+  log$steps[[length(log$steps) + 1L]] <- rec
+  log
+}
+
+# Reads an input file as a logged step. Returns list(result, log): the read
+# usually starts a new dataset, and the caller stores the log after resetting
+# the previous one (pass `log` to add a second file of the same dataset). The
+# file argument becomes input_N; the file's fingerprint (no name, no path) is
+# kept in log$files.
+osmss_run_read <- function(log = NULL, id, fn, path, role, file_arg = "file_path",
+                           args = list(), logger = NULL) {
+  if (is.null(log)) log <- osmss_log_new()
+  f <- get(fn, mode = "function")
+  run_args <- c(stats::setNames(list(path), file_arg), args)
+  if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+  res <- do.call(f, run_args)
+  fp  <- osmss_file_fingerprint(path, role)
+  hit <- which(vapply(log$files, function(x) identical(x$md5, fp$md5) && identical(x$role, role), logical(1)))
+  k   <- if (length(hit)) names(log$files)[hit[1]] else paste0("input_", length(log$files) + 1L)
+  log$files[[k]] <- fp
+  rec <- list(id = id, fn = fn, args = c(stats::setNames(list(osmss_input(k)), file_arg), args),
+              from = list(), result_hash = .osmss_hash(res),
+              time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  list(result = res, log = osmss_log_add(log, rec))
+}
+
+# The steps needed for step `id`, in the order they ran.
+osmss_log_chain <- function(log, id) {
+  steps <- log$steps; ids <- vapply(steps, `[[`, "", "id")
+  need <- id; todo <- id
+  while (length(todo)) {
+    s <- steps[[match(todo[1], ids)]]; todo <- todo[-1]
+    if (is.null(s)) next
+    srcs <- setdiff(unique(vapply(s$from, function(r) r$step, "")), need)
+    need <- c(need, srcs); todo <- c(todo, srcs)
+  }
+  steps[ids %in% need]
+}
+
+# Reruns the log (or the chain behind step `upto`) on the given files, named
+# by their input keys: osmss_replay(log, c(input_1 = "path/report.tsv")).
+# Returns the results by step id; with check = TRUE, also whether each result
+# equals the one recorded (by hash, then numerically with all.equal).
+osmss_replay <- function(log, files, upto = NULL, check = TRUE, logger = function(...) NULL) {
+  steps <- if (is.null(upto)) log$steps else osmss_log_chain(log, upto)
+  for (k in names(log$files)) {
+    if (!k %in% names(files)) next
+    md5 <- unname(tools::md5sum(files[[k]]))
+    if (!identical(md5, log$files[[k]]$md5))
+      warning(k, " (", log$files[[k]]$role, ") is not the file that was analysed (checksum differs).")
+  }
+  res <- list(); same <- logical(0)
+  for (s in steps) {
+    a <- lapply(s$args, function(v) if (inherits(v, "osmss_input")) files[[v$input]] else v)
+    for (nm in names(s$from)) {
+      r <- s$from[[nm]]; v <- res[[r$step]]
+      for (p in r$path) v <- v[[p]]
+      a[[nm]] <- v
+    }
+    f <- get(s$fn, mode = "function")
+    if ("logger" %in% names(formals(f))) a$logger <- logger
+    res[[s$id]] <- do.call(f, a)
+    if (check) same[s$id] <- identical(.osmss_hash(res[[s$id]]), s$result_hash)
+  }
+  attr(res, "same_as_recorded") <- same
+  res
+}
+
+# Small helper steps for what the app used to do inline, so they can be logged.
+# Covariates travel with the summary (they do not change the values).
+osmss_set_covariates <- function(cache, covariates) {
+  cache$covariates <- if (length(covariates)) covariates else NULL
+  cache
+}
+
 # === COMPUTE FUNCTIONS FOR LONG STEPS =========================================
 # Pure (side-effect-free) compute functions run through osmss_main_task().
 # They accept plain-R arguments (no reactiveValues) and return named lists.

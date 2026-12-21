@@ -562,17 +562,24 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     logger(paste0("[DIA] Upload detected as: ", det$kind))
     sw  <- switch(det$kind, spectronaut_perseus = "perseus", spectronaut_pivot = "spectronaut",
                   diann_pg_matrix = "diann", NULL)
-    result <- if (is.null(sw)) {
-      list(error = det$message)
+    # OSMSS 4.0 (A8): the read is the first step of the step log
+    rd <- if (is.null(sw)) {
+      list(result = list(error = det$message), log = NULL)
     } else {
       tryCatch(
-        switch(sw,
-          perseus     = parse_maxquant_global(f$datapath, logger = logger),
-          diann       = parse_diann_pg_matrix(f$datapath, logger = logger),
-          spectronaut = parse_spectronaut_pivot(f$datapath, logger = logger)),
-        error = function(e) list(error = conditionMessage(e))
+        osmss_run_read(
+          id   = "read",
+          fn   = switch(sw, perseus = "parse_maxquant_global", diann = "parse_diann_pg_matrix",
+                        spectronaut = "parse_spectronaut_pivot"),
+          path = f$datapath,
+          role = switch(sw, perseus = "Spectronaut report exported through Perseus (.txt)",
+                        diann = "DIA-NN protein-group matrix (report.pg_matrix.tsv)",
+                        spectronaut = "Spectronaut protein pivot report (.tsv)"),
+          logger = logger),
+        error = function(e) list(result = list(error = conditionMessage(e)), log = NULL)
       )
     }
+    result <- rd$result
     # New data replaces the whole experiment (all data types, every module's
     # results). The wizard's own progress is kept.
     if (is.null(result$error)) {
@@ -580,6 +587,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         "^dia_wizard_step$", "^dia_wizard_modal_open$"))
       logger("[DIA] New file uploaded - previous experiment state reset")
       rv$dia_software <- sw
+      rv$dia_step_log <- rd$log
     }
     rv$dia_raw_data       <- result
     rv$dia_filename       <- f$name
@@ -822,14 +830,15 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                          error = function(e) list(verdict = "inconclusive", message = conditionMessage(e)))
     withProgress(message = "Summarizing DIA data...", value = 0.3, {
       result <- tryCatch(
-        dia_limma_summarize(
-          parsed_data      = raw,
-          cond_groups      = rv$dia_cond_groups,
-          subject_pairing  = subj_pairing,
-          factorial_design = fac_design,
-          apply_centering  = apply_centering,
-          logger           = logger
-        ),
+        osmss_step(rv, "dia_step_log", "summarize", "dia_limma_summarize",
+          args = list(
+            parsed_data      = raw,
+            cond_groups      = rv$dia_cond_groups,
+            subject_pairing  = subj_pairing,
+            factorial_design = fac_design,
+            apply_centering  = apply_centering),
+          from = list(parsed_data = osmss_ref("read")),
+          logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.7)
@@ -841,7 +850,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     }
 
     # OSMSS 4.0: advanced settings (normalization choice applied now)
-    rv$dia_master_cache <- advanced_apply(result, dia_adv$get(), logger)
+    rv$dia_master_cache <- osmss_step(rv, "dia_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = dia_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     rv$dia_master_cache_meta <- list(
       pipeline      = "dia",
       software      = rv$dia_software %||% "spectronaut",
@@ -1082,8 +1093,10 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     .covs <- dia_cov$get()
     .ck   <- dia_cov$check()
     if (!is.null(rv$dia_master_cache)) {
-      .mc <- rv$dia_master_cache
-      .mc$covariates <- if (length(.covs) && isTRUE(.ck$ok)) .covs else NULL
+      .mc <- osmss_step(rv, "dia_step_log", "covariates", "osmss_set_covariates",
+        args = list(cache = rv$dia_master_cache,
+                    covariates = if (length(.covs) && isTRUE(.ck$ok)) .covs else NULL),
+        from = list(cache = osmss_ref("advanced")), logger = logger)
       rv$dia_master_cache <- .mc
       if (length(.mc$covariates))
         logger(paste0("[DIA] Covariates: ", paste(vapply(.covs, `[[`, "", "name"), collapse = ", ")))
@@ -1146,6 +1159,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     withProgress(message = "Loading DIA experiment...", value = 0.3, {
       rv$dia_master_cache      <- bundle$cache
       rv$dia_master_cache_meta <- bundle$meta
+      rv$dia_step_log          <- bundle$step_log   # NULL in saves before 4.0
       rv$dia_cond_groups       <- bundle$cond_groups
       rv$dia_subject_pairing   <- bundle$subject_pairing
       rv$dia_factorial_design  <- bundle$factorial_design
@@ -1198,6 +1212,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         factorial_design = rv$dia_factorial_design,
         batch_groups     = rv$dia_batch_groups,
         batch_corrected  = rv$dia_batch_corrected,
+        step_log         = rv$dia_step_log,   # OSMSS 4.0 (A8): what ran, for the Script tab
         batch_for_model  = rv$dia_batch_for_model,
         provenance_dia_global = rv$provenance$dia_global
       )

@@ -1169,28 +1169,35 @@ observeEvent(input$prerun_bait_confirm, {
     shinyjs::disable("de_run_btn")
     on.exit(shinyjs::enable("de_run_btn"), add = TRUE)
 
+    # OSMSS 4.0 (A8): step log ids. The summary in memory is the last of the
+    # summary steps that ran (covariates are attached at the wizard's Done).
+    .dia_de_id   <- paste0("de: ", cond_test, " vs ", cond_ref)
+    .dia_log_ids <- vapply(isolate(rv$dia_step_log)$steps %||% list(), `[[`, "", "id")
+    .dia_cache_step <- c(intersect(c("covariates", "advanced", "summarize"), .dia_log_ids), "summarize")[1]
+
     prog_msg <- if (isTRUE(de_rv$dia_use_lod))
       "Running DIA DE (Perseus LOD + permutation FDR)..."
     else
       "Running DIA DE (limma)..."
     result <- withProgress(message = prog_msg, value = 0.2, {
       res <- tryCatch(
-        dia_limma_de(
-          cache            = rv$dia_master_cache,
-          cond_test        = cond_test,
-          cond_ref         = cond_ref,
-          batch_groups     = rv$dia_batch_groups,
-          batch_for_model  = isTRUE(rv$dia_batch_for_model),
-          subject_pairing  = rv$dia_subject_pairing,
-          factorial_design = rv$dia_factorial_design,
-          perseus_lod      = isTRUE(de_rv$dia_use_lod),
-          # OSMSS 4.0: one limma model over all conditions with per-condition
-          # sample weights (arrayWeights, var.group). Perseus LOD mode is a
-          # two-group Welch test and keeps the two compared conditions.
-          fit_all_groups    = !isTRUE(de_rv$dia_use_lod),
-          use_array_weights = !isTRUE(de_rv$dia_use_lod),
-          logger           = logger
-        ),
+        osmss_step(rv, "dia_step_log", .dia_de_id, "dia_limma_de",
+          args = list(
+            cache            = rv$dia_master_cache,
+            cond_test        = cond_test,
+            cond_ref         = cond_ref,
+            batch_groups     = rv$dia_batch_groups,
+            batch_for_model  = isTRUE(rv$dia_batch_for_model),
+            subject_pairing  = rv$dia_subject_pairing,
+            factorial_design = rv$dia_factorial_design,
+            perseus_lod      = isTRUE(de_rv$dia_use_lod),
+            # OSMSS 4.0: one limma model over all conditions with per-condition
+            # sample weights (arrayWeights, var.group). Perseus LOD mode is a
+            # two-group Welch test and keeps the two compared conditions.
+            fit_all_groups    = !isTRUE(de_rv$dia_use_lod),
+            use_array_weights = !isTRUE(de_rv$dia_use_lod)),
+          from = list(cache = osmss_ref(.dia_cache_step)),
+          logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.8)
@@ -1350,14 +1357,17 @@ observeEvent(input$prerun_bait_confirm, {
     } else {
       # tested_proteins = those that passed the 50% filter (i.e. rdf$Protein)
       nmar_df <- tryCatch(
-        dia_nmar_fisher(
-          cache           = rv$dia_master_cache,
-          cond_test       = cond_test,
-          cond_ref        = cond_ref,
-          tested_proteins = rdf$Protein,
-          cond_groups     = rv$dia_cond_groups,
-          logger          = logger
-        ),
+        osmss_step(rv, "dia_step_log", paste0("presence/absence: ", cond_test, " vs ", cond_ref),
+          "dia_nmar_fisher",
+          args = list(
+            cache           = rv$dia_master_cache,
+            cond_test       = cond_test,
+            cond_ref        = cond_ref,
+            tested_proteins = rdf$Protein,
+            cond_groups     = rv$dia_cond_groups),
+          from = list(cache = osmss_ref(.dia_cache_step),
+                      tested_proteins = osmss_ref(.dia_de_id, "result_df", "Protein")),
+          logger = logger),
         error = function(e) { logger(paste0("[NMAR] Error: ", e$message)); NULL }
       )
       de_rv$dia_nmar_result <- nmar_df
