@@ -9,6 +9,24 @@ OSMSS_VERSION <- "4.0"
 # Release date for the welcome screen; set when the release is made.
 OSMSS_RELEASE_DATE <- "in preparation"
 
+# How every methods text names OSMSS (its first sentence). Set at release:
+#   OSMSS_DOI   - the Zenodo DOI of THIS version (not the all-versions DOI, which
+#                 moves to the newest release), e.g. "10.5281/zenodo.24170667".
+#   OSMSS_PAPER - the paper, once published, e.g. "Cohen and Coulombe, Comput.
+#                 Struct. Biotechnol. J. (2027), doi:10.1016/j.csbj.2027.xx.xxx".
+OSMSS_URL   <- "https://github.com/CoulombeLab/OSMSS"
+OSMSS_DOI   <- NA_character_
+OSMSS_PAPER <- NA_character_
+
+osmss_citation_sentence <- function(version = OSMSS_VERSION) {
+  v <- as.character(version %||% OSMSS_VERSION)[1]
+  if (is.na(v) || !nzchar(v)) v <- OSMSS_VERSION
+  where <- OSMSS_URL
+  if (!is.na(OSMSS_DOI) && nzchar(OSMSS_DOI)) where <- paste0(where, "; archived version: doi:", OSMSS_DOI)
+  paper <- if (!is.na(OSMSS_PAPER) && nzchar(OSMSS_PAPER)) paste0(" (", OSMSS_PAPER, ")") else ""
+  paste0("Data were analyzed with OSMSS (One Stop MS Shop) v", v, paper, ", available at ", where, ".")
+}
+
 # Notice for a saved experiment made before OSMSS 4.0 (no osmss_version, or an
 # older one): 4.0 changed default analyses, so its results may differ from what
 # the current version gives for the same data. NULL when no notice is needed.

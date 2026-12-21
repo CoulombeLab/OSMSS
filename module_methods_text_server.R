@@ -369,7 +369,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
         # R version
         if (.has(env$r_version)) {
           sentences <- c(sentences, glue::glue(
-            "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+            "All analyses were conducted in R (v{env$r_version})."
           ))
         }
 
@@ -738,7 +738,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
 
         if (.has(env$r_version))
           text_out <- paste(text_out,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ")."))
+            paste0("All analyses were conducted in R (v", env$r_version, ")."))
 
         return(list(
           text      = trimws(text_out),
@@ -1200,7 +1200,7 @@ caution."))
         # R version
         if (.has(env$r_version)) {
           sentences <- c(sentences, glue::glue(
-            "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+            "All analyses were conducted in R (v{env$r_version})."
           ))
         }
 
@@ -1335,7 +1335,7 @@ caution."))
       # --- 9. R version ---
       if (.has(env$r_version)) {
         sentences <- c(sentences, glue::glue(
-          "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+          "All analyses were conducted in R (v{env$r_version})."
         ))
       }
 
@@ -1424,7 +1424,7 @@ caution."))
         ))
         if (.has(env$r_version))
           sentences <- c(sentences,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ").")
+            paste0("All analyses were conducted in R (v", env$r_version, ").")
           )
         return(list(
           text      = paste(sentences, collapse = " "),
@@ -1582,7 +1582,7 @@ only\u2014proteins quantified in every sample",
 
       # 8. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -1732,7 +1732,7 @@ identifiers."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -1799,7 +1799,7 @@ identifiers."))
         ))
         if (.has(env$r_version))
           sentences <- c(sentences,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ").")
+            paste0("All analyses were conducted in R (v", env$r_version, ").")
           )
         return(list(
           text      = paste(sentences, collapse = " "),
@@ -1992,7 +1992,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -2071,7 +2071,7 @@ hierarchical clustering distance only."))
 
       # 6. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2143,7 +2143,7 @@ hierarchical clustering distance only."))
 
       # 7. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2757,7 +2757,7 @@ hierarchical clustering distance only."))
       }
       if (.has(env$r_version)) {
         sentences <- c(sentences,
-          glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+          glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2871,7 +2871,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2953,7 +2953,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3094,7 +3094,7 @@ hierarchical clustering distance only."))
 
       # 10. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3297,7 +3297,7 @@ hierarchical clustering distance only."))
 
       # 8. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3407,7 +3407,7 @@ hierarchical clustering distance only."))
 
       # 11. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3507,7 +3507,7 @@ hierarchical clustering distance only."))
 
       # 10. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -4845,6 +4845,10 @@ hierarchical clustering distance only."))
 
       main_text <- result$text
       ebn_list  <- result$ebn_list
+      # OSMSS 4.0: every methods text opens by naming OSMSS, its version and where
+      # to get it (osmss_citation_sentence(), global.R); the closing sentence then
+      # names only R.
+      .cite_first <- osmss_citation_sentence(prov$env$osmss_version %||% OSMSS_VERSION)
 
       # For DE: prepend global context sentence
       if (sec == "de") {
@@ -4866,6 +4870,8 @@ hierarchical clustering distance only."))
         }
         main_text <- paste(c(global_text, main_text), collapse = " ")
       }
+
+      main_text <- paste(.cite_first, main_text)
 
       # Build UI elements
       ui_elements <- list(tags$p(main_text))
