@@ -47,11 +47,11 @@ server_de <- function(input, output, session, rv, logger) {
   register_experiment_reset(rv, de_rv)
 
   # ProDA DE async task --------------------------------------------------------
-  proda_de_task <- ExtendedTask$new(function(
+  proda_de_task <- osmss_main_task(label = "Testing for differential abundance (proDA)\u2026", fun = function(
       cache, ctrl_label, cond_label, cond_groups, factorial_design,
       batch_for_model, batch_groups, batch_filter_enabled,
       subject_pairing, expect_mnar, ip_sub, igg_conditions) {
-    promises::future_promise({
+    {
       compute_proda_de(
         cache                = cache,
         ctrl_label           = ctrl_label,
@@ -66,17 +66,12 @@ server_de <- function(input, output, session, rv, logger) {
         ip_sub               = ip_sub,
         igg_conditions       = igg_conditions
       )
-    }, seed = TRUE)
+    }
   })
-  proda_cancelled <- reactiveVal(FALSE)
 
   # ProDA DE result observer ---------------------------------------------------
   observeEvent(proda_de_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(proda_cancelled())) {
-      proda_cancelled(FALSE)
-      return()
-    }
     result <- proda_de_task$result()
     for (msg in result$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -99,20 +94,11 @@ server_de <- function(input, output, session, rv, logger) {
       type = "message", duration = 5)
   })
 
-  # ProDA cancel observer ------------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(proda_de_task$status(), "running")) {
-      proda_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
   # SAINTexpress async task ----------------------------------------------------
-  saint_de_task <- ExtendedTask$new(function(
+  saint_de_task <- osmss_main_task(label = "Scoring interactions (SAINTexpress)\u2026", fun = function(
       cache, ctrl_label, cond_label, ctrl_cols, cond_cols,
       bait_gene, cond_groups, saint_binary_path, logs_dir) {
-    promises::future_promise({
+    {
       compute_saint_de(
         cache             = cache,
         ctrl_label        = ctrl_label,
@@ -124,17 +110,12 @@ server_de <- function(input, output, session, rv, logger) {
         saint_binary_path = saint_binary_path,
         logs_dir          = logs_dir
       )
-    }, seed = TRUE)
+    }
   })
-  saint_cancelled <- reactiveVal(FALSE)
 
   # SAINTexpress result observer -----------------------------------------------
   observeEvent(saint_de_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(saint_cancelled())) {
-      saint_cancelled(FALSE)
-      return()
-    }
     result <- saint_de_task$result()
     for (msg in result$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -160,20 +141,11 @@ server_de <- function(input, output, session, rv, logger) {
       type = "message", duration = 8)
   })
 
-  # SAINTexpress cancel observer -----------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(saint_de_task$status(), "running")) {
-      saint_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
   # TMT DE async task ----------------------------------------------------------
-  tmt_de_task <- ExtendedTask$new(function(
+  tmt_de_task <- osmss_main_task(label = "Testing for differential abundance (limma)\u2026", fun = function(
       tmt_master_cache, design_opt, cond_test, cond_ref,
       tmt_analysis_route, acc_to_gene) {
-    promises::future_promise({
+    {
       compute_tmt_de(
         tmt_master_cache   = tmt_master_cache,
         design_opt         = design_opt,
@@ -182,18 +154,13 @@ server_de <- function(input, output, session, rv, logger) {
         tmt_analysis_route = tmt_analysis_route,
         acc_to_gene        = acc_to_gene
       )
-    }, seed = TRUE)
+    }
   })
-  tmt_de_cancelled <- reactiveVal(FALSE)
 
   # TMT DE result observer -----------------------------------------------------
   observeEvent(tmt_de_task$result(), {
     shinyjs::enable("de_run_btn")
     hide_async_overlay(session)
-    if (isTRUE(tmt_de_cancelled())) {
-      tmt_de_cancelled(FALSE)
-      return()
-    }
     res <- tmt_de_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -212,15 +179,6 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$render_count   <- isolate(de_rv$render_count) + 1L
     rv$provenance$tmt_volcano <- res$provenance_tmt_volcano
     rv$provenance$de          <- res$provenance_de
-  })
-
-  # TMT DE cancel observer -----------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(tmt_de_task$status(), "running")) {
-      tmt_de_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
   })
 
   # ===========================================================================
@@ -1170,10 +1128,6 @@ observeEvent(input$prerun_bait_confirm, {
     active_cache  <- rv$tmt_limma_cache
     active_design <- as.integer(rv$tmt_limma_cache$design_option %||% rv$tmt_design_option %||% 1L)
     logger(paste0("[DE TMT] Invoking async TMT DE: ", cond_test, " vs ", cond_ref))
-    show_async_overlay(session,
-                       label  = paste0("TMT DE: ", cond_test, " vs ", cond_ref),
-                       detail = "Please wait...")
-    tmt_de_cancelled(FALSE)
     tmt_de_task$invoke(
       tmt_master_cache   = active_cache,
       design_opt         = active_design,
@@ -1497,8 +1451,8 @@ observeEvent(input$prerun_bait_confirm, {
 
   # ===========================================================================
   # MODE CACHE (ProDA): Run ProDA DE from pre-built ProDA cache
-  # Async invoker: validation runs synchronously; heavy compute runs in
-  # proda_de_task (ExtendedTask). Results handled by the result observer.
+  # Validation runs here; the computation runs in proda_de_task
+  # (osmss_main_task). Results handled by the result observer.
   # ===========================================================================
   run_proda_from_cache <- function(cache) {
     .cc        <- .get_de_ctrl_cond()
@@ -1528,10 +1482,6 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
-    proda_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Running ProDA DE\u2026",
-                       "Fitting probabilistic dropout model")
 
     proda_de_task$invoke(
       cache                = cache,
@@ -1556,8 +1506,8 @@ observeEvent(input$prerun_bait_confirm, {
 
   # ---------------------------------------------------------------------------
   # run_saint_from_cache()
-  # Async invoker: validation + column resolution runs synchronously;
-  # heavy compute runs in saint_de_task (ExtendedTask).
+  # Validation + column resolution run here; the computation runs in
+  # saint_de_task (osmss_main_task).
   # ---------------------------------------------------------------------------
   run_saint_from_cache <- function(cache) {
     .cc        <- .get_de_ctrl_cond()
@@ -1676,10 +1626,6 @@ observeEvent(input$prerun_bait_confirm, {
                            error = function(e) NULL)
     if (!dir.exists(logs_dir)) logs_dir <- NULL
 
-    saint_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Running SAINTexpress\u2026",
-                       paste0("Bait: ", bait_gene))
 
     saint_de_task$invoke(
       cache             = cache_sub,

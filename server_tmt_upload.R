@@ -80,10 +80,10 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     "flat_dfs", "flat_names", "flat_n_files", "flat_mappings", "flat_current_idx"))
 
   # TMT summarization async task -----------------------------------------------
-  tmt_wiz_task <- ExtendedTask$new(function(
+  tmt_wiz_task <- osmss_main_task(label = "Summarizing TMT data\u2026", fun = function(
       route, files, annotation_map, design_opt, wizard_data_level, rv_snapshot,
       shared_peptides, apply_centering = TRUE) {
-    promises::future_promise({
+    {
       compute_tmt_summarization(
         route             = route,
         files             = files,
@@ -94,17 +94,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         rv_snapshot       = rv_snapshot,
         apply_centering   = apply_centering
       )
-    }, seed = TRUE)
+    }
   })
-  tmt_wiz_cancelled <- reactiveVal(FALSE)
 
   # TMT wizard summarization result observer -----------------------------------
   observeEvent(tmt_wiz_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(tmt_wiz_cancelled())) {
-      tmt_wiz_cancelled(FALSE)
-      return()
-    }
     res <- tmt_wiz_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -167,16 +162,6 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
   # TMT upload summarization result observer (removed — MSstatsTMT sidebar path deprecated)
   # This observer was bound to the legacy tmt_upload_task (MSstatsTMT-only).
   # The wizard tmt_wiz_task observer above handles all current routes.
-
-  # TMT cancel observers -------------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested)) {
-      if (identical(tmt_wiz_task$status(), "running")) {
-        tmt_wiz_cancelled(TRUE)
-        rv$async_cancel_requested <- FALSE
-      }
-    }
-  })
 
   # =========================================================================
   # HELPERS
@@ -1225,10 +1210,6 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
     logger(paste0("TMT Wizard: Starting async summarization (route=", route,
                   if (!apply_centering) ", median centering skipped: input reported as normalized" else "", ")"))
-    show_async_overlay(session,
-                       label  = paste0("TMT summarization (", route, ")"),
-                       detail = "Please wait...")
-    tmt_wiz_cancelled(FALSE)
     tmt_wiz_task$invoke(
       route             = route,
       files             = tmt_upl_rv$files,

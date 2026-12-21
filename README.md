@@ -127,7 +127,7 @@ git clone https://github.com/CoulombeLab/OSMSS.git
 Paste this into an R console. It installs every CRAN and Bioconductor package OSMSS uses; the first install can take 15–30 minutes.
 
 ```r
-if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager", repos = "https://cloud.r-project.org"); BiocManager::install(c("shiny", "shinyjs", "bslib", "DT", "plotly", "sortable", "htmltools", "jsonlite", "xml2", "httr", "base64enc", "dplyr", "tidyr", "readr", "stringr", "glue", "scales", "data.table", "future", "promises", "ggplot2", "ggvenn", "pheatmap", "e1071", "MASS", "statmod", "ruv", "bio3d", "NGLVieweR", "msigdbr", "rstudioapi", "limma", "proDA", "QFeatures", "MsCoreUtils", "SummarizedExperiment", "S4Vectors", "impute", "PhosR", "Biostrings", "msa", "drawProteins", "clusterProfiler"), update = FALSE, ask = FALSE)
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager", repos = "https://cloud.r-project.org"); BiocManager::install(c("shiny", "shinyjs", "bslib", "DT", "plotly", "sortable", "htmltools", "jsonlite", "xml2", "httr", "base64enc", "dplyr", "tidyr", "readr", "stringr", "glue", "scales", "data.table", "ggplot2", "ggvenn", "pheatmap", "e1071", "MASS", "statmod", "ruv", "bio3d", "NGLVieweR", "msigdbr", "rstudioapi", "limma", "proDA", "QFeatures", "MsCoreUtils", "SummarizedExperiment", "S4Vectors", "impute", "PhosR", "Biostrings", "msa", "drawProteins", "clusterProfiler"), update = FALSE, ask = FALSE)
 ```
 
 - **What it does:**

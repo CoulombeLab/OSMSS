@@ -169,10 +169,6 @@ server <- function(input, output, session) {
   rv <- reactiveValues(
     log_text    = c("System Ready..."),
     data_source = NULL,   # NULL | "lf_dda" | "tmt" | "dia" — set by whichever wizard last completed
-    # --- Async task cancellation relay ---
-    # Set to TRUE by the global cancel button observer; each module server resets
-    # it to FALSE after handling the cancellation for its own task.
-    async_cancel_requested = FALSE,
     # --- Shared Proteome Discoverer CSV data ---
     pd_protein_headers  = NULL,   # character vector of protein-level column names
     pd_raw_lines        = NULL,   # all lines from the CSV
@@ -3094,10 +3090,6 @@ server <- function(input, output, session) {
         razor_basis                           = mat_res$razor_basis)
     }
 
-    lf_wiz_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Summarizing data\u2026",
-                       paste0("Mode: ", mode))
 
     lf_wiz_task$invoke(
       mode               = mode,
@@ -3496,10 +3488,10 @@ server <- function(input, output, session) {
   })
 
   # ── LF Wizard summarization async task ──────────────────────────────────────
-  lf_wiz_task <- ExtendedTask$new(function(
+  lf_wiz_task <- osmss_main_task(label = "Summarizing data\u2026", fun = function(
       mode, protein_matrix, design_df, acc_to_gene, aggregation_method,
       genes_from_data, ip_sub, igg_conditions, skip_impute, apply_normalization = TRUE) {
-    promises::future_promise({
+    {
       compute_lf_summarization(
         mode               = mode,
         protein_matrix     = protein_matrix,
@@ -3512,18 +3504,12 @@ server <- function(input, output, session) {
         skip_impute        = skip_impute,
         apply_normalization = apply_normalization
       )
-    }, seed = TRUE)
+    }
   })
-  lf_wiz_cancelled <- reactiveVal(FALSE)
 
   # LF Wizard summarization result observer ------------------------------------
   observeEvent(lf_wiz_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(lf_wiz_cancelled())) {
-      lf_wiz_cancelled(FALSE)
-      output$wiz_summarize_status <- renderUI({ NULL })
-      return()
-    }
     res <- lf_wiz_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -3697,23 +3683,6 @@ server <- function(input, output, session) {
     }
   })
 
-  # LF Wizard cancel observer --------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(lf_wiz_task$status(), "running")) {
-      lf_wiz_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
-  # ── Async task cancel relay ──────────────────────────────────────────────────
-  # The global cancel button (in the async overlay) sets rv$async_cancel_requested.
-  # Each module server observes this flag and handles cancellation for its own task.
-  observeEvent(input$async_cancel_btn, {
-    rv$async_cancel_requested <- TRUE
-    hide_async_overlay(session)
-    showNotification("Task cancelled.", type = "warning", duration = 4)
-  })
 
   # Delegate to module servers
   message("[DBG] >> server_residue_prediction")

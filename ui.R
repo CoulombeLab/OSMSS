@@ -22,7 +22,8 @@ ui <- page_sidebar(
       tags$p(class = "small text-muted", "Loading modules. This may take a moment.")
     )
   ),
-  # EXTENDED TASK: Async task blocking overlay — shown while ExtendedTask runs in background
+  # Waiting screen for long steps (osmss_main_task): blocks clicks while R works,
+  # shows the step being done and a progress bar. Closed when the step ends.
   tags$div(
     id = "async_task_overlay",
     style = "display:none;",
@@ -32,10 +33,10 @@ ui <- page_sidebar(
       tags$div(class = "spinner-border text-primary mb-3", role = "status",
                tags$span(class = "visually-hidden", "Running...")),
       tags$h4(id = "async_task_label", "Processing..."),
-      tags$p(id = "async_task_detail", class = "text-muted", ""),
-      actionButton("async_cancel_btn", "Cancel",
-                   class = "btn btn-outline-danger mt-3",
-                   icon = icon("xmark"))
+      tags$div(class = "progress mt-2", style = "height: 8px;",
+        tags$div(id = "async_task_bar", class = "progress-bar", role = "progressbar",
+                 style = "width: 3%; transition: width 0.4s;")),
+      tags$p(id = "async_task_detail", class = "text-muted small mt-2 mb-0", "")
     )
   ),
   tags$head(tags$style(HTML("
@@ -142,7 +143,7 @@ ui <- page_sidebar(
     #osmss_loading_overlay .spinner-border {
       width: 3rem; height: 3rem;
     }
-    /* Async ExtendedTask blocking overlay */
+    /* Waiting screen for long steps */
     .async-overlay {
       position: fixed;
       top: 0; left: 0; right: 0; bottom: 0;
@@ -159,6 +160,7 @@ ui <- page_sidebar(
       background: white;
       box-shadow: 0 4px 24px rgba(0,0,0,0.15);
       min-width: 280px;
+      width: 420px; max-width: 90vw;
     }
   "))),
   tags$head(tags$script(HTML("

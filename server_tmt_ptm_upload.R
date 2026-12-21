@@ -111,13 +111,13 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
   }
 
   # ============================================================================
-  # ASYNC FILE PARSE TASK
-  # Triggered when user clicks Next on step 2. Parses all uploaded plexes in a
-  # background worker so the UI stays responsive. Returns parsed structs +
-  # summary counts for every plex.
+  # FILE PARSE STEP
+  # Triggered when user clicks Next on step 2. Parses all uploaded plexes in
+  # this R process behind the waiting screen (osmss_main_task). Returns parsed
+  # structs + summary counts for every plex.
   # ============================================================================
-  tmt_ptm_parse_task <- ExtendedTask$new(function(phospho_raws, global_raws) {
-    promises::future_promise({
+  tmt_ptm_parse_task <- osmss_main_task(label = "Reading the PTM files\u2026", fun = function(phospho_raws, global_raws) {
+    {
       # Parse phospho files
       phospho_out <- lapply(phospho_raws, function(f) {
         tryCatch({
@@ -147,7 +147,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         }, error = function(e) list(error = conditionMessage(e), name = f$name))
       })
       list(success = TRUE, phospho = phospho_out, global = global_out)
-    }, seed = TRUE)
+    }
   })
 
   # ── Parse task result handler ──────────────────────────────────────────────
@@ -836,11 +836,6 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       # Launch async parse — closes the modal, shows overlay
       n_pl <- max(length(phospho_raws), length(global_raws))
       removeModal()
-      show_async_overlay(
-        session,
-        label  = paste0("Parsing ", n_pl, " plex", if (n_pl > 1) "es" else "", "\u2026"),
-        detail = "Reading PD nested CSV files. This may take a moment for large files."
-      )
       ptm_upl_rv$parsing_in_progress <- TRUE
       tmt_ptm_parse_task$invoke(phospho_raws, global_raws)
 

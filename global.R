@@ -97,8 +97,6 @@ library(xml2)
 library(sortable)
 library(glue)
 library(data.table)  # fread for high-performance file I/O
-library(future)      # async background workers (ExtendedTask)
-library(promises)    # promise-based async for Shiny ExtendedTask
 # Bioconductor  -" ProDA / QFeatures (Phase 2 DE engine)
 # Install via: BiocManager::install(c("proDA", "QFeatures", "MsCoreUtils"))
 #
@@ -157,20 +155,10 @@ if (!.PHOSR_AVAILABLE)
 .INVARIANT_PEAK_RATIO <- 0.5
 .INVARIANT_CENTRE_GAP <- 0.1
 
-# === ASYNC WORKER BACKEND =====================================================
-# ExtendedTask workers: 3 background R sessions for concurrent heavy tasks.
-# Each worker is a full R process (~200-400 MB). Increase if server RAM allows.
-tryCatch(
-  {
-    future::plan(future::multisession, workers = 3L)
-    message(">>> SYSTEM: future::multisession backend initialized (workers=3)")
-  },
-  error = function(e) {
-    message(">>> SYSTEM WARNING: future::multisession failed (", e$message,
-            ") - falling back to sequential. Async tasks will block the session.")
-    future::plan(future::sequential)
-  }
-)
+# Long steps (summarization, differential expression) run in this R process
+# with a progress bar: see osmss_main_task(). Up to 3.1 they ran in background
+# R sessions (future::multisession); when such a session failed to start or
+# died, the waiting screen never closed (reviewer report, CSBJ 2026).
 
 .PRODA_LOADED <- FALSE
 if (.PRODA_AVAILABLE) {
@@ -7386,14 +7374,22 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 # TKL matrices are now deferred  -" loaded on first use via ensure_global_resources()
 message(">>> SYSTEM: TKL Matrix loading deferred to first use (lazy-load).")
 
-# === ASYNC OVERLAY HELPERS ====================================================
-# Called from module servers to show/hide the full-page blocking overlay while
-# an ExtendedTask runs in a background worker. Requires shinyjs (loaded above).
+# === WAITING SCREEN HELPERS ===================================================
+# Show, update and hide the full-page waiting screen (ui.R, async_task_overlay)
+# used by osmss_main_task() during long steps. Requires shinyjs (loaded above).
 
 show_async_overlay <- function(session, label = "Processing...", detail = "") {
-  shinyjs::html("async_task_label", label)
-  shinyjs::html("async_task_detail", detail)
+  shinyjs::html("async_task_label", htmltools::htmlEscape(label))
+  shinyjs::html("async_task_detail", htmltools::htmlEscape(detail))
+  set_async_overlay_progress(session, 0.03)
   shinyjs::show("async_task_overlay")
+}
+
+set_async_overlay_progress <- function(session, value, detail = NULL) {
+  if (!is.null(detail)) shinyjs::html("async_task_detail", htmltools::htmlEscape(detail))
+  shinyjs::runjs(sprintf(
+    "var b=document.getElementById('async_task_bar'); if(b){b.style.width='%d%%';}",
+    as.integer(round(100 * max(0, min(1, value))))))
 }
 
 hide_async_overlay <- function(session) {
@@ -7402,14 +7398,79 @@ hide_async_overlay <- function(session) {
   shinyjs::html("async_task_detail", "")
 }
 
-# === ASYNC COMPUTE FUNCTIONS ==================================================
-# Pure (side-effect-free) compute functions called from ExtendedTask workers.
+# === LONG STEPS IN THE MAIN PROCESS ==========================================
+# osmss_main_task(fun, label) runs fun(...) in this R process when $invoke(...)
+# is called from an observer, and keeps the interface of shiny::ExtendedTask
+# that the result observers use: $invoke(), $status(), $result().
+#   - The waiting screen (ui.R, async_task_overlay) shows `label`, a progress
+#     bar, and the latest step the compute function reports, through
+#     osmss_progress() or its log messages. These updates are sent to the
+#     browser at once, while R is still busy. The screen is always closed when
+#     the step ends, whether it succeeded or failed.
+#   - Any error, or a value that is not a list, becomes
+#     list(success = FALSE, error = <text>) so the result observer always runs
+#     and shows the error: the screen can no longer wait forever.
+#   - $result() is NULL until the first run ends, so observeEvent() ignores it;
+#     every run, even with an identical value, fires the observer again.
+osmss_main_task <- function(fun, label = "Working\u2026") {
+  result_rv <- shiny::reactiveVal(NULL)
+  state     <- "initial"
+  n_runs    <- 0L
+  invoke <- function(...) {
+    state <<- "running"
+    session <- shiny::getDefaultReactiveDomain()
+    show_async_overlay(session, label, "Starting\u2026")
+    on.exit(hide_async_overlay(session), add = TRUE)
+    v <- 0.03
+    step <- function(detail, value = NA_real_) {
+      detail <- trimws(gsub("^(\\[[^]]*\\]|>+ *[A-Z ]+:)\\s*", "", detail))
+      detail <- trimws(gsub("\\s*\\([A-Za-z0-9_.]+_[A-Za-z0-9_.]+\\)", "", detail))  # drop "(function_name)"
+      if (!nzchar(detail)) return(invisible(NULL))
+      v <<- if (is.finite(value)) max(v, min(value, 0.98)) else max(v, v + (0.9 - v) * 0.12)
+      try(set_async_overlay_progress(session, v, substr(detail, 1, 90)), silent = TRUE)
+      invisible(NULL)
+    }
+    out <- tryCatch(
+      withCallingHandlers(
+        fun(...),
+        osmss_progress = function(c) step(conditionMessage(c), c$value),
+        message        = function(m) step(conditionMessage(m))
+      ),
+      error = function(e) list(success = FALSE, error = conditionMessage(e),
+                               messages = character(0))
+    )
+    if (!is.list(out)) out <- list(success = FALSE, messages = character(0),
+                                   error = "the step ended without a result")
+    state  <<- if (isTRUE(out$success)) "success" else "error"
+    n_runs <<- n_runs + 1L
+    result_rv(list(run = n_runs, value = out))
+    invisible(out)
+  }
+  list(
+    invoke = invoke,
+    status = function() state,
+    result = function() { r <- result_rv(); if (is.null(r)) NULL else r$value }
+  )
+}
+
+# osmss_progress("Fitting the model") names the current step of a long
+# computation. Inside osmss_main_task() it updates the progress bar (value, if
+# given, is the fraction done, 0-1); anywhere else it does nothing.
+osmss_progress <- function(detail, value = NA_real_) {
+  signalCondition(structure(
+    class = c("osmss_progress", "condition"),
+    list(message = detail, call = NULL, value = value)))
+  invisible(NULL)
+}
+
+# === COMPUTE FUNCTIONS FOR LONG STEPS =========================================
+# Pure (side-effect-free) compute functions run through osmss_main_task().
 # They accept plain-R arguments (no reactiveValues) and return named lists.
 
 # compute_proda_de -------------------------------------------------------------
 # Runs the full ProDA probabilistic-dropout DE pipeline on a pre-built protein
 # matrix cache. Returns list(success, error, result_df, plot_data, acc_to_gene,
-# provenance, messages). Called from a future_promise() inside proda_de_task.
+# provenance, messages). Run through osmss_main_task() as proda_de_task.
 compute_proda_de <- function(
     cache,
     ctrl_label,
@@ -7432,8 +7493,7 @@ compute_proda_de <- function(
 
   # proDA initialises missing cells with rnorm() and sets no seed of its own
   # (proDA.R: Y_compl[is.na(Y)] <- rnorm(...)), so the same input returns
-  # different p-values on every run. Declared as a local, not a package-level
-  # constant, so it is captured when this function is sent to a future worker.
+  # different p-values on every run.
   .proda_seed <- 42L
 
   design_df      <- cache$design_df
@@ -7790,6 +7850,7 @@ compute_proda_de <- function(
                      if (use_interaction) "interaction" else "additive", ")") else ""))
 
   # ── Fit (phase 1: full moderated) ─────────────────────────────────────────
+  osmss_progress("Fitting the proDA model (the slowest step)", 0.3)
   fit <- tryCatch(
     .proda_fit(mat_sub, design_sub, design = design_formula,
                moderate_loc = TRUE, moderate_var = TRUE),
@@ -8026,6 +8087,7 @@ compute_proda_de <- function(
   })
 
   # ── Build result table ─────────────────────────────────────────────────────
+  osmss_progress("Building the result table", 0.9)
   build_result <- tryCatch({
     n_res     <- nrow(proda_res)
     all_prots <- as.character(proda_res$name)
@@ -8475,7 +8537,7 @@ compute_lf_summarization <- function(
 }
 
 # compute_saint_de -------------------------------------------------------------
-# Runs the SAINTexpress DE pipeline in a background worker.
+# Runs the SAINTexpress DE pipeline (through osmss_main_task, saint_de_task).
 # All file I/O uses temp dirs (no reactive state needed).
 # Returns list(success, error, result_df, plot_data, acc_to_gene,
 #              provenance, messages).
@@ -8497,6 +8559,7 @@ compute_saint_de <- function(
   acc_to_gene    <- cache$acc_to_gene
 
   # ── Generate SAINTexpress input files in temp dir ─────────────────────────
+  osmss_progress("Writing the SAINTexpress input files", 0.1)
   work_dir <- file.path(tempdir(),
                         paste0("saint_", format(Sys.time(), "%Y%m%d%H%M%S"),
                                "_", as.integer(Sys.getpid())))
@@ -8572,6 +8635,7 @@ compute_saint_de <- function(
   }
 
   # ── Execute SAINTexpress binary ───────────────────────────────────────────
+  osmss_progress("Running SAINTexpress", 0.3)
   binary <- tryCatch(normalizePath(saint_binary_path, mustWork = TRUE),
                      error = function(e) {
                        return(list(error = paste0("SAINT binary not found: ", e$message)))
@@ -8824,7 +8888,7 @@ compute_saint_de <- function(
 }
 
 # compute_tmt_summarization ----------------------------------------------------
-# Runs TMT protein summarization in a background worker.
+# Runs TMT protein summarization (through osmss_main_task, tmt_wiz_task).
 # Supports two routes: "limma_protein", "limma_qf".
 # Returns list(success, error, route, result, messages).
 # -----------------------------------------------------------------------------
@@ -9181,7 +9245,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
 
 
 # compute_tmt_de ---------------------------------------------------------------
-# Runs TMT differential expression in a background worker via limma.
+# Runs TMT differential expression via limma (through osmss_main_task, tmt_de_task).
 # All design options handled: 1=single-plex, 2=multi-plex IRS bridge,
 # 3=multi-plex run-covariate balanced.
 # Returns list(success, error, route, result_df, plot_data, analysis_mode,
