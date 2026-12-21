@@ -835,6 +835,9 @@ title = tags$a(
               helpText(class = "small text-muted",
                 "Signed \u03c0-score: sign(Log2FC) \u00d7 |Log2FC| \u00d7 \u2212log10(adj. p) ",
                 "(BFDR for SAINT). Use with GSEA Pre-Ranked."),
+              actionButton("de_send_to_gsea", "Run GSEA on these results",
+                           class = "btn-info btn-sm w-100 mb-2",
+                           icon = icon("chart-line")),
               downloadButton("de_download_rnk",
                              "Download .rnk",
                              class = "btn-outline-info btn-sm w-100 mb-3"),
@@ -1290,6 +1293,8 @@ title = tags$a(
               "rows are replaced with the row-median.")
           )
         ),
+
+        checkboxInput("ptm_pca_show_labels", "Show sample names on the plot", value = FALSE),
 
         # ── Run ──
         shinyjs::disabled(
@@ -1857,6 +1862,8 @@ title = tags$a(
         ),
 
 
+        checkboxInput("pca_show_labels", "Show sample names on the plot", value = FALSE),
+
         # Run Button
         actionButton("pca_run_btn", "Run PCA",
                      class = "btn-success w-100 my-2", icon = icon("play"))
@@ -1936,6 +1943,14 @@ title = tags$a(
             tags$hr(),
             tags$label(class = "form-label fw-bold small",
               icon("arrows-up-down"), " Column Order"),
+            radioButtons("hm_col_order_mode", NULL,
+              choices = c("Grouped by condition" = "group",
+                          "Clustered by similarity" = "cluster"),
+              selected = "group", inline = TRUE),
+            helpText(class = "small text-muted mt-n1",
+              "A coloured strip above the heatmap shows each sample's condition. ",
+              "Grouped: conditions side by side, with a line between them. ",
+              "Clustered: samples ordered by how alike they are."),
             uiOutput("hm_col_order_label"),
             actionButton("hm_reorder_cols", "Reorder Columns...",
                          class = "btn-outline-secondary btn-sm w-100 mb-2",
@@ -2212,7 +2227,8 @@ title = tags$a(
                         accept = c(".rnk", ".txt", ".tsv"), width = "100%"),
               helpText(class = "small text-muted",
                 "Tab-delimited: Gene \t Score. ",
-                "Export from DE module (Step 8) or supply your own."),
+                "Or use \u201cRun GSEA on these results\u201d in Differential ",
+                "Expression (step 5, GSEA Export), or supply your own."),
               uiOutput("gsea_rnk_status")
             ),
 

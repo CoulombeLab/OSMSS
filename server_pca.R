@@ -274,6 +274,7 @@ server_pca <- function(input, output, session, rv, logger) {
           scores_raw       <- as.data.frame(pca_raw$x)
           scores_raw$Sample <- rownames(scores_raw)
           scores_raw$Group  <- sample_groups
+          scores_raw$Batch  <- paste("Plex", mixture_vec)
           pca_rv$pca_result_de <- pca_raw
           pca_rv$pca_scores_de <- scores_raw
 
@@ -717,6 +718,7 @@ server_pca <- function(input, output, session, rv, logger) {
           scores_raw  <- as.data.frame(pca_raw$x)
           scores_raw$Sample <- labels_raw
           scores_raw$Group  <- groups_raw
+          scores_raw$Batch  <- batch_vec
           pca_rv$pca_result_de <- pca_raw
           pca_rv$pca_scores_de <- scores_raw
 
@@ -832,38 +834,7 @@ server_pca <- function(input, output, session, rv, logger) {
     pc1_var <- round(var_explained[1], 1)
     pc2_var <- round(var_explained[2], 1)
 
-    scores_df$hover <- paste0(
-      "<b>Sample:</b> ", scores_df$Sample,
-      "<br><b>Group:</b> ", scores_df$Group,
-      "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
-      "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
-    )
-
-    # Color by group
-    n_groups <- length(unique(scores_df$Group))
-    if (n_groups <= 1) {
-      # Single group - single color
-      p <- plot_ly(scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-                   mode = "markers+text",
-                   text = ~Sample, textposition = "top center",
-                   marker = list(size = 12, opacity = 0.8,
-                                 color = "#3498db",
-                                 line = list(width = 1, color = "#2c3e50")),
-                   hoverinfo = "text", hovertext = ~hover)
-    } else {
-      # Multiple groups - color by group
-      group_colors <- c("#e74c3c", "#3498db", "#2ecc71", "#f39c12",
-                        "#9b59b6", "#1abc9c", "#e67e22", "#34495e",
-                        "#16a085", "#c0392b", "#2980b9", "#27ae60")
-      p <- plot_ly(scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-                   mode = "markers+text",
-                   text = ~Sample, textposition = "top center",
-                   color = ~Group,
-                   colors = group_colors[seq_len(min(n_groups, length(group_colors)))],
-                   marker = list(size = 12, opacity = 0.8,
-                                 line = list(width = 1, color = "#2c3e50")),
-                   hoverinfo = "text", hovertext = ~hover)
-    }
+    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$pca_show_labels))
 
     pipeline <- pca_rv$pipeline
     pipeline_title <- switch(pipeline,
@@ -899,39 +870,16 @@ server_pca <- function(input, output, session, rv, logger) {
     pc1_var <- round(var_explained[1], 1)
     pc2_var <- round(var_explained[2], 1)
 
-    scores_df$hover <- paste0(
-      "<b>Sample:</b> ", scores_df$Sample,
-      "<br><b>Group:</b> ", scores_df$Group,
-      "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
-      "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
-    )
-
-    n_groups <- length(unique(scores_df$Group))
-    group_colors <- c("#e74c3c", "#3498db", "#2ecc71", "#f39c12",
-                      "#9b59b6", "#1abc9c", "#e67e22", "#34495e",
-                      "#16a085", "#c0392b", "#2980b9", "#27ae60")
-    if (n_groups <= 1) {
-      p <- plot_ly(scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-                   mode = "markers+text",
-                   text = ~Sample, textposition = "top center",
-                   marker = list(size = 12, opacity = 0.8,
-                                 color = "#3498db",
-                                 line = list(width = 1, color = "#2c3e50")),
-                   hoverinfo = "text", hovertext = ~hover)
-    } else {
-      p <- plot_ly(scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-                   mode = "markers+text",
-                   text = ~Sample, textposition = "top center",
-                   color = ~Group,
-                   colors = group_colors[seq_len(min(n_groups, length(group_colors)))],
-                   marker = list(size = 12, opacity = 0.8,
-                                 line = list(width = 1, color = "#2c3e50")),
-                   hoverinfo = "text", hovertext = ~hover)
-    }
+    # Before batch correction: colour = batch, shape = condition, so a batch
+    # effect shows as points clustering by colour rather than by shape.
+    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$pca_show_labels),
+                           color_by = "Batch", symbol_by = "Group")
 
     p %>% layout(
       title = list(
-        text = "PCA \u2014 Uncorrected (Raw TMP)",
+        text = if ("Batch" %in% names(scores_df))
+          "PCA \u2014 before batch correction<br><sub>colour = batch, shape = condition</sub>"
+        else "PCA \u2014 before batch correction",
         font = list(size = 16)),
       xaxis = list(title = paste0("PC1 (", pc1_var, "% variance)"),
                    zeroline = TRUE, zerolinecolor = "#ccc"),

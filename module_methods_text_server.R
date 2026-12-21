@@ -1720,7 +1720,10 @@ identifiers."))
         }
         sentences <- c(sentences, paste0(
           "Rows were scaled by ", row_sc, ". ",
-          "Columns were ordered by ", col_cl, " clustering. ",
+          switch(col_cl,
+            grouped = "Columns were grouped by experimental condition. ",
+            manual  = "Columns were ordered manually by the user. ",
+            paste0("Columns were ordered by ", col_cl, " clustering. ")),
           "Conditions displayed: ", conds, "."
         ))
         if (.has(env$r_version))
@@ -2968,6 +2971,8 @@ hierarchical clustering distance only."))
       # 7. Clustering
       row_clust_str <- if (.has(th$row_clustering)) th$row_clustering else "hierarchical (ward.D2, euclidean)"
       col_clust_str <- if (.has(th$col_clustering)) th$col_clustering else "hierarchical (ward.D2, euclidean)"
+      if (identical(col_clust_str, "grouped")) col_clust_str <- "grouping by experimental condition"
+      if (identical(col_clust_str, "manual"))  col_clust_str <- "an order set manually by the user"
       sentences <- c(sentences, glue::glue(
         "Row (protein) clustering used {row_clust_str}; column (sample/condition) ordering used {col_clust_str}."
       ))
@@ -3533,7 +3538,15 @@ hierarchical clustering distance only."))
           .row_clustered <- .row_clustered &&
             !grepl("^none", h$row_clustering %||% "hierarchical (ward.D2, euclidean)")
           .col_manual <- identical(h$col_clustering %||% "", "manual")
-          if (.row_clustered && .col_manual)
+          .col_grouped <- identical(h$col_clustering %||% "", "grouped")
+          if (.row_clustered && .col_grouped)
+            paste0("Rows were ordered by hierarchical clustering (Ward.D2 linkage on ",
+                   "Euclidean distance), for display ordering only; columns were ",
+                   "grouped by experimental condition.")
+          else if (.col_grouped)
+            paste0("Too few rows were displayed for row clustering, so rows are shown in ",
+                   "their original order; columns were grouped by experimental condition.")
+          else if (.row_clustered && .col_manual)
             paste0("Rows were ordered by hierarchical clustering (Ward.D2 linkage on ",
                    "Euclidean distance); column order was set manually by the user.")
           else if (.row_clustered)

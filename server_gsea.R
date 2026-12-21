@@ -22,6 +22,7 @@ server_gsea <- function(input, output, session, rv, logger) {
     gene_sets     = NULL,   # term2gene data.frame for clusterProfiler
     gsea_result   = NULL,   # clusterProfiler GSEA result object
     n_genes_input = 0L,
+    source_label  = NULL,   # where the ranked list came from (file name or DE run)
     status_msg    = ""
   )
   register_experiment_reset(rv, gsea_rv)
@@ -113,6 +114,7 @@ server_gsea <- function(input, output, session, rv, logger) {
       gsea_rv$n_genes_input <- length(ranked_vec)
       gsea_rv$mode          <- "ranked"
       gsea_rv$gsea_result   <- NULL
+      gsea_rv$source_label  <- paste0("file ", fname)
 
       logger(paste0("GSEA: Loaded .rnk '", fname, "' with ",
                     length(ranked_vec), " genes"))
@@ -211,15 +213,35 @@ server_gsea <- function(input, output, session, rv, logger) {
   })
 
   # ===========================================================================
+  # Ranked list sent from Differential Expression ("Run GSEA on these results")
+  # ===========================================================================
+  observeEvent(rv$gsea_incoming, {
+    inc <- rv$gsea_incoming
+    req(inc$ranked_vec)
+    gsea_rv$ranked_vec    <- inc$ranked_vec
+    gsea_rv$n_genes_input <- length(inc$ranked_vec)
+    gsea_rv$mode          <- "ranked"
+    gsea_rv$gsea_result   <- NULL
+    gsea_rv$source_label  <- inc$label
+    updateRadioButtons(session, "gsea_input_mode", selected = "ranked")
+    logger(paste0("GSEA: received ", length(inc$ranked_vec), " ranked genes from ", inc$label))
+    showNotification(paste0(length(inc$ranked_vec), " genes from the differential expression ",
+                            "results are ready. Choose the gene sets and click Run GSEA."),
+                     type = "message", duration = 8)
+  })
+
+  # ===========================================================================
   # File status indicators
   # ===========================================================================
   output$gsea_rnk_status <- renderUI({
     if (is.null(gsea_rv$ranked_vec))
-      tags$p(class = "text-muted small", icon("circle-xmark"), " No .rnk loaded")
+      tags$p(class = "text-muted small", icon("circle-xmark"), " No ranked list loaded")
     else
       tags$p(class = "small text-success",
              icon("circle-check"), " ",
-             gsea_rv$n_genes_input, " genes loaded")
+             gsea_rv$n_genes_input, " genes loaded",
+             if (!is.null(gsea_rv$source_label)) tags$span(class = "text-muted",
+               tags$br(), "From: ", gsea_rv$source_label))
   })
 
   output$gsea_gct_status <- renderUI({

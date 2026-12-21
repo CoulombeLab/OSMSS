@@ -3253,6 +3253,24 @@ observeEvent(input$prerun_bait_confirm, {
   # Metric: signed pi-score = sign(Log2FC) * |Log2FC| * -log10(adj. p), all modes
   # (adj. p = BH for ProDA/limma, BFDR for SAINT)
   # ===========================================================================
+  # Run GSEA directly on the current DE results: hand the same ranked list as
+  # the .rnk download to the GSEA page (server_gsea.R reads rv$gsea_incoming)
+  # and open that page. The person still chooses the gene-set collection there.
+  observeEvent(input$de_send_to_gsea, {
+    rl <- de_gsea_ranked_list(de_rv$result_df)
+    if (is.null(rl)) {
+      showNotification("Run the differential expression analysis first.", type = "warning")
+      return()
+    }
+    cmp <- paste0(de_rv$cond_test %||% isolate(input$de_cond_group) %||% "condition", " vs ",
+                  de_rv$cond_ref  %||% isolate(input$de_ctrl_group) %||% "control")
+    rv$gsea_incoming <- list(ranked_vec = rl, run = Sys.time(),
+                             label = paste0("Differential expression results (", cmp,
+                                            "), ranked by signed \u03c0-score"))
+    logger(paste0("DE GSEA: sent ", length(rl), " ranked genes to the GSEA page (", cmp, ")"))
+    shinyjs::runjs("$('.nav-menu-item[data-tab=\"GSEA Analysis\"]').first().click();")
+  })
+
   output$de_download_rnk <- downloadHandler(
     filename = function() {
       bait <- if (is.null(de_rv$bait_name)) "analysis" else de_rv$bait_name
@@ -3260,28 +3278,11 @@ observeEvent(input$prerun_bait_confirm, {
     },
     content = function(file) {
       req(de_rv$result_df)
-      df <- de_rv$result_df
-
-      # Signed ranking metric: fold change x significance (pi-score), every mode.
-      # PiScore is |Log2FC| * -log10(adj. p) where the engine provides it
-      # (ProDA, SAINT, welch); otherwise it is computed the same way here.
-      pi <- if (!is.null(df$PiScore)) df$PiScore else
-            abs(df$log2FC %||% df$Log2FC) *
-              (-log10(pmax(df$adj.pvalue %||% df$AdjPvalue %||% df$AdjPValue, 1e-300)))
-      df$RankMetric <- sign(df$log2FC %||% df$Log2FC) * pi
-
-      # Normalise gene-name column
-      if (is.null(df$GeneName) && !is.null(df$Gene)) df$GeneName <- df$Gene
-
-      # Keep only rows with valid gene names
-      df <- df[!is.na(df$GeneName) & nchar(trimws(df$GeneName)) > 0, ]
-
-      # Deduplicate gene names: keep the row with the highest absolute score
-      df <- df[order(-abs(df$RankMetric)), ]
-      df <- df[!duplicated(df$GeneName), ]
-
-      # Sort descending by rank metric (GSEA convention)
-      df <- df[order(-df$RankMetric), ]
+      # Signed pi-score ranking: de_gsea_ranked_list() in global.R, shared with
+      # the "Run GSEA on these results" button below.
+      rl <- de_gsea_ranked_list(de_rv$result_df)
+      req(rl)
+      df <- data.frame(GeneName = names(rl), RankMetric = unname(rl))
 
       # Write tab-delimited, no header
       write.table(

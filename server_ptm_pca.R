@@ -93,39 +93,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
     pc1_var <- round(var_ex[1], 1)
     pc2_var <- round(var_ex[min(2, length(var_ex))], 1)
 
-    scores_df$hover <- paste0(
-      "<b>Sample:</b> ", scores_df$Sample,
-      "<br><b>Group:</b> ", scores_df$Group,
-      "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
-      "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
-    )
-
-    group_colors <- c("#e74c3c", "#3498db", "#2ecc71", "#f39c12",
-                      "#9b59b6", "#1abc9c", "#e67e22", "#34495e",
-                      "#16a085", "#c0392b", "#2980b9", "#27ae60")
-    n_groups <- length(unique(scores_df$Group))
-
-    if (n_groups <= 1) {
-      p <- plot_ly(
-        scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-        mode = "markers+text",
-        text = ~Sample, textposition = "top center",
-        marker = list(size = 12, opacity = 0.8, color = "#3498db",
-                      line = list(width = 1, color = "#2c3e50")),
-        hoverinfo = "text", hovertext = ~hover
-      )
-    } else {
-      p <- plot_ly(
-        scores_df, x = ~PC1, y = ~PC2, type = "scatter",
-        mode = "markers+text",
-        text = ~Sample, textposition = "top center",
-        color = ~Group,
-        colors = group_colors[seq_len(min(n_groups, length(group_colors)))],
-        marker = list(size = 12, opacity = 0.8,
-                      line = list(width = 1, color = "#2c3e50")),
-        hoverinfo = "text", hovertext = ~hover
-      )
-    }
+    p <- osmss_pca_scatter(scores_df, show_labels = isTRUE(input$ptm_pca_show_labels))
 
     feat_label <- format(n_features %||% 0, big.mark = ",")
     p %>% layout(

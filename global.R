@@ -3503,8 +3503,11 @@ build_modification_plot <- function(fragpipe_df, gene, uniprot_id,
 #' @param mat Numeric matrix (rows=genes, cols=samples), already subsetted
 #' @param title_txt Plot title
 #' @param mode_label Mode description for metadata
-#' @param col_order_mode "cluster" (default) or "group"
-#' @param col_groups Named character vector (column_name -> group_name), optional
+#' @param col_order_mode "cluster" (default), "group" or "manual"
+#' @param col_groups Named character vector (column_name -> group_name), optional.
+#'   When given (and the columns are samples, not condition averages), a coloured
+#'   condition strip is drawn above the heatmap, and separator lines between
+#'   conditions whenever each condition's samples are contiguous.
 #' @param log_fn Logger function (single string arg), defaults to message()
 #' @return list(plot, height, n_genes, n_samples, mode)
 build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
@@ -3593,7 +3596,8 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
     if ("Ungrouped" %in% matched_groups && !"Ungrouped" %in% group_levels) {
       group_levels <- c(group_levels, "Ungrouped")
     }
-    col_order <- order(match(matched_groups, group_levels))
+    # Stable: samples keep their original order within each condition.
+    col_order <- order(match(matched_groups, group_levels), seq_along(matched_groups))
     z_mat <- z_mat[, col_order, drop = FALSE]
   } else {
     z_col <- t(z_mat)
@@ -3656,6 +3660,16 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
 
   calc_height <- max(500, min(8000, 80 + nrow(z_mat) * 16))
 
+  # Condition strip and separators (sample columns only).
+  ann <- heatmap_condition_annotation(colnames(z_mat), col_groups)
+  if (!is.null(ann)) {
+    hover_mat[] <- paste0(hover_mat, "<br>Condition: ", rep(ann$groups, each = nrow(hover_mat)))
+    # Clustered order: a colour key in the subtitle. Grouped order: the strip
+    # already carries each condition's name over its block.
+    if (!isTRUE(ann$contiguous))
+      title_txt <- paste0(title_txt, "<br><sub>", ann$legend_html, "</sub>")
+  }
+
   p <- plot_ly(
     z = z_mat,
     x = colnames(z_mat),
@@ -3670,14 +3684,58 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
     title = list(text = title_txt, font = list(size = 15)),
     xaxis = list(title = "", tickangle = -45, tickfont = list(size = 10)),
     yaxis = list(title = "", tickfont = list(size = 9), autorange = "reversed"),
-    margin = list(l = 160, b = 130, t = 60)
+    margin = list(l = 160, b = 130, t = if (is.null(ann)) 60 else 110),
+    shapes = if (is.null(ann)) list() else ann$shapes,
+    annotations = if (is.null(ann)) list() else ann$annotations
   )
 
   list(plot = p, height = calc_height,
+       groups_contiguous = !is.null(ann) && isTRUE(ann$contiguous),
        n_genes = nrow(z_mat), n_samples = ncol(z_mat),
        mode = mode_label,
        row_clustering_applied = row_clustering_applied,
        col_clustering_applied = col_clustering_applied)
+}
+
+#' Condition strip above a heatmap, plus separators between condition blocks.
+#' @param cols Column names in display order.
+#' @param col_groups Named character vector (column_name -> condition).
+#' @return NULL when fewer than 2 columns match a condition (e.g. averaged view);
+#'   else list(groups, shapes, annotations, legend_html, contiguous).
+heatmap_condition_annotation <- function(cols, col_groups) {
+  if (is.null(col_groups) || length(col_groups) == 0) return(NULL)
+  g <- unname(as.character(col_groups[cols]))
+  if (sum(!is.na(g)) < 2) return(NULL)
+  g[is.na(g)] <- "Ungrouped"
+  lv   <- unique(as.character(col_groups)); lv <- c(lv[lv %in% g], setdiff(unique(g), lv))
+  if (length(lv) < 2) return(NULL)
+  pal  <- setNames(rep_len(OSMSS_GROUP_COLORS, length(lv)), lv)
+  n    <- length(g)
+  runs <- rle(g)
+  contiguous <- !anyDuplicated(runs$values)
+  # Strip: one coloured box per column, just above the plot area.
+  shapes <- lapply(seq_len(n), function(i) list(
+    type = "rect", xref = "x", yref = "paper", x0 = i - 1.5, x1 = i - 0.5,
+    y0 = 1.005, y1 = 1.035, fillcolor = pal[[g[i]]], line = list(width = 0)))
+  annotations <- list()
+  if (contiguous) {
+    ends   <- cumsum(runs$lengths)
+    starts <- ends - runs$lengths + 1
+    # Separator lines between condition blocks.
+    for (b in ends[-length(ends)])
+      shapes[[length(shapes) + 1]] <- list(
+        type = "line", xref = "x", yref = "paper", x0 = b - 0.5, x1 = b - 0.5,
+        y0 = 0, y1 = 1.035, line = list(color = "#222222", width = 2))
+    # Condition names over their blocks.
+    annotations <- lapply(seq_along(runs$values), function(k) list(
+      x = (starts[k] + ends[k]) / 2 - 1, y = 1.04, xref = "x", yref = "paper",
+      yanchor = "bottom", showarrow = FALSE, text = runs$values[k],
+      font = list(size = 11, color = pal[[runs$values[k]]])))
+  }
+  legend_html <- paste0(vapply(lv, function(x) sprintf(
+    "<span style='color:%s'>\u25A0</span> %s", pal[[x]], x), ""), collapse = "  ")
+  list(groups = g, shapes = shapes, annotations = annotations,
+       legend_html = legend_html, contiguous = contiguous)
 }
 
 #' Collapse replicate columns by group mean.
@@ -7373,6 +7431,73 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 # === INITIAL LOAD =============================================================
 # TKL matrices are now deferred  -" loaded on first use via ensure_global_resources()
 message(">>> SYSTEM: TKL Matrix loading deferred to first use (lazy-load).")
+
+# === PCA SCATTER =============================================================
+# One PC1-vs-PC2 scatter for every PCA page (protein, uncorrected, PTM).
+#   scores_df: prcomp scores plus Sample, Group and optionally Batch columns.
+#   show_labels: draw sample names next to the points (off by default: names
+#     overlap with many samples; hovering a point always shows them).
+#   color_by / symbol_by: column that sets the colour / marker shape. The
+#     uncorrected PCA uses colour = Batch, shape = Group, so a batch effect is
+#     visible at a glance.
+OSMSS_GROUP_COLORS <- c("#e74c3c", "#3498db", "#2ecc71", "#f39c12",
+                        "#9b59b6", "#1abc9c", "#e67e22", "#34495e",
+                        "#16a085", "#c0392b", "#2980b9", "#27ae60")
+osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
+                              color_by = "Group", symbol_by = NULL) {
+  has_batch <- "Batch" %in% names(scores_df)
+  scores_df$hover <- paste0(
+    "<b>Sample:</b> ", scores_df$Sample,
+    "<br><b>Group:</b> ", scores_df$Group,
+    if (has_batch) paste0("<br><b>Batch:</b> ", scores_df$Batch) else "",
+    "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
+    "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
+  )
+  if (!color_by %in% names(scores_df)) color_by <- "Group"
+  if (!is.null(symbol_by) && !symbol_by %in% names(scores_df)) symbol_by <- NULL
+  mode <- if (isTRUE(show_labels)) "markers+text" else "markers"
+  n_col <- length(unique(scores_df[[color_by]]))
+  marker <- list(size = 12, opacity = 0.8, line = list(width = 1, color = "#2c3e50"))
+  args <- list(scores_df, x = ~PC1, y = ~PC2, type = "scatter", mode = mode,
+               text = ~Sample, textposition = "top center",
+               hoverinfo = "text", hovertext = ~hover)
+  if (n_col <= 1) {
+    marker$color <- "#3498db"
+  } else {
+    args$color  <- stats::as.formula(paste0("~`", color_by, "`"))
+    args$colors <- OSMSS_GROUP_COLORS[seq_len(min(n_col, length(OSMSS_GROUP_COLORS)))]
+  }
+  if (!is.null(symbol_by)) {
+    args$symbol  <- stats::as.formula(paste0("~`", symbol_by, "`"))
+    args$symbols <- c("circle", "square", "diamond", "triangle-up", "x",
+                      "cross", "triangle-down", "star", "hexagon", "pentagon")
+  }
+  args$marker <- marker
+  do.call(plotly::plot_ly, args)
+}
+
+# === DE RESULTS -> GSEA RANKED LIST ==========================================
+# Signed ranking metric for GSEA Pre-Ranked: sign(log2FC) x pi-score, where
+# pi-score = |log2FC| x -log10(adj. p) (BFDR for SAINT), taken from the engine
+# when it reports PiScore. Rows without a gene name are dropped; a gene listed
+# twice keeps its largest absolute score. Returns a named numeric vector sorted
+# from most up to most down, or NULL when nothing can be ranked.
+de_gsea_ranked_list <- function(df) {
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+  lfc <- df$log2FC %||% df$Log2FC
+  if (is.null(lfc)) return(NULL)
+  pi  <- if (!is.null(df$PiScore)) df$PiScore else
+         abs(lfc) * (-log10(pmax(df$adj.pvalue %||% df$AdjPvalue %||% df$AdjPValue, 1e-300)))
+  score <- sign(lfc) * pi
+  gene  <- df$GeneName %||% df$Gene
+  if (is.null(gene)) return(NULL)
+  keep  <- !is.na(gene) & nzchar(trimws(gene)) & is.finite(score)
+  gene  <- gene[keep]; score <- score[keep]
+  o     <- order(-abs(score)); gene <- gene[o]; score <- score[o]
+  dup   <- duplicated(gene); gene <- gene[!dup]; score <- score[!dup]
+  if (length(score) == 0) return(NULL)
+  sort(stats::setNames(score, gene), decreasing = TRUE)
+}
 
 # === WAITING SCREEN HELPERS ===================================================
 # Show, update and hide the full-page waiting screen (ui.R, async_task_overlay)

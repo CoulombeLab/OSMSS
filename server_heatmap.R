@@ -78,9 +78,10 @@ server_heatmap <- function(input, output, session, rv, logger) {
   # Build plotly heatmap -- delegates to shared build_heatmap_plotly() in global.R
   .build_heatmap <- function(mat, title_txt = "Heatmap", mode_label = "",
                              col_order_mode = "cluster", scale_mode = "zscore",
-                             na_display = "zero") {
+                             na_display = "zero", col_groups = NULL) {
     build_heatmap_plotly(mat, title_txt, mode_label,
-                        col_order_mode = col_order_mode, scale_mode = scale_mode,
+                        col_order_mode = col_order_mode, col_groups = col_groups,
+                        scale_mode = scale_mode,
                         na_display = na_display,
                         log_fn = logger)
   }
@@ -754,11 +755,19 @@ server_heatmap <- function(input, output, session, rv, logger) {
     # --- Update provenance display fields ---
     sel_genes_ui <- isolate(input$hm_gene_filter)
     .hm_sel_method  <- if (length(sel_genes_ui) > 0) "gene_filter" else "top_variance"
-    # Mirror what is actually passed to build_heatmap_plotly() below: only
-    # "manual" or "cluster" are ever used, so a "grouped" report was false.
+    # Mirror what is actually passed to build_heatmap_plotly() below: a manual
+    # order wins; otherwise the "Sample order" choice (grouped by condition,
+    # the default, or clustered). Grouping needs sample columns with known
+    # conditions, so the averaged view and unknown conditions fall back to
+    # clustering.
+    .hm_order_choice <- isolate(input$hm_col_order_mode) %||% "group"
+    .hm_can_group    <- !isTRUE(avg_mode) && !is.null(ctg) &&
+                        sum(colnames(sub_mat) %in% names(ctg)) >= 2
     .hm_col_mode    <- if (!is.null(user_col_order) && length(user_col_order) > 0 &&
                            length(intersect(user_col_order, colnames(sub_mat))) > 0) {
       "manual"
+    } else if (identical(.hm_order_choice, "group") && .hm_can_group) {
+      "grouped"
     } else {
       "hierarchical (ward.D2, euclidean)"
     }
@@ -806,7 +815,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
     title_txt <- paste0("Top ", n_showing, " Genes \u2014 ", mode_label,
                         " (", scale_label, ", Hierarchical Clustering)", avg_tag)
 
-    col_mode <- "cluster"
+    col_mode <- if (identical(.hm_col_mode, "grouped")) "group" else "cluster"
     if (!is.null(user_col_order) && length(user_col_order) > 0) {
       matched <- intersect(user_col_order, colnames(sub_mat))
       extra   <- setdiff(colnames(sub_mat), user_col_order)
@@ -821,6 +830,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
     # which is the pre-existing behaviour.
     .hm_built <- .build_heatmap(sub_mat, title_txt, mode_label,
                                 col_order_mode = col_mode,
+                                col_groups = if (!isTRUE(avg_mode)) ctg else NULL,
                                 scale_mode = hm_scale_mode,
                                 na_display = hm$na_display %||% "zero")
     hm$heatmap_obj <- .hm_built
