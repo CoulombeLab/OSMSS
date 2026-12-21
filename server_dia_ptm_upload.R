@@ -555,6 +555,10 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     cond_fn    = function() rep(names(rv$dia_ptm_cond_groups), lengths(rv$dia_ptm_cond_groups)))
   isolate(rv$on_experiment_reset)(function() ptm_cov$set(list()))
 
+  # Advanced settings (shared panel, global.R)
+  ptm_adv <- advanced_settings_server(input, output, "dia_ptm_wiz", route_fn = function() "dia_ptm")
+  isolate(rv$on_experiment_reset)(function() ptm_adv$set(list()))
+
   output$dia_ptm_wiz_pairing_inputs <- renderUI({
     req(isTRUE(input$dia_ptm_wiz_pairing_enabled))
     samples <- unlist(rv$dia_ptm_cond_groups)
@@ -763,6 +767,8 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
         )
       ),
       if (sw %in% c("spectronaut", "spectronaut_pivot")) .ptm_norm_question_ui(),
+      advanced_settings_ui("dia_ptm_wiz"),
+      tags$div(class = "mt-3"),
       actionButton("dia_ptm_wiz_summarize_btn", "Summarize",
                    class = "btn-success w-100", icon = icon("play")),
       uiOutput("dia_ptm_wiz_summarize_status")
@@ -1007,7 +1013,8 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    rv$dia_ptm_master_cache <- result
+    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    rv$dia_ptm_master_cache <- advanced_apply(result, ptm_adv$get(), logger)
     logger(paste0("[DIA PTM] Summarization stored (",
                   toupper(sw), if (ptm_only) ", PTM only" else "", "): ",
                   result$n_sites_output, " sites",
@@ -1194,6 +1201,11 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     cache <- rv$dia_ptm_master_cache
     if (is.null(cache)) {
       showNotification("Run Summarize first.", type = "warning")
+      return()
+    }
+    if (!advanced_same(cache$advanced, ptm_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
+                       type = "warning", duration = 10)
       return()
     }
     # Covariates travel with the summary; they do not change it

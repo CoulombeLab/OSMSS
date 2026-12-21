@@ -1057,6 +1057,8 @@ server <- function(input, output, session) {
     rv$lf_igg_conditions; rv$lf_skip_impute
     rv$lf_cond_groups; rv$pd_raw_lines
     rv$lf_shared_peptides; rv$lf_apply_normalization
+    # OSMSS 3.2: covariates and advanced settings are part of the summary too
+    rv$lf_covariates; rv$lf_advanced
   }, {
     if (isTRUE(rv$lf_import_in_progress)) return()
     # Skip if the change was triggered by a TMT or PTM upload (pd_raw_lines is
@@ -2083,6 +2085,12 @@ server <- function(input, output, session) {
     cond_fn    = function() rep(names(rv$lf_cond_groups), lengths(rv$lf_cond_groups)))
   isolate(rv$on_experiment_reset)(function() lf_cov$set(list()))
 
+  # ── Advanced settings (shared panel, global.R): proDA route only ──
+  lf_adv <- advanced_settings_server(input, output, "wiz",
+    route_fn = function() if (identical(rv$lf_de_engine, "proda") && !identical(rv$lf_pipeline, "ip")) "proda" else "ip")
+  observe({ rv$lf_advanced <- lf_adv$get() })
+  isolate(rv$on_experiment_reset)(function() lf_adv$set(list()))
+
   # ── Pairing table: one row per sample, Subject ID selectize ──
   output$wiz_pairing_table <- renderUI({
     grps <- rv$lf_cond_groups
@@ -2535,8 +2543,9 @@ server <- function(input, output, session) {
           )
         )
       ),
+      advanced_settings_ui("wiz"),
       tagList(
-          tags$p(class = "small text-muted",
+          tags$p(class = "small text-muted mt-3",
             "Click Summarize to process your data. This may take 1\u20133 minutes. ",
             "Once complete, the ", tags$strong("Done"), " button will turn green."),
           actionButton("wiz_summarize_btn",
@@ -3577,6 +3586,8 @@ server <- function(input, output, session) {
     rv$lf_master_cache <- result
     # Covariates from the wizard, keyed by the summary's sample columns
     rv$lf_master_cache$covariates <- covariates_for_cache(rv$lf_covariates, result$design_df)
+    # Advanced settings (normalization choice applied now, so every page uses it)
+    rv$lf_master_cache <- advanced_apply(rv$lf_master_cache, isolate(rv$lf_advanced), logger)
     # Carried from the synchronous matrix build; the async task does not see it.
     rv$lf_master_cache$shared_peptide_stats <- rv$lf_shared_pep_stats
     # Route provenance, matching what the DE-module build attaches (server_de.R).

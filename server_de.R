@@ -1313,6 +1313,8 @@ observeEvent(input$prerun_bait_confirm, {
       n_array_weights_failed   = result$n_array_weights_failed   %||% 0L,
       covariates_used          = result$covariates_used,
       covariates_dropped       = result$covariates_dropped,
+      imputation_method        = result$imputation_method %||% "none",
+      advanced                 = rv$dia_master_cache$advanced,
       n_conditions_fitted      = result$n_conditions_fitted      %||% NA_integer_,
       n_samples_fitted         = result$n_samples_fitted         %||% NA_integer_,
       n_sig         = .lod_n_sig,
@@ -2128,6 +2130,7 @@ observeEvent(input$prerun_bait_confirm, {
 
     # Store in shared cache (ProDA format), with the wizard's covariates
     cache_result$covariates <- covariates_for_cache(rv$lf_covariates, cache_result$design_df)
+    cache_result <- advanced_apply(cache_result, rv$lf_advanced, logger)
     rv$lf_master_cache <- cache_result
     rv$lf_master_cache_meta <- list(
       pipeline    = pipeline,

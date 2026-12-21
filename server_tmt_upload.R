@@ -118,6 +118,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # Channels left out at the design step (not in annotation_map): reported in
     # the methods text, and kept with the cache so an exported bundle carries them.
     result$excluded_channels <- tmt_upl_rv$excluded_channels %||% character(0)
+    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    result <- advanced_apply(result, tmt_adv$get(), logger)
     tmt_upl_rv$limma_cache   <- result
     rv$tmt_limma_cache       <- result
     tmt_upl_rv$conditions    <- result$conditions
@@ -919,6 +921,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         )
       ),
       covariate_step_ui("tmt_wiz", note = "Enter one value per channel (bridge channels are left out)."),
+      advanced_settings_ui("tmt_wiz"),
       tags$p(class = "small text-muted mt-2",
         "Click Summarize to process your data. Once complete, the ",
         tags$strong("Done"), " button will turn green."),
@@ -947,6 +950,11 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
     })
   isolate(rv$on_experiment_reset)(function() tmt_cov$set(list()))
+
+  # ── Advanced settings (shared panel, global.R) ──
+  tmt_adv <- advanced_settings_server(input, output, "tmt_wiz",
+    route_fn = function() if (identical(as.integer(tmt_upl_rv$design_option %||% 1L), 2L)) "tmt_bridge" else "tmt")
+  isolate(rv$on_experiment_reset)(function() tmt_adv$set(list()))
 
   # ── Wizard title bar ──
   output$tmt_wiz_modal_title <- renderUI({
@@ -1185,6 +1193,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
   # Done — mark wizard complete, set rv$data_source, clear other caches
   observeEvent(input$tmt_wiz_close, {
+    if (!is.null(tmt_upl_rv$limma_cache) &&
+        !advanced_same(tmt_upl_rv$limma_cache$advanced, tmt_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize Data again.",
+                       type = "warning", duration = 10)
+      return()
+    }
     .ck <- tmt_cov$check()
     if (!is.null(.ck) && !isTRUE(.ck$ok)) {
       showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)

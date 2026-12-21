@@ -724,6 +724,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       ),
       covariate_step_ui("tmt_ptm_wiz", note = paste0("Enter one value per channel (bridge channels are left out). ",
                                                      "Used in all three models (adjusted sites, sites, global proteome).")),
+      advanced_settings_ui("tmt_ptm_wiz"),
       actionButton("tmt_ptm_wiz_summarize_btn",
         tagList(icon("gears"), " Summarize"),
         class = "btn-primary w-100 mb-2 mt-2"),
@@ -748,6 +749,10 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
     })
   isolate(rv$on_experiment_reset)(function() tmt_ptm_cov$set(list()))
+
+  # Advanced settings (shared panel, global.R); bridge (IRS) designs keep the normalization
+  tmt_ptm_adv <- advanced_settings_server(input, output, "tmt_ptm_wiz", route_fn = function() "tmt_ptm")
+  isolate(rv$on_experiment_reset)(function() tmt_ptm_adv$set(list()))
 
   output$tmt_ptm_wiz_summarize_status <- renderUI({
     if (ptm_upl_rv$summarization_done) {
@@ -1115,6 +1120,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
+    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    result <- advanced_apply(result, tmt_ptm_adv$get(), logger)
     rv$dia_ptm_master_cache            <- result
     ptm_upl_rv$summarization_done      <- TRUE
     ptm_upl_rv$n_sites                 <- result$n_sites_output %||% 0L
@@ -1134,6 +1141,11 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     cache <- rv$dia_ptm_master_cache
     if (is.null(cache)) {
       showNotification("Please run Summarize first.", type = "warning")
+      return()
+    }
+    if (!advanced_same(cache$advanced, tmt_ptm_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
+                       type = "warning", duration = 10)
       return()
     }
     .ck <- tmt_ptm_cov$check()

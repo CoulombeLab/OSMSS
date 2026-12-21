@@ -574,7 +574,10 @@ methodsTextServer <- function(id, provenance, section = "de") {
                      " within either condition (",
                      .n_imp, " values across ", .n_rows, " proteins). ")
             else "",
-            if (identical(de$knn_imputation, FALSE))
+            if (identical(de$imputation_method, "minprob"))
+              paste0("Missing values among the tested proteins were imputed by left-censored MinProb ",
+                     "imputation (", .n_imp, " values; advanced setting, see below). ")
+            else if (identical(de$knn_imputation, FALSE))
               paste0("No imputation was performed: missing values",
                      if (.n_na > 0L) paste0(" (", .n_na, " among the tested proteins)") else "",
                      " were retained, and limma fitted each protein on its observed values only. ")
@@ -632,13 +635,17 @@ methodsTextServer <- function(id, provenance, section = "de") {
             } else "",
             if (is_paired) " A within-subject paired design was accommodated using limma::duplicateCorrelation." else "",
             if (is_batch)  " Batch effects were included as a fixed covariate in the limma design matrix." else "",
-            covariate_methods_sentence(de$covariates_used, de$covariates_dropped)
+            covariate_methods_sentence(de$covariates_used, de$covariates_dropped),
+            advanced_methods_sentence(
+              { .a <- de$advanced; if (isTRUE(de$perseus_lod)) .a$imputation <- NULL; .a },
+              n_imputed = if (identical(de$imputation_method, "minprob")) as.integer(de$n_imputed %||% 0L) else NULL)
           )
         }
 
         nmar_sent <- if (!is_lod && as.integer(n_nmar %||% 0L) > 0L) {
           paste0(
-            as.integer(n_nmar), " proteins that failed the 50% detection filter were ",
+            as.integer(n_nmar), " proteins that failed the ", round(100 * (de$min_valid_frac %||% 0.5)),
+            "% detection filter were ",
             "excluded from limma and subjected to a presence/absence analysis using ",
             "Fisher\u2019s exact test (Benjamini\u2013Hochberg corrected) to determine whether ",
             "their absence pattern was non-random (NMAR); ",
@@ -1086,6 +1093,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
                            "instead (", as.integer(de$n_test_welch_t), ") are not adjusted for covariates.")
           sentences <- c(sentences, trimws(.cvs))
         }
+        .advs <- advanced_methods_sentence(de$advanced, n_cutoff_removed = de$n_adv_cutoff_removed)
+        if (nzchar(.advs)) sentences <- c(sentences, trimws(.advs))
 
         # Factorial design notation
         if (isTRUE(de$factorial_enabled)) {
@@ -2318,7 +2327,10 @@ hierarchical clustering distance only."))
       .route_failed <- if (isTRUE(tv$within_plex_knn)) .n_pfail > 0L else .n_cmax > 0L
       # OSMSS 3.2+: imputation is off unless the person turned it on. Results made
       # before (no knn_imputation field) keep the descriptions below.
-      impute_sent <- if (identical(tv$knn_imputation, FALSE)) {
+      impute_sent <- if (identical(tv$route_imputation, "minprob")) {
+        paste0("Missing values among the proteins that passed the coverage filter were imputed by ",
+               "left-censored MinProb imputation once for the whole experiment (advanced setting, see below).")
+      } else if (identical(tv$knn_imputation, FALSE)) {
         paste0("No imputation was performed. Missing values were retained, and limma fitted ",
                "each protein that passed the coverage filter on its observed values only.")
       } else if (.route_failed && !is.na(.n_imp_eff) && .n_imp_eff == 0L) {
@@ -2419,16 +2431,18 @@ hierarchical clustering distance only."))
 
       filter_sent <- if (isTRUE(tv$global_filter_applied)) {
         paste0(.plexcov_sent, "Missingness filtering was applied in two stages. First, before any ",
-               "comparison was selected, proteins were required to have at least 50% valid ",
+               "comparison was selected, proteins were required to have at least ",
+               round(100 * (tv$advanced$min_valid_frac %||% 0.5)), "% valid ",
                "measurements in at least one condition",
                if (!is.na(.n_gf)) paste0(" (", .n_gf, " proteins retained)") else "",
                "; this fixes a single protein set for every comparison, so that the ",
-               "empirical Bayes prior", if (identical(tv$knn_imputation, FALSE)) "" else ", the imputed values",
+               "empirical Bayes prior", if (identical(tv$knn_imputation, FALSE) && !identical(tv$route_imputation, "minprob")) "" else ", the imputed values",
                " and the fitted protein set do ",
                "not depend on which contrast is tested. No further filtering was applied ",
                "for the comparison reported here: every protein in that set entered the ",
                "model, and the requested contrast was extracted from it. Proteins with at ",
-               "least 50% valid measurements in only one of the two compared conditions ",
+               "least ", round(100 * (tv$advanced$min_valid_frac %||% 0.5)),
+               "% valid measurements in only one of the two compared conditions ",
                "were flagged as low coverage but tested normally",
                if (!is.na(.n_oa)) paste0(" (", .n_oa, " proteins)") else "",
                "; their limited evidence is reflected in a larger standard error and in ",
@@ -2523,7 +2537,10 @@ hierarchical clustering distance only."))
           else character(0),
           model_sent,
           { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
-            if (nzchar(.cvs)) trimws(.cvs) else character(0) }
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) },
+          { .advs <- advanced_methods_sentence(tv$advanced,
+              n_imputed = if (identical(tv$route_imputation, "minprob")) as.integer(tv$n_values_imputed_global %||% 0L) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else character(0) }
         )
       } else {
         # limma_qf (peptide/PSM aggregation route)
@@ -2683,7 +2700,10 @@ hierarchical clustering distance only."))
           else character(0),
           model_sent,
           { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
-            if (nzchar(.cvs)) trimws(.cvs) else character(0) }
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) },
+          { .advs <- advanced_methods_sentence(tv$advanced,
+              n_imputed = if (identical(tv$route_imputation, "minprob")) as.integer(tv$n_values_imputed_global %||% 0L) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else character(0) }
         )
       }
 
@@ -3776,6 +3796,10 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",
             "moderation with robust = TRUE throughout. An intensity-variance trend ",
@@ -4086,7 +4110,7 @@ hierarchical clustering distance only."))
               "excluded from the model and assessed instead for a non-random detection pattern by Fisher's exact test on detected / not-detected counts."
             )
           else NULL,
-          if (identical(.imp_scp, "none"))
+          if (identical(.imp_scp, "none") && !identical(pd$advanced$imputation, "minprob"))
             glue::glue(
               "No missing-value imputation was performed on any of the three matrices. All models ",
               "were fitted on the observed values only, so a site contributes to a coefficient ",
@@ -4131,6 +4155,10 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}). Linear models were fitted ",
             "by lmFit and moderated by empirical Bayes with robust = TRUE throughout, at limma's ",
@@ -4405,7 +4433,11 @@ hierarchical clustering distance only."))
               "."
             )
           else NULL,
-          if (identical(pd$knn_imputation, FALSE))
+          if (identical(pd$advanced$imputation, "minprob"))
+            paste0("Missing values in the absolute phosphosite", if (.ptm_only) "" else " and global protein",
+                   " matrices were imputed by left-censored MinProb imputation (advanced setting, see below); ",
+                   "the sites adjusted to their protein were fitted on observed values only.")
+          else if (identical(pd$knn_imputation, FALSE))
             paste0("No imputation was performed: missing values were retained and every model ",
                    "was fitted by limma on the observed values only.")
           else glue::glue(
@@ -4491,6 +4523,10 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           if (.ptm_only)
             glue::glue(
               "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",

@@ -7889,6 +7889,313 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
                  yaxis = list(title = "SD of log2 intensity within the condition", rangemode = "tozero"))
 }
 
+# === ADVANCED SETTINGS ========================================================
+# OSMSS 3.2 (reviewer points A6 / B2). A closed "Advanced settings" panel in the
+# summarize step of every upload wizard lets a person replace three defaults:
+# normalization, imputation before a limma test, and the missing-value cutoff.
+# The defaults stay as benchmarked; every override is kept with the summary as
+# cache$advanced and stated in the methods text as the person's choice.
+#
+# cache$advanced = list(route, normalization = NULL | "none" | "median" |
+#   "quantile" | "loess", imputation = NULL | "knn" | "minprob",
+#   min_valid_frac = NULL | number, plus what advanced_apply() did:
+#   normalization_applied (TRUE/FALSE), normalization_note).
+# NULL fields mean "OSMSS default". Routes: "proda", "ip", "dia", "tmt",
+# "tmt_bridge", "dia_ptm", "tmt_ptm".
+
+ADVANCED_NORM_LABELS <- c(
+  none     = "None (values as summarized, without OSMSS normalization)",
+  median   = "Median centering",
+  quantile = "Quantile normalization",
+  loess    = "Cyclic loess normalization")
+
+ADVANCED_NORM_METHODS <- c(
+  none     = "no normalization (values as summarized, without the OSMSS normalization step)",
+  median   = "median centering (each sample shifted so that its median equals the median of all samples)",
+  quantile = "quantile normalization (limma::normalizeQuantiles)",
+  loess    = "cyclic loess normalization (limma::normalizeCyclicLoess, method \"fast\")")
+
+ADVANCED_IMPUTE_LABELS <- c(
+  knn     = "k-nearest neighbours (k = 10; at most one missing value per condition)",
+  minprob = "Left-censored (MinProb: random draws from a down-shifted normal distribution)")
+
+# What each route does by default, for the panel and the methods text.
+advanced_route_defaults <- function(route) {
+  switch(route,
+    proda   = list(cutoff = "no cutoff, since proDA keeps every protein with a value in either compared condition",
+                   impute = "none: proDA models missing values itself"),
+    dia     = list(cutoff = "a value in at least 50% of the samples of both compared conditions",
+                   impute = "none: limma fits the observed values"),
+    tmt     = list(cutoff = "a value in at least 50% of the channels of at least one condition",
+                   impute = "none: limma fits the observed values"),
+    tmt_bridge = list(cutoff = "a value in at least 50% of the channels of at least one condition",
+                   impute = "none: bridge (IRS) designs are never imputed"),
+    dia_ptm = list(cutoff = "a value in at least 50% of the samples (and at least 2) of at least one compared condition",
+                   impute = "none: limma fits the observed values"),
+    tmt_ptm = list(cutoff = "a value in at least 2 channels of both compared conditions",
+                   impute = "none: limma fits the observed values"),
+    list(cutoff = "", impute = ""))
+}
+
+advanced_route_options <- function(route) {
+  list(
+    normalization = !route %in% c("ip", "tmt_bridge", "none"),
+    imputation    = switch(route, dia = c("knn", "minprob"), tmt = c("knn", "minprob"),
+                           dia_ptm = c("knn", "minprob"), tmt_ptm = "minprob", character(0)),
+    cutoff        = !route %in% c("ip", "none"))
+}
+
+# Store (strings from the panel) -> cache$advanced, or NULL when all default.
+advanced_from_store <- function(store, route) {
+  if (is.null(route) || route %in% c("ip", "none")) return(NULL)
+  opt <- advanced_route_options(route)
+  .val <- function(k) { v <- store[[k]]; if (is.null(v) || identical(v, "default") || !nzchar(v)) NULL else v }
+  norm <- .val("normalization"); if (!isTRUE(opt$normalization) || !isTRUE(norm %in% names(ADVANCED_NORM_LABELS))) norm <- NULL
+  imp  <- .val("imputation");    if (!isTRUE(imp %in% opt$imputation)) imp <- NULL
+  cut  <- suppressWarnings(as.numeric(.val("cutoff") %||% NA))
+  cut  <- if (isTRUE(opt$cutoff) && !is.na(cut) && cut > 0 && cut <= 1) cut else NULL
+  if (is.null(norm) && is.null(imp) && is.null(cut)) return(NULL)
+  list(route = route, normalization = norm, imputation = imp, min_valid_frac = cut)
+}
+
+# Normalize a log2 matrix (proteins/sites x samples). Missing values stay missing.
+advanced_normalize_matrix <- function(mat, method) {
+  if (is.null(mat) || !nrow(mat)) return(mat)
+  out <- switch(method,
+    none     = mat,
+    median   = {
+      .med <- apply(mat, 2, median, na.rm = TRUE)
+      sweep(mat, 2, .med - median(.med, na.rm = TRUE), "-")
+    },
+    quantile = limma::normalizeQuantiles(mat),
+    loess    = limma::normalizeCyclicLoess(mat, method = "fast"),
+    stop("Unknown normalization: ", method))
+  dimnames(out) <- dimnames(mat)
+  out
+}
+
+# Fill missing values of `mat` with left-censored draws (Perseus-style MinProb:
+# per sample, normal with mean = mean - 1.8 SD and SD = 0.3 SD of that sample's
+# observed values in `ref`, default the matrix itself). `cols` limits the fill.
+advanced_minprob_fill <- function(mat, ref = mat, cols = seq_len(ncol(mat)), seed = 42L) {
+  n_before <- sum(is.na(mat[, cols, drop = FALSE]))
+  if (n_before == 0L) return(list(mat = mat, n_filled = 0L))
+  set.seed(seed)
+  for (j in cols) {
+    na_idx <- which(is.na(mat[, j]))
+    if (!length(na_idx)) next
+    .cn <- colnames(mat)[j]
+    obs <- if (!is.null(.cn) && .cn %in% colnames(ref)) ref[, .cn] else mat[, j]
+    obs <- obs[!is.na(obs)]
+    if (length(obs) < 2L) next
+    .sd <- sd(obs)
+    mat[na_idx, j] <- rnorm(length(na_idx), mean = mean(obs) - 1.8 * .sd, sd = 0.3 * .sd)
+  }
+  list(mat = mat, n_filled = n_before - sum(is.na(mat[, cols, drop = FALSE])))
+}
+
+# Apply the normalization choice to a fresh summary, from the copy it keeps of
+# the values before OSMSS normalization; record the choices as cache$advanced.
+advanced_apply <- function(cache, adv, logger = message) {
+  if (is.null(cache)) return(cache)
+  cache$advanced <- adv
+  if (is.null(adv) || is.null(adv$normalization)) return(cache)
+  meth <- adv$normalization
+  .not <- function(why) {
+    cache$advanced$normalization_applied <- FALSE
+    cache$advanced$normalization_note    <- why
+    logger(paste0("[Advanced] Normalization choice not applied: ", why))
+    cache
+  }
+  if (!is.null(cache$ptm_abs_matrix)) {
+    # --- PTM summaries: sites, global proteins, then sites adjusted to protein
+    if (identical(cache$acquisition_mode, "dda"))
+      return(.not("MaxQuant DDA phospho data are imputed during summarizing"))
+    if (identical(as.integer(cache$design_opt %||% 0L), 2L))
+      return(.not("bridge-channel (IRS) designs keep the OSMSS normalization"))
+    abs_b <- cache$ptm_abs_matrix_before_norm
+    if (is.null(abs_b)) return(.not("this summary keeps no copy of the values before normalization"))
+    abs_b <- abs_b[rownames(cache$ptm_abs_matrix), colnames(cache$ptm_abs_matrix), drop = FALSE]
+    abs_n <- advanced_normalize_matrix(abs_b, meth)
+    cache$ptm_abs_matrix <- abs_n
+    if (ptm_has_global(cache) && !is.null(cache$global_matrix)) {
+      gl_b <- cache$global_matrix_before_norm
+      if (is.null(gl_b)) return(.not("this summary keeps no copy of the protein values before normalization"))
+      gl_b <- gl_b[rownames(cache$global_matrix), colnames(cache$global_matrix), drop = FALSE]
+      gl_n <- advanced_normalize_matrix(gl_b, meth)
+      cache$global_matrix <- gl_n
+      if (!is.null(cache$ptm_adj_matrix)) {
+        cache$ptm_adj_matrix <- advanced_ptm_adjust(abs_n, gl_n, cache$ptm_adj_matrix,
+                                                    cache$adj_to_abs_map, cache$software,
+                                                    center = !identical(meth, "none"))
+      }
+    }
+  } else {
+    # --- protein summaries (label-free proDA, DIA, TMT)
+    if (identical(as.integer(cache$design_option %||% 0L), 2L))
+      return(.not("bridge-channel (IRS) designs keep the OSMSS normalization"))
+    pm <- cache$protein_matrix
+    pb <- cache$protein_matrix_before_norm
+    if (is.null(pm) || is.null(pb) || !all(rownames(pm) %in% rownames(pb)) ||
+        !all(colnames(pm) %in% colnames(pb)))
+      return(.not("this summary keeps no copy of the values before normalization"))
+    pb <- pb[rownames(pm), colnames(pm), drop = FALSE]
+    pb[is.na(pm)] <- NA   # same missing values as the summary
+    pn <- advanced_normalize_matrix(pb, meth)
+    cache$protein_matrix <- pn
+    pld <- cache$processed$ProteinLevelData
+    if (!is.null(pld) && all(c("Protein", "RUN", "LogIntensities") %in% names(pld))) {
+      .i <- match(as.character(pld$Protein), rownames(pn))
+      .j <- match(as.character(pld$RUN), colnames(pn))
+      .ok <- !is.na(.i) & !is.na(.j)
+      pld$LogIntensities[.ok] <- pn[cbind(.i[.ok], .j[.ok])]
+      cache$processed$ProteinLevelData <- pld
+    }
+  }
+  cache$advanced$normalization_applied <- TRUE
+  logger(paste0("[Advanced] Normalization replaced by the person's choice: ", ADVANCED_NORM_LABELS[[meth]], "."))
+  cache
+}
+
+# Sites adjusted to their protein, rebuilt from normalized site and protein
+# matrices the way the summarizers build them (site minus parent protein, then
+# each sample's median removed unless no normalization was asked for).
+advanced_ptm_adjust <- function(abs_m, gl_m, adj_old, adj_to_abs_map, software, center = TRUE) {
+  keys   <- rownames(adj_old)
+  abs_k  <- unname(adj_to_abs_map[keys]); abs_k[is.na(abs_k)] <- keys[is.na(abs_k)]
+  parent <- ptm_parent_acc_of(sub("_SharedInference$", "", keys), software)
+  if (identical(as.character(software %||% ""), "maxquant")) parent <- ptm_parent_acc_of(keys, software)
+  cols   <- colnames(adj_old)
+  out    <- matrix(NA_real_, length(keys), length(cols), dimnames = list(keys, cols))
+  ok     <- abs_k %in% rownames(abs_m) & parent %in% rownames(gl_m)
+  if (any(ok))
+    out[ok, ] <- abs_m[abs_k[ok], cols, drop = FALSE] - gl_m[parent[ok], cols, drop = FALSE]
+  if (isTRUE(center)) {
+    .med <- apply(out, 2, median, na.rm = TRUE)
+    .d   <- median(.med, na.rm = TRUE) - .med
+    for (j in seq_along(cols)) if (!is.na(.d[j])) out[, j] <- out[, j] + .d[j]
+  }
+  out
+}
+
+# Methods-text sentence for the choices a test actually used.
+advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = NULL) {
+  if (is.null(adv)) return("")
+  defs  <- advanced_route_defaults(adv$route %||% "")
+  parts <- character(0)
+  if (!is.null(adv$normalization)) {
+    parts <- c(parts, if (isFALSE(adv$normalization_applied))
+      paste0("the normalization choice (", ADVANCED_NORM_METHODS[[adv$normalization]],
+             ") could not be applied because ", adv$normalization_note %||% "of the design",
+             ", so the OSMSS normalization was kept")
+    else paste0("in place of the normalization described above, the values were normalized by ",
+                ADVANCED_NORM_METHODS[[adv$normalization]],
+                ", applied to the values as they were before the OSMSS normalization",
+                if (!is.null(adv$route) && adv$route %in% c("dia_ptm", "tmt_ptm"))
+                  " (sites and proteins separately; sites adjusted to their protein were recomputed)" else ""))
+  }
+  if (!is.null(adv$min_valid_frac))
+    parts <- c(parts, paste0("a protein (or site) was tested when it had a value in at least ",
+                             round(100 * adv$min_valid_frac), "% of the samples of ",
+                             if (identical(adv$route, "dia") || identical(adv$route, "proda") || identical(adv$route, "tmt_ptm"))
+                               "both compared conditions" else "at least one condition",
+                             if (adv$route %in% c("dia_ptm", "tmt_ptm")) " (and at least 2)" else "",
+                             " (OSMSS default: ", defs$cutoff, ")",
+                             if (!is.null(n_cutoff_removed) && n_cutoff_removed > 0)
+                               paste0("; ", n_cutoff_removed, " were left out by this cutoff") else ""))
+  if (!is.null(adv$imputation))
+    parts <- c(parts, paste0("missing values that passed the cutoff were imputed by ",
+                             if (identical(adv$imputation, "knn"))
+                               "k-nearest neighbours (impute::impute.knn, k = 10; only proteins missing at most one value per compared condition)"
+                             else "left-censored MinProb imputation (per sample, random draws from a normal distribution 1.8 standard deviations below the sample mean, width 0.3 standard deviations; random seed 42)",
+                             if (!is.null(n_imputed)) paste0(" (", n_imputed, " values)") else "",
+                             " instead of fitting the observed values only"))
+  if (!length(parts)) return("")
+  paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults: ",
+         paste(parts, collapse = "; "), ".")
+}
+
+# TRUE when a summary was made with these advanced settings (the panel may have
+# been changed after summarizing).
+advanced_same <- function(cache_adv, adv) {
+  .k <- c("normalization", "imputation", "min_valid_frac")
+  identical(lapply(.k, function(k) cache_adv[[k]]), lapply(.k, function(k) adv[[k]]))
+}
+
+# Wizard panel. The controls are plain HTML selects that send an event per
+# change; the server keeps the values and redraws the panel from them when the
+# step is shown again (same reason as covariate_step_ui).
+advanced_settings_ui <- function(prefix) {
+  tagList(
+    uiOutput(paste0(prefix, "_adv_panel")),
+    tags$script(HTML(sprintf(
+      "setTimeout(function(){ if (window.Shiny && Shiny.setInputValue) Shiny.setInputValue('%s_adv_shown', Date.now()); }, 50);",
+      prefix))))
+}
+
+# route_fn: reactive giving the route name (see top of this block).
+# Returns list(get = function() cache$advanced value or NULL, set = function(store)).
+advanced_settings_server <- function(input, output, prefix, route_fn) {
+  p     <- function(x) paste0(prefix, x)
+  store <- reactiveVal(list())
+  observeEvent(input[[p("_adv")]], {
+    ev <- input[[p("_adv")]]
+    if (is.null(ev$k)) return()
+    s <- store(); s[[ev$k]] <- ev$v; store(s)
+  })
+  output[[p("_adv_panel")]] <- renderUI({
+    input[[p("_adv_shown")]]
+    route <- route_fn() %||% "none"
+    s     <- isolate(store())
+    opt   <- advanced_route_options(route)
+    defs  <- advanced_route_defaults(route)
+    if (route %in% c("ip", "none"))
+      return(tags$p(class = "small text-muted mt-3 mb-0",
+                    "Advanced settings: not available for pulldown (IP) experiments, which use their own scoring."))
+    .sel <- function(key, choices, label, help = NULL) {
+      cur <- s[[key]] %||% "default"
+      if (!cur %in% choices) cur <- "default"
+      tags$div(class = "mb-2",
+        tags$label(class = "form-label small fw-semibold mb-1", label),
+        tags$select(class = "form-select form-select-sm", `data-k` = key,
+          onchange = sprintf("Shiny.setInputValue('%s', {k: this.dataset.k, v: this.value}, {priority: 'event'})", p("_adv")),
+          lapply(seq_along(choices), function(i)
+            tags$option(value = choices[[i]], selected = if (identical(choices[[i]], cur)) NA else NULL,
+                        names(choices)[i]))),
+        if (!is.null(help)) tags$div(class = "form-text small", help))
+    }
+    changed <- !is.null(advanced_from_store(s, route))
+    tags$details(class = "mt-3 border rounded p-2", open = if (changed) NA else NULL,
+      tags$summary(class = "fw-semibold", "Advanced settings (optional)",
+                   if (changed) tags$span(class = "badge bg-warning text-dark ms-2", "changed")),
+      tags$p(class = "small text-muted mt-2 mb-2",
+        "The defaults are the settings OSMSS was tested with; change them only with a reason. ",
+        "Every change is written into the methods text. Settings are used when you click Summarize."),
+      if (isTRUE(opt$normalization))
+        .sel("normalization", c("OSMSS default" = "default", setNames(names(ADVANCED_NORM_LABELS), ADVANCED_NORM_LABELS)),
+             "Normalization",
+             "Applied to the values before OSMSS normalization. Quantile and loess also change the spread of each sample.")
+      else if (identical(route, "tmt_bridge"))
+        tags$p(class = "small mb-2", "Normalization: bridge-channel (IRS) designs keep the OSMSS normalization."),
+      if (length(opt$imputation))
+        .sel("imputation", c(setNames("default", paste0("None (default: ", sub("^none: ", "", defs$impute), ")")),
+                             setNames(opt$imputation, ADVANCED_IMPUTE_LABELS[opt$imputation])),
+             "Missing values before the test",
+             "Imputation invents values; tests on imputed data can look more certain than they are.")
+      else if (nzchar(defs$impute))
+        tags$p(class = "small mb-2", paste0("Missing values: ", sub("^none: ", "", defs$impute), ".")),
+      if (isTRUE(opt$cutoff))
+        .sel("cutoff", c(setNames("default", paste0("Default: ", defs$cutoff)),
+                         setNames(as.character(seq(0.3, 1, by = 0.1)), paste0(seq(30, 100, by = 10), "%"))),
+             if (identical(route, "proda")) "Minimum share of samples with a value, in each compared condition"
+             else if (route %in% c("dia", "tmt_ptm")) "Minimum share of samples with a value, in both compared conditions"
+             else "Minimum share of samples with a value, in at least one condition",
+             "A protein with fewer values is not tested."))
+  })
+  list(get = function() advanced_from_store(store(), route_fn() %||% "none"),
+       set = function(x) store(x %||% list()))
+}
+
 # === COVARIATES ===============================================================
 # Known properties of each sample (sex, age, disease stage, ...) entered in an
 # optional step of the upload wizards and added to the DE model as additive
@@ -8450,6 +8757,22 @@ compute_proda_de <- function(
                      .n_contrast_empty_removed,
                      " protein(s) with no observation in either ", ctrl_label,
                      " or ", cond_label, "; ", nrow(mat_sub), " retained"))
+  }
+  # OSMSS 3.2 advanced setting: a minimum share of samples with a value in BOTH
+  # compared conditions (default: none; proDA models the missing values).
+  .n_adv_cutoff_removed <- 0L
+  .adv_frac <- cache$advanced$min_valid_frac
+  if (!is.null(.adv_frac) && length(.ev_ctrl_samps) && length(.ev_cond_samps)) {
+    .k_ctrl <- ceiling(.adv_frac * length(.ev_ctrl_samps))
+    .k_cond <- ceiling(.adv_frac * length(.ev_cond_samps))
+    .keep_adv <- rowSums(!is.na(mat_sub[, .ev_ctrl_samps, drop = FALSE])) >= .k_ctrl &
+                 rowSums(!is.na(mat_sub[, .ev_cond_samps, drop = FALSE])) >= .k_cond
+    .n_adv_cutoff_removed <- as.integer(sum(!.keep_adv))
+    if (!any(.keep_adv)) stop("No protein has values in at least ", round(100 * .adv_frac),
+                              "% of the samples of both conditions (advanced setting).")
+    mat_sub <- mat_sub[.keep_adv, , drop = FALSE]
+    logger_fn(paste0("[ProDA] Advanced cutoff (", round(100 * .adv_frac), "% in both conditions): removed ",
+                     .n_adv_cutoff_removed, " protein(s); ", nrow(mat_sub), " retained"))
   }
 
   logger_fn(paste0("[ProDA] Fitting model: ", nrow(mat_sub), " proteins \u00d7 ",
@@ -9234,6 +9557,8 @@ compute_proda_de <- function(
     ebn_fallback         = isTRUE(cache$ebn_fallback),
     covariates_used      = build_result$covariates_used,
     covariates_dropped   = build_result$covariates_dropped,
+    advanced             = cache$advanced,
+    n_adv_cutoff_removed = .n_adv_cutoff_removed,
     subject_pairing_used = isTRUE(build_result$subject_in_model),
     subject_n            = if (isTRUE(build_result$subject_in_model) &&
                                 "subject" %in% colnames(design_sub))
@@ -10151,7 +10476,12 @@ compute_tmt_de <- function(
     tmt_analysis_route = NULL,
     acc_to_gene        = NULL,
     logger_fn          = message,
-    knn_imputation     = FALSE   # OSMSS 3.2: off by default; limma fits observed values
+    # OSMSS 3.2: off by default; limma fits observed values. The wizard's advanced
+    # settings (tmt_master_cache$advanced) can turn on k-NN or MinProb and change
+    # the cutoff; bridge (IRS) designs never impute.
+    knn_imputation     = identical(tmt_master_cache$advanced$imputation, "knn"),
+    minprob_imputation = identical(tmt_master_cache$advanced$imputation, "minprob"),
+    min_valid_frac     = tmt_master_cache$advanced$min_valid_frac %||% 0.5
 ) {
   msgs <- character(0)
   design_opt <- as.integer(design_opt %||% 1L)
@@ -10239,7 +10569,7 @@ compute_tmt_de <- function(
       design_opt           = design_opt,
       batch_groups         = if (isTRUE(batch_for_model)) batch_groups else NULL,
       zero_origin_mask     = tmt_master_cache$zero_origin_mask,
-      min_valid_frac       = 0.5,
+      min_valid_frac       = min_valid_frac,
       max_missing_per_cond = 1L,
       plex_min_obs_frac    = plex_min_obs_frac,
       zero_is_absence      = .zero_is_absence,
@@ -10259,6 +10589,15 @@ compute_tmt_de <- function(
     route_imputation         <- .prep$route_imputation
     # The spine always filters, on every route.
     global_filter_applied    <- TRUE
+    # OSMSS 3.2 advanced setting: left-censored (MinProb) fill of every missing
+    # value that passed the cutoff, once for all contrasts. Bridge designs never impute.
+    if (isTRUE(minprob_imputation) && !identical(as.integer(design_opt), 2L)) {
+      .mp <- advanced_minprob_fill(tmt_cache$protein_matrix)
+      tmt_cache$protein_matrix <- .mp$mat
+      n_global_filled  <- .mp$n_filled
+      route_imputation <- "minprob"
+      logger_fn(paste0("[DE TMT] Left-censored (MinProb) imputation: filled ", .mp$n_filled, " missing values."))
+    }
 
     # ---- Proteins not tested (reporting only) --------------------------------
     # Every protein a coverage filter removed, listed with the coverage it had so
@@ -10319,8 +10658,8 @@ compute_tmt_de <- function(
       i_r   <- which(gv_p == cond_ref)
       f_t   <- rowSums(!is.na(pm_pre_impute[, i_t, drop = FALSE])) / length(i_t)
       f_r   <- rowSums(!is.na(pm_pre_impute[, i_r, drop = FALSE])) / length(i_r)
-      ok_t  <- f_t >= 0.5
-      ok_r  <- f_r >= 0.5
+      ok_t  <- f_t >= min_valid_frac
+      ok_r  <- f_r >= min_valid_frac
       testable <- ok_t & ok_r
       one_arm  <- xor(ok_t, ok_r)
 
@@ -10742,6 +11081,7 @@ compute_tmt_de <- function(
       residual_var_ratio         = residual_var_ratio,
       covariates_used            = limma_res$covariates_used,
       covariates_dropped         = limma_res$covariates_dropped,
+      advanced                   = tmt_master_cache$advanced,
       # Silent-degradation counters (T12). Each records a fallback that was
       # previously logged but absent from the reported provenance.
       n_array_weights_failed     = limma_res$n_array_weights_failed %||% 0L,
@@ -11744,7 +12084,9 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
 # Returns: list(result_df, fit_object, contrast, n_tested, n_imputed, comparison)
 # -----------------------------------------------------------------------------
 dia_limma_de <- function(cache, cond_test, cond_ref,
-                          min_valid_frac   = 0.5,
+                          # OSMSS 3.2 (A6): the wizard's advanced settings, kept with
+                          # the summary, can change the cutoff and the imputation
+                          min_valid_frac   = cache$advanced$min_valid_frac %||% 0.5,
                           require_both     = TRUE,
                           fit_all_groups   = FALSE,
                           impute_max_miss_per_cond = NULL,   # DEPRECATED - see max_missing_per_cond
@@ -11752,7 +12094,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           knn_k                    = 10L,
                           # OSMSS 3.2 (reviewer point B1): no k-NN imputation unless
                           # the person turns it on; limma fits observed values.
-                          knn_imputation           = FALSE,
+                          knn_imputation           = identical(cache$advanced$imputation, "knn"),
+                          minprob_imputation       = identical(cache$advanced$imputation, "minprob"),
                           batch_groups     = NULL,
                           batch_for_model  = FALSE,
                           subject_pairing  = NULL,
@@ -11872,7 +12215,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
       if (isTRUE(perseus_lod))
         "(Perseus LOD mode: all proteins are 100% missing?)"
       else
-        "(Standard mode: needs \u226550% valid in BOTH compared conditions)")))
+        paste0("(Standard mode: needs \u2265", round(100 * min_valid_frac),
+               "% valid in BOTH compared conditions)"))))
 
   # 2. Imputation for remaining NAs
   #    Perseus LOD mode : per-column downshifted Gaussian (mean - 1.8*SD, width 0.3*SD)
@@ -11918,6 +12262,18 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                       "filled (columns with fewer than two observed values) and were ",
                       "retained."))
     }
+} else if (n_before_imp > 0 && isTRUE(minprob_imputation) && !isTRUE(knn_imputation)) {
+    # OSMSS 3.2 advanced setting: left-censored (MinProb) fill of every missing
+    # value that passed the cutoff, in the compared conditions' columns (as k-NN).
+    .imp_cols_mp <- if (isTRUE(fit_all_groups) && !.is_factorial)
+                      sort(c(which(group_vec == cond_test), which(group_vec == cond_ref)))
+                    else seq_len(ncol(sub_mat))
+    .mp <- advanced_minprob_fill(sub_mat, ref = cache$protein_matrix, cols = .imp_cols_mp)
+    sub_mat      <- .mp$mat
+    n_knn_values <- .mp$n_filled
+    n_left_na    <- sum(is.na(sub_mat))
+    logger(paste0("[DIA] Left-censored (MinProb) imputation: filled ", n_knn_values,
+                  " of ", n_before_imp, " missing values."))
 } else if (n_before_imp > 0 && !isTRUE(knn_imputation)) {
     n_left_na <- n_before_imp
     logger(paste0("[DIA] No imputation (default): ", n_left_na,
@@ -12377,6 +12733,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     n_left_na    = n_left_na,
     knn_k        = knn_k,
     knn_imputation = isTRUE(knn_imputation),
+    imputation_method = if (isTRUE(perseus_lod)) "perseus_lod" else if (isTRUE(knn_imputation)) "knn"
+                        else if (isTRUE(minprob_imputation)) "minprob" else "none",
     max_missing_per_cond = .max_miss,
     min_valid_frac       = min_valid_frac,
     require_both         = require_both,
@@ -14830,7 +15188,10 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               subject_pairing  = NULL,
                               # OSMSS 3.2 (reviewer point B1): k-NN only when the
                               # person turns it on; limma fits observed values.
-                              knn_imputation   = FALSE,
+                              # OSMSS 3.2 (A6): the wizard's advanced settings, kept
+                              # with the summary, choose k-NN or MinProb and the cutoff.
+                              knn_imputation   = identical(cache$advanced$imputation, "knn"),
+                              minprob_imputation = identical(cache$advanced$imputation, "minprob"),
                               # OSMSS 3.2 (reviewer point A3): covariates from the
                               # upload wizard, keyed by design_df$sample_name
                               covariates       = cache$covariates,
@@ -14959,7 +15320,8 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
 
   .run_limma_on_mat <- function(mat, mat_label, use_knn = use_knn_imputation,
                                 detect_mat = NULL, use_trend = TRUE,
-                                imputed_mat = NULL) {
+                                imputed_mat = NULL,
+                                use_minprob = isTRUE(minprob_imputation)) {
     groups_needed <- c(cond_test, cond_ref)
     use_samples   <- design_df$sample_name[design_df$condition %in% groups_needed]
     use_samples   <- use_samples[use_samples %in% colnames(mat)]
@@ -14988,8 +15350,13 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     .scale_thr    <- !isTRUE(cache$software == "pd_tmt") &&
                      !identical(cache$acquisition_mode, "dda")
     .grp_sizes    <- table(group_vec)
+    # OSMSS 3.2 (A6): an advanced cutoff replaces the 50% share on every route,
+    # keeping the floor of de_min_valid_per_cond.
+    .adv_frac     <- cache$advanced$min_valid_frac
     de_min_valid_effective <- vapply(names(.grp_sizes), function(.g)
-      if (.scale_thr)
+      if (!is.null(.adv_frac))
+        max(.de_min_valid, as.integer(ceiling(.adv_frac * .grp_sizes[[.g]])))
+      else if (.scale_thr)
         max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
       else
         .de_min_valid,
@@ -15072,8 +15439,17 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_before_imp       <- sum(is.na(sub_mat))
     n_knn_rows_skipped <- 0L
     n_knn_values       <- 0L
+    n_minprob_values   <- 0L
     knn_scope          <- "none"
-    if (use_knn && !is.null(imputed_mat) &&
+    if (isTRUE(use_minprob) && !use_knn && n_before_imp > 0) {
+      # OSMSS 3.2 advanced setting: left-censored (MinProb) fill; the column
+      # statistics come from the whole matrix (every site of that sample).
+      .mp <- advanced_minprob_fill(sub_mat, ref = mat)
+      sub_mat          <- .mp$mat
+      n_minprob_values <- .mp$n_filled
+      logger(paste0("[DIA PTM DE] ", mat_label, ": left-censored (MinProb) imputation filled ",
+                    n_minprob_values, " of ", n_before_imp, " missing values."))
+    } else if (use_knn && !is.null(imputed_mat) &&
         all(rownames(orig_sub_mat) %in% rownames(imputed_mat)) &&
         all(colnames(orig_sub_mat) %in% colnames(imputed_mat))) {
       # Cache-scoped imputation already done over every sample: just subset it.
@@ -15213,6 +15589,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
          n_detect_fallback = n_detect_fallback,
          n_knn_rows_skipped = n_knn_rows_skipped,
          n_knn_values = n_knn_values,
+         n_minprob_values = n_minprob_values,
          knn_scope = knn_scope,
          de_min_valid_effective = de_min_valid_effective)
   }
@@ -15244,8 +15621,10 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     .scale_thr    <- !isTRUE(cache$software == "pd_tmt") &&
                      !identical(cache$acquisition_mode, "dda")
     .grp_sizes    <- table(group_vec)
+    .adv_frac <- cache$advanced$min_valid_frac
     .thr <- vapply(names(.grp_sizes), function(.g)
-      if (.scale_thr) max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
+      if (!is.null(.adv_frac)) max(.de_min_valid, as.integer(ceiling(.adv_frac * .grp_sizes[[.g]])))
+      else if (.scale_thr) max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
       else .de_min_valid, integer(1))
     names(.thr) <- names(.grp_sizes)
 
@@ -15316,7 +15695,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
   # matrix: only the Absolute PTM fit runs, and the other two results are NULL.
   .layers   <- ptm_layers(cache)
   adj_res   <- if ("adjusted" %in% .layers)
-                 .run_limma_on_mat(cache$ptm_adj_matrix,  "Adjusted",     use_knn = FALSE,
+                 .run_limma_on_mat(cache$ptm_adj_matrix,  "Adjusted",     use_knn = FALSE, use_minprob = FALSE,
                                    detect_mat = cache$ptm_abs_matrix,
                                    use_trend  = FALSE)
   unadj_res <- .run_limma_on_mat(cache$ptm_abs_matrix,  "Absolute PTM",
@@ -15357,6 +15736,8 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_knn_rows_skipped_protein    = prot_res$n_knn_rows_skipped,
     n_knn_values_unadjusted       = unadj_res$n_knn_values,
     n_knn_values_protein          = prot_res$n_knn_values,
+    n_minprob_values_unadjusted   = unadj_res$n_minprob_values,
+    n_minprob_values_protein      = prot_res$n_minprob_values,
     knn_scope                     = unadj_res$knn_scope,
     knn_imputation                = use_knn_imputation,
     imputed_cache                 = imputed_cache,

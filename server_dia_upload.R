@@ -328,6 +328,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         )
       ),
       .dia_wiz_norm_question_ui(),
+      advanced_settings_ui("dia_wiz"),
+      tags$div(class = "mt-3"),
       actionButton("dia_wiz_summarize_btn", "Summarize",
                    class = "btn-success w-100", icon = icon("play")),
       uiOutput("dia_wiz_summarize_status")
@@ -506,6 +508,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   observeEvent(input$dia_wiz_file, {
     req(input$dia_wiz_file)
     dia_cov$set(list())   # a new file: covariates of the previous one no longer apply
+    dia_adv$set(list())
     f   <- input$dia_wiz_file
     det <- detect_dia_upload_type(f$datapath)
     logger(paste0("[DIA] Upload detected as: ", det$kind))
@@ -613,6 +616,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   dia_cov <- covariate_step_server(input, output, "dia_wiz",
     samples_fn = function() .dia_cov_samples(),
     cond_fn    = function() rep(names(rv$dia_cond_groups), lengths(rv$dia_cond_groups)))
+
+  # ── Step 5: Advanced settings (shared panel, global.R) ──
+  dia_adv <- advanced_settings_server(input, output, "dia_wiz", route_fn = function() "dia")
 
   # ── Step 3: Pairing inputs ──
   output$dia_wiz_pairing_inputs <- renderUI({
@@ -778,7 +784,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    rv$dia_master_cache <- result
+    # OSMSS 3.2: advanced settings (normalization choice applied now)
+    rv$dia_master_cache <- advanced_apply(result, dia_adv$get(), logger)
     rv$dia_master_cache_meta <- list(
       pipeline      = "dia",
       software      = rv$dia_software %||% "spectronaut",
@@ -957,6 +964,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       # The normalization answer was changed after summarizing: the cache no longer matches it
       if (!identical(isTRUE(rv$dia_master_cache$normalization_applied %||% TRUE), .dia_apply_centering())) {
         showNotification("The normalization setting changed after summarizing. Please click Summarize again.",
+                         type = "warning")
+        return()
+      }
+      if (!advanced_same(rv$dia_master_cache$advanced, dia_adv$get())) {
+        showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
                          type = "warning")
         return()
       }
