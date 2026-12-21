@@ -272,12 +272,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         readr::read_delim(file_info$datapath[i],
                         # separator from the header line (tab, semicolon or comma), not the extension:
                         # MaxQuant writes tab-separated .txt, Excel in some locales semicolon .csv
-                        delim = local({
-                          .h <- tryCatch(readLines(file_info$datapath[i], n = 1L, warn = FALSE), error = function(e) "")
-                          .n <- vapply(c("\t", ";", ","), function(d)
-                            lengths(regmatches(.h, gregexpr(d, .h, fixed = TRUE))), integer(1))
-                          if (max(.n) == 0L) "," else names(.n)[which.max(.n)]
-                        }),
+                        delim = header_separator(tryCatch(
+                          readLines(file_info$datapath[i], n = 1L, warn = FALSE), error = function(e) "")),
                         col_types = readr::cols(.default = "c"),
                         show_col_types = FALSE)
       )
@@ -835,7 +831,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     if (identical(.imp, "knn"))
       "k-nearest-neighbour imputation (k = 10) of proteins missing at most one value per condition (advanced setting)"
     else if (identical(.imp, "minprob"))
-      "Left-censored imputation (MinProb: draws from a down-shifted normal distribution) (advanced setting)"
+      "Left-censored imputation as in Perseus (draws from a down-shifted normal distribution) (advanced setting)"
     else "No imputation (missing values stay missing; limma fits the observed values)"
   })
 

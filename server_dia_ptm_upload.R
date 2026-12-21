@@ -336,7 +336,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
             tags$li("Probability column (PTM.LocalizationProbability) is optional — ",
                     "if absent, all sites are treated as passing the threshold"),
             tags$li(tags$strong("DDA pipeline: "),
-                    "MinProb imputation (Perseus-style, per-column downshifted Gaussian) ",
+                    "Left-censored imputation as in Perseus (per-column down-shifted normal distribution) ",
                     "applied to both matrices before stoichiometric adjustment.")
           )
         ),
@@ -1076,7 +1076,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                         "DIA \u2014 Spectronaut (Precursor-Level)"))),
               tags$tr(tags$td(tags$strong("Analysis pipeline")),
                       tags$td(switch(sw,
-                        "maxquant"          = "MinProb imputation \u2192 stoichiometric adj. \u2192 limma eBayes",
+                        "maxquant"          = "left-censored imputation (Perseus) \u2192 stoichiometric adj. \u2192 limma eBayes",
                         "spectronaut_pivot" = "stoichiometric adj. \u2192 limma eBayes (no imputation)",
                         if (ptm_has_global(cache)) "TMP summarization \u2192 stoichiometric adj. \u2192 limma eBayes"
                         else "TMP summarization \u2192 limma eBayes (absolute PTM)"))),
@@ -1297,7 +1297,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       condition_names     = names(cache$cond_groups),
       imputation          = paste0(
                               "No imputation is performed at summarization on the DIA acquisition paths; ",
-                              "the DDA MaxQuant path applies MinProb at summarization before stoichiometric ",
+                              "the DDA MaxQuant path applies left-censored imputation at summarization before stoichiometric ",
                               "subtraction. All DE-stage imputation is recorded in the DE provenance block ",
                               "(rv$provenance$ptm_de: imputation_scope, imputation_eligibility_note, ",
                               "knn_max_missing_per_cond) - that block is the single owner of those parameters."),

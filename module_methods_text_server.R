@@ -575,8 +575,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
                      .n_imp, " values across ", .n_rows, " proteins). ")
             else "",
             if (identical(de$imputation_method, "minprob"))
-              paste0("Missing values among the tested proteins were imputed by left-censored MinProb ",
-                     "imputation (", .n_imp, " values; advanced setting, see below). ")
+              paste0("Missing values among the tested proteins were imputed by ", PERS_IMPUTE_TEXT,
+                     " (", .n_imp, " values; advanced setting, see below). ")
             else if (identical(de$knn_imputation, FALSE))
               paste0("No imputation was performed: missing values",
                      if (.n_na > 0L) paste0(" (", .n_na, " among the tested proteins)") else "",
@@ -2337,7 +2337,7 @@ hierarchical clustering distance only."))
       # before (no knn_imputation field) keep the descriptions below.
       impute_sent <- if (identical(tv$route_imputation, "minprob")) {
         paste0("Missing values among the proteins that passed the coverage filter were imputed by ",
-               "left-censored MinProb imputation once for the whole experiment (advanced setting, see below).")
+               PERS_IMPUTE_TEXT, " once for the whole experiment (advanced setting, see below).")
       } else if (identical(tv$knn_imputation, FALSE)) {
         paste0("No imputation was performed. Missing values were retained, and limma fitted ",
                "each protein that passed the coverage filter on its observed values only.")
@@ -3246,7 +3246,7 @@ hierarchical clustering distance only."))
             "Phosphopeptide intensities were summed per site per sample before log2 transformation. ",
             "Both the phospho-enriched and global protein matrices were independently subjected to column-wise median centering. ",
             "Sites with fewer than 2 valid values in all conditions were excluded. ",
-            "Missing values were imputed using minimum-probability (MinProb) imputation: values were drawn from a ",
+            "Missing values were imputed by left-censored imputation as in Perseus: values were drawn from a ",
             "per-column downshifted Gaussian (center: column mean \u2212 1.8\u00d7SD; width: 0.3\u00d7SD), following the Perseus convention. ",
             "Stoichiometric adjustment was performed per sample as: adj = log\u2082(phospho) \u2212 log\u2082(protein). ",
             "Differential expression was tested using limma eBayes(trend=TRUE, robust=TRUE) with Benjamini-Hochberg FDR correction."
@@ -3788,7 +3788,7 @@ hierarchical clustering distance only."))
           ),
           glue::glue(
             "Missing values in both the PTM and global protein matrices were imputed ",
-            "independently using the Perseus MinProb method: for each sample column, values ",
+            "independently by left-censored imputation as in Perseus: for each sample column, values ",
             "were drawn from a Gaussian distribution with mean = column_mean \u2212 1.8 \u00d7 column_SD ",
             "and SD = 0.3 \u00d7 column_SD (random seed 42). This models left-censored (MNAR) ",
             "missingness expected from DDA acquisition."
@@ -4443,7 +4443,7 @@ hierarchical clustering distance only."))
           else NULL,
           if (identical(pd$advanced$imputation, "minprob"))
             paste0("Missing values in the absolute phosphosite", if (.ptm_only) "" else " and global protein",
-                   " matrices were imputed by left-censored MinProb imputation (advanced setting, see below); ",
+                   " matrices were imputed by left-censored imputation as in Perseus (advanced setting, see below); ",
                    "the sites adjusted to their protein were fitted on observed values only.")
           else if (identical(pd$knn_imputation, FALSE))
             paste0("No imputation was performed: missing values were retained and every model ",
@@ -4578,7 +4578,7 @@ hierarchical clustering distance only."))
                  else if (is_tmt_pd_tr) "TMT Proteome Discoverer"
                  else "DIA Spectronaut"
       imp_note <- if (is_dda)
-        " Missing values were imputed using MinProb (Perseus-style downshifted Gaussian) prior to stoichiometric adjustment."
+        " Missing values were imputed by left-censored imputation as in Perseus (down-shifted normal distribution) prior to stoichiometric adjustment."
       else ""
       # PTM-only mode: the absolute PTM matrix is clustered (no global proteome)
       ptm_only <- identical(t$ptm_mode, "ptm_only")
@@ -4695,7 +4695,7 @@ hierarchical clustering distance only."))
                  else if (is_tmt_pd) "TMT Proteome Discoverer dataset"
                  else "DIA Spectronaut dataset"
       quant_lbl <- if (is_dda)
-        "log2 site intensities (per-sample sum, MinProb-imputed)"
+        "log2 site intensities (per-sample sum, left-censored imputation)"
       else if (is_tmt_pd)
         "log2 site abundances (peptide-group reporter-ion intensities summed within each site and channel)"
       else

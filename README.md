@@ -59,7 +59,7 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 
 - **R ≥ 4.4.** R 4.6.1 was used for the manuscript, and R ≥ 4.4 is needed for safe loading of shared files (see [Saved Experiments](#saved-experiments)).
 - **Windows, macOS or Linux.** SAINTexpress, used for affinity-purification (AP-MS) scoring, is installed separately (see [SAINTexpress](#saintexpress-ap-ms)).
-- **Memory:** more than 8 GB of RAM is recommended. OSMSS starts three background R workers for long tasks, and each uses 200–400 MB.
+- **Memory:** more than 8 GB of RAM is recommended for large experiments.
 - **Internet access** to install packages and to use the online annotation tools (UniProt, AlphaFold DB, Ensembl, Scansite, 14-3-3-Pred, MSigDB). Statistical analyses run offline.
 - **A modern web browser.** OSMSS opens in your default browser.
 
@@ -327,7 +327,7 @@ OSMSS runs unchanged under [Shiny Server](https://posit.co/products/open-source/
 
 **Server notes:**
 - Uploads go to the R session's temporary directory and are kept separate per session.
-- Each worker process needs 200–400 MB; three workers are started per R process.
+- Long steps (summarizing, proDA, imputation) run inside the R process of the session and keep it busy until they finish. Open-source Shiny Server runs one R process per application, so users of the same copy wait for each other's long steps; Posit Connect can give each user their own process (*Max connections per process* = 1).
 - Proxies in front of Shiny Server must allow 1 GB uploads.
 
 ---

@@ -547,6 +547,13 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       rv$dia_gene_names     <- result$gene_names
       rv$dia_accessions     <- result$accessions
       rv$dia_cond_groups    <- list()
+      if (length(result$set_aside))
+        showNotification(paste0(
+          "These columns are not numbers and were not read as samples: ",
+          paste(utils::head(result$set_aside, 5L), collapse = ", "),
+          if (length(result$set_aside) > 5L) paste0(" and ", length(result$set_aside) - 5L, " more") else "",
+          ". If one of them is a sample, its values are damaged in this file: check the file before going on."),
+          type = "warning", duration = NULL)
     }
   })
 

@@ -5243,20 +5243,29 @@ qf_summarize_to_protein_matrix <- function(input_df,
 # like and what is accepted.
 # =============================================================================
 
-# Header row of a delimited text file (comma or tab, whichever is more common
-# on the first line). character(0) when the file cannot be read.
+# Separator of a header line: "\t", ";" or ",". Characters inside double
+# quotes are ignored. A line with 2 or more tabs is tab-delimited even when its
+# names hold commas (Proteome Discoverer TMT channels); otherwise the more
+# common of semicolon (Excel with a decimal comma) and comma.
+header_separator <- function(first) {
+  first <- sub("^\ufeff", "", first[1] %||% "")
+  bare  <- gsub('"[^"]*"', "", first)
+  .n <- function(d) lengths(regmatches(bare, gregexpr(d, bare, fixed = TRUE)))
+  n_tab <- .n("\t"); n_com <- .n(","); n_sem <- .n(";")
+  if (n_tab >= 2L || n_tab > n_com) "\t" else if (n_sem > n_com) ";" else ","
+}
+
+# Header row of a delimited text file (separator by header_separator()).
+# character(0) when the file cannot be read.
 lf_read_header <- function(path) {
   first <- tryCatch(readLines(path, n = 1L, warn = FALSE, encoding = "UTF-8"),
                     error = function(e) character(0))
   if (length(first) == 0L) return(character(0))
   first <- sub("^\ufeff", "", first)   # byte-order mark
-  n_tab <- lengths(regmatches(first, gregexpr("\t", first, fixed = TRUE)))
-  n_com <- lengths(regmatches(first, gregexpr(",",  first, fixed = TRUE)))
-  # 2+ tabs means tab-delimited even when names hold commas (PD TMT channels)
-  n_sem <- lengths(regmatches(first, gregexpr(";",  first, fixed = TRUE)))
-  hdr <- if (n_tab > n_com || n_tab >= 2L) {
+  .sep <- header_separator(first)
+  hdr <- if (identical(.sep, "\t")) {
     strsplit(first, "\t", fixed = TRUE)[[1]]
-  } else if (n_sem > n_com) {
+  } else if (identical(.sep, ";")) {
     # semicolon CSV (Excel in locales with a decimal comma)
     tryCatch(as.character(utils::read.csv(text = first, header = FALSE, sep = ";",
                                           stringsAsFactors = FALSE, check.names = FALSE)),
@@ -5275,7 +5284,7 @@ lf_read_header <- function(path) {
 # proteins. TRUE when the first line holds 2 or more tabs: a CSV header never
 # does, while TMT channel names put commas inside a tab-delimited header.
 pd_is_tab_text <- function(first_line) {
-  first_line <- sub("^\ufeff", "", first_line[1] %||% "")
+  first_line <- gsub('"[^"]*"', "", sub("^\ufeff", "", first_line[1] %||% ""))
   lengths(regmatches(first_line, gregexpr("\t", first_line, fixed = TRUE))) >= 2L
 }
 PD_TAB_TEXT_MESSAGE <- paste0(
@@ -7666,7 +7675,7 @@ qc_ptm_cache <- function(pc, which = c("sites", "global")) {
                      if (is_tmt && identical(as.integer(pc$design_opt %||% 1L), 2L))
                        " followed by IRS bridge-channel alignment" else "")
   if (identical(pc$acquisition_mode, "dda"))
-    lbl <- paste0(lbl, "; missing values were then filled by MinProb imputation (Missing Values shows them before filling)")
+    lbl <- paste0(lbl, "; missing values were then filled by left-censored imputation as in Perseus (Missing Values shows them before filling)")
   list(protein_matrix = m,
        protein_matrix_before_norm = if (which == "sites") pc$ptm_abs_matrix_before_norm else pc$global_matrix_before_norm,
        design_df = pc$design_df, qc_norm_label = lbl,
@@ -7948,9 +7957,13 @@ ADVANCED_NORM_METHODS <- c(
   quantile = "quantile normalization (limma::normalizeQuantiles)",
   loess    = "cyclic loess normalization (limma::normalizeCyclicLoess, method \"fast\")")
 
+# OSMSS's "minprob" (internal key, kept for saved analyses) is Perseus's
+# down-shifted normal fill, not imputeLCMD::impute.MinProb.
+PERS_IMPUTE_TEXT <- "left-censored imputation as in Perseus (\u201cReplace missing values from normal distribution\u201d)"
+
 ADVANCED_IMPUTE_LABELS <- c(
   knn     = "k-nearest neighbours (k = 10; at most one missing value per condition)",
-  minprob = "Left-censored (MinProb: random draws from a down-shifted normal distribution)")
+  minprob = "Left-censored, as in Perseus (random draws from a down-shifted normal distribution)")
 
 # What each route does by default, for the panel and the methods text.
 advanced_route_defaults <- function(route) {
@@ -7989,6 +8002,9 @@ advanced_from_store <- function(store, route) {
   imp  <- .val("imputation");    if (!isTRUE(imp %in% opt$imputation)) imp <- NULL
   cut  <- suppressWarnings(as.numeric(.val("cutoff") %||% NA))
   cut  <- if (isTRUE(opt$cutoff) && !is.na(cut) && cut > 0 && cut <= 1) cut else NULL
+  # Choosing the default share explicitly is not a change.
+  if (!is.null(cut) && isTRUE(abs(cut - 0.5) < 1e-9) &&
+      route %in% c("dia", "tmt", "tmt_bridge", "dia_ptm")) cut <- NULL
   if (is.null(norm) && is.null(imp) && is.null(cut)) return(NULL)
   list(route = route, normalization = norm, imputation = imp, min_valid_frac = cut)
 }
@@ -8155,11 +8171,16 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
     parts <- c(parts, paste0("missing values that passed the cutoff were imputed by ",
                              if (identical(adv$imputation, "knn"))
                                "k-nearest neighbours (impute::impute.knn, k = 10, with the eligibility rule described above)"
-                             else "left-censored MinProb imputation (per sample, random draws from a normal distribution 1.8 standard deviations below the sample mean, width 0.3 standard deviations; random seed 42)",
+                             else paste0(PERS_IMPUTE_TEXT, " (per sample, random draws from a normal distribution 1.8 standard deviations below the sample mean, width 0.3 standard deviations; random seed 42)"),
                              if (!is.null(n_imputed)) paste0(" (", n_imputed, " values)") else "",
-                             " instead of fitting the observed values only"))
+                             " instead of fitting the observed values only",
+                             if (identical(adv$imputation, "minprob"))
+                               paste0(", which assumes that values are missing because they are low; a protein with ",
+                                      "no value in a whole condition was then tested against imputed values only, ",
+                                      "drawn close together, so its significance may be overstated") else ""))
   if (!length(parts)) return("")
-  paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults: ",
+  paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults ",
+         "(these choices are not part of the benchmarked defaults): ",
          paste(parts, collapse = "; "), ".")
 }
 
@@ -8225,7 +8246,7 @@ advanced_settings_server <- function(input, output, prefix, route_fn) {
       tags$summary(class = "fw-semibold", "Advanced settings (optional)",
                    if (changed) tags$span(class = "badge bg-warning text-dark ms-2", "changed")),
       tags$p(class = "small text-muted mt-2 mb-2",
-        "The defaults are the settings OSMSS was tested with; change them only with a reason. ",
+        "The defaults are OSMSS's recommended settings; change them only with a reason. ",
         "Every change is written into the methods text. Settings are used when you click Summarize."),
       if (isTRUE(opt$normalization))
         .sel("normalization", c("OSMSS default" = "default", setNames(names(ADVANCED_NORM_LABELS), ADVANCED_NORM_LABELS)),
@@ -8237,7 +8258,10 @@ advanced_settings_server <- function(input, output, prefix, route_fn) {
         .sel("imputation", c(setNames("default", paste0("None (default: ", sub("^none: ", "", defs$impute), ")")),
                              setNames(opt$imputation, ADVANCED_IMPUTE_LABELS[opt$imputation])),
              "Missing values before the test",
-             "Imputation invents values; tests on imputed data can look more certain than they are.")
+             paste0("Imputation invents values; tests on imputed data can look more certain than they are. ",
+                    "Left-censored filling assumes a missing value is a low one: a condition with no values at all ",
+                    "is filled with low, nearly equal values, which can make a protein look more significant than ",
+                    "the data support. Read such proteins as present/absent instead."))
       else if (nzchar(defs$impute))
         tags$p(class = "small mb-2", paste0("Missing values: ", sub("^none: ", "", defs$impute), ".")),
       if (isTRUE(opt$cutoff))
@@ -8337,8 +8361,11 @@ covariate_add_to_design <- function(design_mat, covs, samples, logger = message)
     msg <- "covariate values are missing for some samples in this comparison"
     logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
   }
-  .one <- vapply(covs, function(cv) !identical(cv$type, "numeric") &&
-                   length(unique(trimws(as.character(cv$values[samples])))) < 2L, logical(1))
+  .one <- vapply(covs, function(cv) {
+    v <- cv$values[samples]
+    if (identical(cv$type, "numeric")) length(unique(suppressWarnings(as.numeric(v)))) < 2L
+    else length(unique(trimws(as.character(v)))) < 2L
+  }, logical(1))
   if (any(.one)) {
     msg <- paste0(paste(vapply(covs[.one], `[[`, "", "name"), collapse = ", "),
                   " has only one value among the samples of this comparison")
@@ -8653,6 +8680,9 @@ osmss_main_task <- function(fun, label = "Working\u2026") {
   n_runs    <- 0L
   invoke <- function(...) {
     state <<- "running"
+    # An interrupted step (no error, no result) must not stay "running" and
+    # block its button for the rest of the session.
+    on.exit(if (identical(state, "running")) state <<- "error", add = TRUE)
     session <- shiny::getDefaultReactiveDomain()
     show_async_overlay(session, label, "Starting\u2026")
     on.exit(hide_async_overlay(session), add = TRUE)
@@ -8672,7 +8702,9 @@ osmss_main_task <- function(fun, label = "Working\u2026") {
         message        = function(m) step(conditionMessage(m))
       ),
       error = function(e) list(success = FALSE, error = conditionMessage(e),
-                               messages = character(0))
+                               messages = character(0)),
+      interrupt = function(e) list(success = FALSE, error = "the step was interrupted",
+                                   messages = character(0))
     )
     if (!is.list(out)) out <- list(success = FALSE, messages = character(0),
                                    error = "the step ended without a result")
@@ -11381,9 +11413,7 @@ parse_spectronaut_pivot <- function(file_path, software = "spectronaut",
   # 1. Read header to identify columns. Tab is Spectronaut's default; a report
   #    saved as .csv (comma or semicolon) is read with its own separator.
   header_raw <- sub("^\ufeff", "", readLines(file_path, n = 1, warn = FALSE, encoding = "UTF-8"))
-  .sep <- if (grepl("\t", header_raw)) "\t"
-          else if (lengths(regmatches(header_raw, gregexpr(";", header_raw))) >
-                   lengths(regmatches(header_raw, gregexpr(",", header_raw)))) ";" else ","
+  .sep <- header_separator(header_raw)
   all_cols   <- gsub('^"|"$', "", strsplit(header_raw, .sep, fixed = TRUE)[[1]])
 
   # Accessions: PG.ProteinAccessions, or PG.ProteinGroups when a report scheme
@@ -11688,8 +11718,13 @@ parse_diann_pg_matrix <- function(file_path, logger = message) {
   if (!is.null(dt$error)) return(dt)
   # A text column OSMSS does not know (an annotation added by a newer DIA-NN) is
   # set aside, not refused, as long as at least 2 numeric run columns remain.
+  # An all-empty column is kept as a run (an empty sample shows in QC), and
+  # every column set aside is returned so the upload can show it on screen:
+  # a damaged run column must not vanish with only a log line.
   not_num <- run_files[!vapply(dt[run_files], function(v) is.numeric(v) || all(is.na(v)), logical(1))]
+  set_aside <- character(0)
   if (length(not_num) > 0L) {
+    set_aside <- not_num
     if (length(run_files) - length(not_num) < 2L)
       return(list(error = paste0("These columns are neither DIA-NN annotation columns nor numeric run ",
                                  "quantities: ", paste(utils::head(not_num, 5L), collapse = ", "), ".")))
@@ -11740,6 +11775,7 @@ parse_diann_pg_matrix <- function(file_path, logger = message) {
     n_samples      = ncol(mat),
     n_dup_removed  = n_dup_removed,
     multi_acc_map  = setNames(dt$Protein.Group, dt$Accession_primary),
+    set_aside      = set_aside,
     n_no_gene      = sum(dt$no_gene)
   )
 }
@@ -14337,7 +14373,7 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
     prob_threshold    = prob_threshold,
     has_probability   = has_prob,
     pipeline_label    = if (identical(acquisition_mode, "dda"))
-                          "MaxQuant PTM DDA (MinProb imputation + limma, stoichiometric adjustment)"
+                          "MaxQuant PTM DDA (left-censored imputation + limma, stoichiometric adjustment)"
                         else
                           "MaxQuant PTM DIA (limma, intensity summation + stoichiometric adjustment)",
     software          = "maxquant",
