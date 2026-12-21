@@ -381,7 +381,10 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_knn_rows_skipped_protein    = as.numeric(res$n_knn_rows_skipped_protein %||% NA_real_),
       n_knn_values_unadjusted       = as.numeric(res$n_knn_values_unadjusted %||% NA_real_),
       n_knn_values_protein          = as.numeric(res$n_knn_values_protein %||% NA_real_),
-      imputation_eligibility_note   = if (is_tmt_ptm_de)
+      knn_imputation                = isTRUE(res$knn_imputation),
+      imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
+        "No imputation is performed (OSMSS 3.2 default): all three models are fitted by lmFit on the observed values only."
+      else if (is_tmt_ptm_de)
         "No imputation is performed on any matrix on this route: dia_ptm_limma_de() disables k-NN for pd_tmt caches. All three models are fitted by lmFit on the observed values only."
       else paste0(
         "kNN (k = 10, rowmax = 1, colmax = 0.8, maxp = Inf, seed 42) is applied only to rows with at most knn_max_missing_per_cond missing values in every condition in scope. The cap is a count of missing values, not a fraction. Rows above that cap keep their NAs and are fitted by lmFit on the observations that exist.",

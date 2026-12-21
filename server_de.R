@@ -1301,6 +1301,7 @@ observeEvent(input$prerun_bait_confirm, {
       n_ref_samples            = result$n_ref_samples            %||% NA_integer_,
       max_missing_per_cond     = result$max_missing_per_cond     %||% NA_real_,
       knn_k                    = result$knn_k                    %||% NA_integer_,
+      knn_imputation           = isTRUE(result$knn_imputation),
       n_imputed                = result$n_imputed                %||% 0L,
       n_knn_rows               = result$n_knn_rows               %||% 0L,
       n_left_na                = result$n_left_na                %||% 0L,

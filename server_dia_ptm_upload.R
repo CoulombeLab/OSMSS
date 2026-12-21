@@ -176,7 +176,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                   tags$p(class = "text-muted small mb-0 mt-1",
                     "Precursor-level phospho report. ",
                     "Highest quantitative resolution: TMP normalization, ",
-                    "per-precursor localization probabilities, kNN imputation.")
+                    "per-precursor localization probabilities, no imputation.")
                 )
               ),
               if (current_sw == "spectronaut")
@@ -190,7 +190,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       ),
       tags$div(class = "alert alert-info mt-2",
         icon("circle-info"),
-        tags$strong(" DIA Spectronaut (precursor): "), "TMP normalization + kNN imputation + limma eBayes. Highest quality."
+        tags$strong(" DIA Spectronaut (precursor): "), "TMP normalization + limma eBayes on observed values (no imputation). Highest quality."
       )
     )
   }
@@ -278,7 +278,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
           tags$em("DIA \u2014 Spectronaut"),
           " option instead.",
           tags$br(), tags$br(),
-          "The pivot format is supported and uses kNN imputation + limma eBayes, ",
+          "The pivot format is supported and uses limma eBayes on observed values, ",
           "but will produce less precise stoichiometric ratios."
         ),
         tags$div(class = "alert alert-secondary mb-3",
@@ -290,7 +290,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
             tags$li("Global ID columns: T: PG.ProteinGroups, T: PG.Genes"),
             tags$li("Non-Phospho rows (e.g., Carbamidomethyl) will be auto-removed"),
             tags$li(tags$strong("DIA pipeline: "),
-                    "kNN imputation on both matrices before stoichiometric adjustment (no MinProb downshift).")
+                    "no imputation; both matrices are used as measured for the stoichiometric adjustment and fitted on observed values.")
           )
         ),
         fluidRow(
@@ -1049,7 +1049,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
               tags$tr(tags$td(tags$strong("Analysis pipeline")),
                       tags$td(switch(sw,
                         "maxquant"          = "MinProb imputation \u2192 stoichiometric adj. \u2192 limma eBayes",
-                        "spectronaut_pivot" = "kNN imputation \u2192 stoichiometric adj. \u2192 limma eBayes",
+                        "spectronaut_pivot" = "stoichiometric adj. \u2192 limma eBayes (no imputation)",
                         if (ptm_has_global(cache)) "TMP summarization \u2192 stoichiometric adj. \u2192 limma eBayes"
                         else "TMP summarization \u2192 limma eBayes (absolute PTM)"))),
               tags$tr(tags$td(tags$strong("Input rows")),

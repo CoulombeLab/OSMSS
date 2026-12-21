@@ -9222,7 +9222,10 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
                                       plex_min_obs_frac    = 0.5,
                                       zero_is_absence      = TRUE,
                                       knn_k                = 10L,
+                                      impute_knn           = FALSE,
                                       logger               = message) {
+  # impute_knn: OSMSS 3.2 fits limma on observed values by default (reviewer
+  # point B1); k-NN imputation runs only when the person turns it on.
 
   n_before        <- nrow(protein_matrix)
   n_global_filled <- 0L
@@ -9293,7 +9296,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
   # Neighbourhood = every annotated channel. Only meaningful when there is one
   # plex; with two or more, cross-plex neighbours carry the plex offset into
   # the fill. The multi-plex route uses the within-plex block below.
-  if (identical(as.integer(design_opt), 1L)) {
+  if (isTRUE(impute_knn) && identical(as.integer(design_opt), 1L)) {
 
     # Eligible only if lightly missing in EVERY condition, not just the two
     # being compared - which is what makes the imputed matrix independent of
@@ -9375,7 +9378,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
   # Impute independently within each plex so that k-NN borrows from proteins
   # measured in the same run rather than across runs. Proteins too sparse
   # within a plex retain their NAs; lmFit fits them on available observations.
-  if (identical(as.integer(design_opt), 3L) && !is.null(batch_groups) &&
+  if (isTRUE(impute_knn) && identical(as.integer(design_opt), 3L) && !is.null(batch_groups) &&
       requireNamespace("impute", quietly = TRUE)) {
     impute_pkg_ok    <- TRUE
     route_imputation <- "within_plex_knn"
@@ -9473,7 +9476,8 @@ compute_tmt_de <- function(
     cond_ref,
     tmt_analysis_route = NULL,
     acc_to_gene        = NULL,
-    logger_fn          = message
+    logger_fn          = message,
+    knn_imputation     = FALSE   # OSMSS 3.2: off by default; limma fits observed values
 ) {
   msgs <- character(0)
   design_opt <- as.integer(design_opt %||% 1L)
@@ -9564,6 +9568,7 @@ compute_tmt_de <- function(
       plex_min_obs_frac    = plex_min_obs_frac,
       zero_is_absence      = .zero_is_absence,
       knn_k                = 10L,
+      impute_knn           = isTRUE(knn_imputation),
       logger               = logger_fn
     )
     tmt_cache$protein_matrix <- .prep$matrix
@@ -10016,7 +10021,8 @@ compute_tmt_de <- function(
       interference_filtered  = tmt_master_cache$interference_filtered  %||% FALSE,
       interference_threshold = tmt_master_cache$interference_threshold %||% 50L,
       n_peptides_input       = tmt_master_cache$n_peptides_input,
-      within_plex_knn        = identical(design_opt, 3L) && isTRUE(batch_for_model),
+      within_plex_knn        = isTRUE(knn_imputation) && identical(design_opt, 3L) && isTRUE(batch_for_model),
+      knn_imputation         = isTRUE(knn_imputation),
       knn_k                      = 10L,
       cross_plex_impute_disabled = !identical(design_opt, 1L),
       n_plexes                   = if (!is.null(batch_groups)) length(batch_groups) else 1L,
@@ -11111,6 +11117,9 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           impute_max_miss_per_cond = NULL,   # DEPRECATED - see max_missing_per_cond
                           max_missing_per_cond     = 1L,
                           knn_k                    = 10L,
+                          # OSMSS 3.2 (reviewer point B1): no k-NN imputation unless
+                          # the person turns it on; limma fits observed values.
+                          knn_imputation           = FALSE,
                           batch_groups     = NULL,
                           batch_for_model  = FALSE,
                           subject_pairing  = NULL,
@@ -11250,8 +11259,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   n_left_na    <- 0L
   # Resolved eligibility count for provenance. Overridden below when the
   # deprecated fraction is supplied; initialised here so the return value is
-  # defined even when the k-NN branch never runs.
-  .max_miss    <- max_missing_per_cond
+  # defined even when the k-NN branch never runs. 0 when k-NN is off.
+  .max_miss    <- if (isTRUE(knn_imputation)) max_missing_per_cond else 0L
   if (isTRUE(perseus_lod)) {
     if (n_before_imp > 0) {
       set.seed(42L)
@@ -11285,6 +11294,10 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                       "filled (columns with fewer than two observed values) and were ",
                       "retained."))
     }
+} else if (n_before_imp > 0 && !isTRUE(knn_imputation)) {
+    n_left_na <- n_before_imp
+    logger(paste0("[DIA] No imputation (default): ", n_left_na,
+                  " missing values retained; limma fits observed values."))
 } else if (n_before_imp > 0) {
 
     if (!requireNamespace("impute", quietly = TRUE)) {
@@ -11731,6 +11744,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     n_knn_rows   = n_knn_rows,
     n_left_na    = n_left_na,
     knn_k        = knn_k,
+    knn_imputation = isTRUE(knn_imputation),
     max_missing_per_cond = .max_miss,
     min_valid_frac       = min_valid_frac,
     require_both         = require_both,
@@ -14151,6 +14165,9 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               batch_groups     = NULL,
                               batch_for_model  = FALSE,
                               subject_pairing  = NULL,
+                              # OSMSS 3.2 (reviewer point B1): k-NN only when the
+                              # person turns it on; limma fits observed values.
+                              knn_imputation   = FALSE,
                               logger           = message) {
 
   if (is.null(cache) || is.null(cache$ptm_abs_matrix))
@@ -14163,7 +14180,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
   # natively on available data, which is statistically more honest than filling
   # in with k-NN neighbours.  DIA data tends toward MCAR/MAR (stochastic
   # peptide sampling), so k-NN imputation is defensible there.
-  use_knn_imputation <- !isTRUE(cache$software == "pd_tmt")
+  use_knn_imputation <- isTRUE(knn_imputation) && !isTRUE(cache$software == "pd_tmt")
 
   # The Adjusted table is produced by fitting limma on cache$ptm_adj_matrix, the
   # per-sample difference (PTM log2 minus protein log2).
@@ -14665,6 +14682,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_knn_values_unadjusted       = unadj_res$n_knn_values,
     n_knn_values_protein          = prot_res$n_knn_values,
     knn_scope                     = unadj_res$knn_scope,
+    knn_imputation                = use_knn_imputation,
     imputed_cache                 = imputed_cache,
     de_min_valid_per_cond         = as.integer(de_min_valid_per_cond),
     de_require_both_arms          = isTRUE(cache$software == "pd_tmt"),

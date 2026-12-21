@@ -819,19 +819,9 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     .filter_step <- tags$li(paste0(
       "Global missingness filter: a protein is kept if at least 50% of its channels ",
       "are observed in at least one condition (the same protein set for every contrast)"))
+    # OSMSS 3.2: no k-NN by default on any design (compute_tmt_de(knn_imputation = FALSE)).
     .impute_step <- tags$li(
-      if (identical(dopt, 1L))
-        paste0("k-NN imputation (k = 10) over all channels: values are filled only for ",
-               "proteins with at most 1 missing channel in every condition; other ",
-               "missing values stay missing and limma fits the observed values",
-               if (identical(route, "limma_qf"))
-                 "; cells whose reporter ions were present but non-positive are not filled"
-               else "")
-      else if (identical(dopt, 2L))
-        "No imputation (missing values stay missing; limma fits the observed values)"
-      else
-        paste0("k-NN imputation (k = 10) within each plex, for proteins with at least 50% ",
-               "of that plex's channels observed; other missing values stay missing"))
+      "No imputation (missing values stay missing; limma fits the observed values)")
     .limma_step <- tags$li(paste0(
       "Limma DE: one model over all conditions",
       if (identical(dopt, 3L)) " plus a plex covariate" else "",

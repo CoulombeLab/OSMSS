@@ -574,7 +574,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
                      " within either condition (",
                      .n_imp, " values across ", .n_rows, " proteins). ")
             else "",
-            if (.n_na > 0L)
+            if (identical(de$knn_imputation, FALSE))
+              paste0("No imputation was performed: missing values",
+                     if (.n_na > 0L) paste0(" (", .n_na, " among the tested proteins)") else "",
+                     " were retained, and limma fitted each protein on its observed values only. ")
+            else if (.n_na > 0L)
               paste0("The remaining ", .n_na, " missing values were not imputed; ",
                      "limma fits each protein on its available observations. ")
             else "",
@@ -2276,7 +2280,12 @@ hierarchical clustering distance only."))
       # Each route has its own failure mechanism: per-plex k-NN failure within
       # plexes, a channel over the colmax limit globally.
       .route_failed <- if (isTRUE(tv$within_plex_knn)) .n_pfail > 0L else .n_cmax > 0L
-      impute_sent <- if (.route_failed && !is.na(.n_imp_eff) && .n_imp_eff == 0L) {
+      # OSMSS 3.2+: imputation is off unless the person turned it on. Results made
+      # before (no knn_imputation field) keep the descriptions below.
+      impute_sent <- if (identical(tv$knn_imputation, FALSE)) {
+        paste0("No imputation was performed. Missing values were retained, and limma fitted ",
+               "each protein that passed the coverage filter on its observed values only.")
+      } else if (.route_failed && !is.na(.n_imp_eff) && .n_imp_eff == 0L) {
         if (isTRUE(tv$within_plex_knn))
           paste0("Imputation by k-nearest neighbours was attempted but not performed: ",
                  "the computation failed for ", .n_pfail, " plex",
@@ -2378,7 +2387,8 @@ hierarchical clustering distance only."))
                "measurements in at least one condition",
                if (!is.na(.n_gf)) paste0(" (", .n_gf, " proteins retained)") else "",
                "; this fixes a single protein set for every comparison, so that the ",
-               "empirical Bayes prior, the imputed values and the fitted protein set do ",
+               "empirical Bayes prior", if (identical(tv$knn_imputation, FALSE)) "" else ", the imputed values",
+               " and the fitted protein set do ",
                "not depend on which contrast is tested. No further filtering was applied ",
                "for the comparison reported here: every protein in that set entered the ",
                "model, and the requested contrast was extracted from it. Proteins with at ",
@@ -4346,7 +4356,10 @@ hierarchical clustering distance only."))
               "."
             )
           else NULL,
-          glue::glue(
+          if (identical(pd$knn_imputation, FALSE))
+            paste0("No imputation was performed: missing values were retained and every model ",
+                   "was fitted by limma on the observed values only.")
+          else glue::glue(
             if (.ptm_only) "Missing values in the absolute phosphosite matrix were imputed by "
             else "Missing values in the absolute phosphosite and global protein matrices were imputed by ",
             "k-nearest neighbours (impute::impute.knn, k = 10, colmax = 0.8, maxp = Inf, seed 42)",
