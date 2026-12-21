@@ -568,7 +568,8 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
   isolate(rv$on_experiment_reset)(function() ptm_cov$set(list()))
 
   # Advanced settings (shared panel, global.R)
-  ptm_adv <- advanced_settings_server(input, output, "dia_ptm_wiz", route_fn = function() "dia_ptm")
+  ptm_adv <- advanced_settings_server(input, output, "dia_ptm_wiz",
+    route_fn = function() if (identical(rv$dia_ptm_software, "maxquant")) "none" else "dia_ptm")
   isolate(rv$on_experiment_reset)(function() ptm_adv$set(list()))
 
   output$dia_ptm_wiz_pairing_inputs <- renderUI({

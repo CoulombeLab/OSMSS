@@ -763,7 +763,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
   isolate(rv$on_experiment_reset)(function() tmt_ptm_cov$set(list()))
 
   # Advanced settings (shared panel, global.R); bridge (IRS) designs keep the normalization
-  tmt_ptm_adv <- advanced_settings_server(input, output, "tmt_ptm_wiz", route_fn = function() "tmt_ptm")
+  tmt_ptm_adv <- advanced_settings_server(input, output, "tmt_ptm_wiz",
+    route_fn = function() if (identical(as.integer(ptm_upl_rv$design_option %||% 1L), 2L)) "tmt_ptm_bridge" else "tmt_ptm")
   isolate(rv$on_experiment_reset)(function() tmt_ptm_adv$set(list()))
 
   output$tmt_ptm_wiz_summarize_status <- renderUI({

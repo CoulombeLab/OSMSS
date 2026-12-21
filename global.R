@@ -7594,6 +7594,9 @@ osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
 
 qc_norm_label <- function(cache, source) {
   if (!is.null(cache$qc_norm_label)) return(cache$qc_norm_label)
+  # OSMSS 3.2: a normalization chosen in the wizard's advanced settings
+  if (isTRUE(cache$advanced$normalization_applied) && !is.null(cache$advanced$normalization))
+    return(paste0(ADVANCED_NORM_LABELS[[cache$advanced$normalization]], " (advanced setting)"))
   if (identical(source, "tmt")) return(cache$normalization %||% "not recorded")
   if (identical(source, "dia"))
     return(switch(cache$normalization %||% "",
@@ -7934,12 +7937,14 @@ advanced_route_defaults <- function(route) {
                    impute = "none: limma fits the observed values"),
     tmt_ptm = list(cutoff = "a value in at least 2 channels of both compared conditions",
                    impute = "none: limma fits the observed values"),
+    tmt_ptm_bridge = list(cutoff = "a value in at least 2 channels of both compared conditions",
+                   impute = "none: bridge (IRS) designs are never imputed"),
     list(cutoff = "", impute = ""))
 }
 
 advanced_route_options <- function(route) {
   list(
-    normalization = !route %in% c("ip", "tmt_bridge", "none"),
+    normalization = !route %in% c("ip", "tmt_bridge", "tmt_ptm_bridge", "none"),
     imputation    = switch(route, dia = c("knn", "minprob"), tmt = c("knn", "minprob"),
                            dia_ptm = c("knn", "minprob"), tmt_ptm = "minprob", character(0)),
     cutoff        = !route %in% c("ip", "none"))
@@ -7980,6 +7985,10 @@ advanced_normalize_matrix <- function(mat, method) {
 advanced_minprob_fill <- function(mat, ref = mat, cols = seq_len(ncol(mat)), seed = 42L) {
   n_before <- sum(is.na(mat[, cols, drop = FALSE]))
   if (n_before == 0L) return(list(mat = mat, n_filled = 0L))
+  # fixed seed for reproducible fills, without changing the session's random state
+  .old_seed <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+  on.exit(if (is.null(.old_seed)) suppressWarnings(rm(".Random.seed", envir = globalenv()))
+          else assign(".Random.seed", .old_seed, envir = globalenv()), add = TRUE)
   set.seed(seed)
   for (j in cols) {
     na_idx <- which(is.na(mat[, j]))
@@ -8013,15 +8022,23 @@ advanced_apply <- function(cache, adv, logger = message) {
       return(.not("MaxQuant DDA phospho data are imputed during summarizing"))
     if (identical(as.integer(cache$design_opt %||% 0L), 2L))
       return(.not("bridge-channel (IRS) designs keep the OSMSS normalization"))
+    # Check every copy first, so nothing is changed when one is missing
+    .covers <- function(b, m) !is.null(b) && !is.null(m) && all(rownames(m) %in% rownames(b)) &&
+                              all(colnames(m) %in% colnames(b))
+    .with_gl <- ptm_has_global(cache) && !is.null(cache$global_matrix)
+    if (!.covers(cache$ptm_abs_matrix_before_norm, cache$ptm_abs_matrix) ||
+        (.with_gl && !.covers(cache$global_matrix_before_norm, cache$global_matrix)))
+      return(.not("this summary keeps no complete copy of the values before normalization"))
     abs_b <- cache$ptm_abs_matrix_before_norm
-    if (is.null(abs_b)) return(.not("this summary keeps no copy of the values before normalization"))
     abs_b <- abs_b[rownames(cache$ptm_abs_matrix), colnames(cache$ptm_abs_matrix), drop = FALSE]
+    abs_b[is.na(cache$ptm_abs_matrix)] <- NA
     abs_n <- advanced_normalize_matrix(abs_b, meth)
     cache$ptm_abs_matrix <- abs_n
-    if (ptm_has_global(cache) && !is.null(cache$global_matrix)) {
+    cache$advanced$ptm_only <- !.with_gl
+    if (.with_gl) {
       gl_b <- cache$global_matrix_before_norm
-      if (is.null(gl_b)) return(.not("this summary keeps no copy of the protein values before normalization"))
       gl_b <- gl_b[rownames(cache$global_matrix), colnames(cache$global_matrix), drop = FALSE]
+      gl_b[is.na(cache$global_matrix)] <- NA
       gl_n <- advanced_normalize_matrix(gl_b, meth)
       cache$global_matrix <- gl_n
       if (!is.null(cache$ptm_adj_matrix)) {
@@ -8091,22 +8108,23 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
     else paste0("in place of the normalization described above, the values were normalized by ",
                 ADVANCED_NORM_METHODS[[adv$normalization]],
                 ", applied to the values as they were before the OSMSS normalization",
-                if (!is.null(adv$route) && adv$route %in% c("dia_ptm", "tmt_ptm"))
+                if (isTRUE(adv$ptm_only)) " (phosphosites)"
+                else if (!is.null(adv$route) && adv$route %in% c("dia_ptm", "tmt_ptm"))
                   " (sites and proteins separately; sites adjusted to their protein were recomputed)" else ""))
   }
   if (!is.null(adv$min_valid_frac))
     parts <- c(parts, paste0("a protein (or site) was tested when it had a value in at least ",
                              round(100 * adv$min_valid_frac), "% of the samples of ",
-                             if (identical(adv$route, "dia") || identical(adv$route, "proda") || identical(adv$route, "tmt_ptm"))
+                             if (isTRUE(adv$route %in% c("dia", "proda", "tmt_ptm", "tmt_ptm_bridge")))
                                "both compared conditions" else "at least one condition",
-                             if (adv$route %in% c("dia_ptm", "tmt_ptm")) " (and at least 2)" else "",
+                             if (isTRUE(adv$route %in% c("dia_ptm", "tmt_ptm", "tmt_ptm_bridge"))) " (and at least 2)" else "",
                              " (OSMSS default: ", defs$cutoff, ")",
                              if (!is.null(n_cutoff_removed) && n_cutoff_removed > 0)
                                paste0("; ", n_cutoff_removed, " were left out by this cutoff") else ""))
   if (!is.null(adv$imputation))
     parts <- c(parts, paste0("missing values that passed the cutoff were imputed by ",
                              if (identical(adv$imputation, "knn"))
-                               "k-nearest neighbours (impute::impute.knn, k = 10; only proteins missing at most one value per compared condition)"
+                               "k-nearest neighbours (impute::impute.knn, k = 10, with the eligibility rule described above)"
                              else "left-censored MinProb imputation (per sample, random draws from a normal distribution 1.8 standard deviations below the sample mean, width 0.3 standard deviations; random seed 42)",
                              if (!is.null(n_imputed)) paste0(" (", n_imputed, " values)") else "",
                              " instead of fitting the observed values only"))
@@ -8159,7 +8177,7 @@ advanced_settings_server <- function(input, output, prefix, route_fn) {
     defs  <- advanced_route_defaults(route)
     if (route %in% c("ip", "none"))
       return(tags$p(class = "small text-muted mt-3 mb-0",
-                    "Advanced settings: not available for pulldown (IP) experiments, which use their own scoring."))
+                    "Advanced settings: not available for this route (pulldown experiments, the invariant-protein route and MaxQuant DDA phospho data use their own normalization and scoring)."))
     .sel <- function(key, choices, label, help = NULL) {
       cur <- s[[key]] %||% "default"
       if (!cur %in% choices) cur <- "default"
@@ -8183,7 +8201,7 @@ advanced_settings_server <- function(input, output, prefix, route_fn) {
         .sel("normalization", c("OSMSS default" = "default", setNames(names(ADVANCED_NORM_LABELS), ADVANCED_NORM_LABELS)),
              "Normalization",
              "Applied to the values before OSMSS normalization. Quantile and loess also change the spread of each sample.")
-      else if (identical(route, "tmt_bridge"))
+      else if (route %in% c("tmt_bridge", "tmt_ptm_bridge"))
         tags$p(class = "small mb-2", "Normalization: bridge-channel (IRS) designs keep the OSMSS normalization."),
       if (length(opt$imputation))
         .sel("imputation", c(setNames("default", paste0("None (default: ", sub("^none: ", "", defs$impute), ")")),

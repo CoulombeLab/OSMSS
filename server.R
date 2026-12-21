@@ -1104,7 +1104,7 @@ server <- function(input, output, session) {
         ))
       }
     }
-  }, ignoreInit = TRUE)
+  }, ignoreInit = TRUE, ignoreNULL = FALSE)   # lf_advanced / lf_covariates are NULL by default
 
 
   # ── Data Status Banners (for simplified module sidebars) ──

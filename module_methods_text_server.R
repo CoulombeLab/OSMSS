@@ -642,6 +642,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
           )
         }
 
+        # Advanced settings in Perseus LOD mode (normalization and cutoff; LOD has its own imputation)
+        if (is_lod) {
+          .lod_adv <- advanced_methods_sentence({ .a <- de$advanced; .a$imputation <- NULL; .a$min_valid_frac <- NULL; .a })
+          if (nzchar(.lod_adv)) lod_impute_sent <- paste0(lod_impute_sent, .lod_adv)
+        }
         nmar_sent <- if (!is_lod && as.integer(n_nmar %||% 0L) > 0L) {
           paste0(
             as.integer(n_nmar), " proteins that failed the ", round(100 * (de$min_valid_frac %||% 0.5)),
