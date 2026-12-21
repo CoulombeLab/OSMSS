@@ -79,7 +79,10 @@ server_qc <- function(input, output, session, rv, logger) {
       2^(if (isTRUE(qc$has_before)) qc$before else qc$after),
       split(colnames(qc$after), qc$cond),
       feature_label = qc$feature,
-      unit = if (is_tmt) "channel" else "run"), error = function(e) NULL)
+      unit = if (is_tmt) "channel" else "run",
+      # the verdict thresholds were calibrated on DIA protein data only
+      verdict = identical(qc$source, "dia") || (identical(qc$source, "ptm_global") && !is_tmt)),
+      error = function(e) NULL)
     tags$div(class = "alert alert-info small py-2",
       tags$b(src_lbl), paste0(": ", nrow(qc$after), " ", qc$feature, ", ", ncol(qc$after), " samples, ",
                               length(qc$colors), " conditions."), tags$br(),

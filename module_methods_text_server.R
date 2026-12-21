@@ -437,7 +437,10 @@ methodsTextServer <- function(id, provenance, section = "de") {
         # normalization_source: "user", or the file it was read from (report.log.txt / fragpipe.workflow)
         g_from_log <- !is.null(g) && .has(g$normalization_source) && !identical(g$normalization_source, "user")
         g_log_file <- if (g_from_log && identical(g$normalization_source, "fragpipe.workflow"))
-                        "FragPipe’s fragpipe.workflow" else "DIA-NN’s log, report.log.txt"
+                        "FragPipe’s fragpipe.workflow"
+                      else if (g_from_log && identical(g$normalization_source, "setup.txt"))
+                        "Spectronaut’s settings file (.setup.txt)"
+                      else "DIA-NN’s log, report.log.txt"
         g_export   <- if (identical(g_software, "DIA-NN"))
                         paste0(" protein-group matrix (report.pg_matrix.tsv",
                                if (!is.null(g) && .has(g$run_within)) paste0("; DIA-NN run within ", g$run_within),
@@ -450,6 +453,12 @@ methodsTextServer <- function(id, provenance, section = "de") {
         else "Zero values were set to missing and intensities were log2-transformed. "
         g_filter_sent <- if (identical(g_software, "DIA-NN"))
           " DIA-NN filters this matrix at 1% protein-group FDR."
+        else if (!is.null(g) && .has(g$protein_q_experiment) && !is.na(g$protein_q_experiment))
+          paste0(" Spectronaut’s settings file records a protein-group Q-value cutoff of ", g$protein_q_experiment,
+                 " across the experiment and ", g$protein_q_run, " per run",
+                 if (.has(g$upstream_imputation) && !identical(tolower(g$upstream_imputation), "none"))
+                   paste0("; missing values were imputed in Spectronaut (", g$upstream_imputation, ")")
+                 else "; no imputation was applied in Spectronaut", ".")
         else if (!is.null(g) && isTRUE(g$qvalue_filtered))
           " The export was reported by the user as having protein-group Q-value filtering (< 0.01) applied upstream."
         else ""
@@ -463,7 +472,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
           paste0(" Before summarization, per-run medians of the ", as.integer(g$norm_check_n_complete),
                  " proteins quantified in every run were compared between replicate runs of each ",
                  "condition (SD ", formatC(as.numeric(g$norm_check_within_sd), format = "f", digits = 3),
-                 " log2; values of 0.02 or less are consistent with cross-run normalized input).")
+                 " log2; values of 0.02 or less are consistent with cross-run normalized input).",
+                 if (isTRUE(g$norm_check_bend_flagged))
+                   paste0(" Replicate runs also differed in an intensity-dependent way (run-to-reference offsets ",
+                          "across intensity fifths, bend ", formatC(as.numeric(g$norm_check_bend), format = "f", digits = 3),
+                          " log2), which median centering does not remove.") else "")
         } else ""
         norm_sent <- if (!is.null(g) && isFALSE(g$normalization_applied)) paste0(
           "Protein group quantities were taken from the ", g_sw_ver,
@@ -657,6 +670,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "Fisher p-values were corrected within this excluded set only. This correction ",
             "is independent of the correction applied to the limma-tested set, so no joint ",
             "false discovery rate is claimed across the two sets. ",
+            "Because these proteins were selected for this analysis by their missing values, and the test is applied to those same detection counts, the Fisher p-values are conditional on that selection; they are reported for hypothesis generation, not as confirmatory tests. ",
             if (length(de$fisher_has_power) > 0 && !is.na(de$fisher_has_power)) {
               if (isFALSE(de$fisher_has_power))
                 paste0("At this replicate count the smallest attainable two-sided Fisher ",
@@ -4115,7 +4129,8 @@ hierarchical clustering distance only."))
               else "",
               ". The threshold is a flat count and is not scaled by the replicate number. A fold ",
               "change requires both arms; sites meeting the threshold in only one condition are ",
-              "excluded from the model and assessed instead for a non-random detection pattern by Fisher's exact test on detected / not-detected counts."
+              "excluded from the model and assessed instead for a non-random detection pattern by Fisher's exact test on detected / not-detected counts; ",
+              "because the sites were selected by their missing values, these p-values are reported for hypothesis generation, not as confirmatory tests."
             )
           else NULL,
           if (identical(.imp_scp, "none") && !identical(pd$advanced$imputation, "minprob"))

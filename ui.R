@@ -3061,7 +3061,10 @@ title = tags$a(
                   "nor across this table and the DE table. Where the replicate count ",
                   "makes the smallest attainable Fisher p-value exceed 0.05, those ",
                   "p-values are reported as NA and that part of the table is a ranked ",
-                  "descriptive list."),
+                  "descriptive list. ",
+                  tags$b("Use the Fisher part to find candidates, not to confirm them:"),
+                  " these sites were picked because of their missing values and the test asks ",
+                  "about those same values, so its p-values are for hypothesis generation."),
                 DT::DTOutput("ptm_nmar_table")
               ),
               nav_panel(

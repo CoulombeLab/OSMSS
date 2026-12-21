@@ -43,8 +43,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   .dia_log_ok <- function() !is.null(rv$dia_diann_log) && is.null(rv$dia_diann_log$error)
   # e.g. "DIA-NN 1.8.1", "DIA-NN 1.9, run within FragPipe", "FragPipe 22.0"
   .dia_log_who <- function(lg)
-    paste(c(if (!is.na(lg$version)) paste("DIA-NN", lg$version), if (!is.na(lg$run_within)) lg$run_within),
+    paste(c(if (!is.na(lg$version)) paste(lg$software %||% "DIA-NN", lg$version), if (!is.na(lg$run_within)) lg$run_within),
           collapse = ", run within ")
+  .dia_log_sw <- function() if (identical(rv$dia_diann_log$software, "Spectronaut")) "Spectronaut" else "DIA-NN"
 
   # ── Build wizard modal shell ──
   .dia_wiz_build_modal <- function() {
@@ -151,13 +152,47 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                 accept = c(".tsv", ".txt", ".csv")),
       uiOutput("dia_wiz_qval_ui"),
       uiOutput("dia_wiz_parse_status"),
-      uiOutput("dia_wiz_diann_log_ui")
+      uiOutput("dia_wiz_diann_log_ui"),
+      uiOutput("dia_wiz_sn_setup_ui")
     )
   }
+
+  # Spectronaut: optional settings file (<name>.setup.txt, written next to every
+  # export), read like DIA-NN's log: normalization, imputation, q-value cutoffs.
+  output$dia_wiz_sn_setup_ui <- renderUI({
+    req(rv$dia_software %in% c("spectronaut", "perseus"), !is.null(rv$dia_raw_data), is.null(rv$dia_raw_data$error))
+    tagList(
+      fileInput("dia_wiz_sn_setup",
+                "Optional: upload the export\u2019s settings file from Spectronaut (<name>.setup.txt):",
+                accept = c(".txt"), width = "100%"),
+      helpText(class = "small text-muted mt-0",
+        "Spectronaut writes it next to every report. It records whether the quantities were cross-run ",
+        "normalized, whether missing values were imputed, and the protein q-value cutoffs, so OSMSS can ",
+        "read them instead of asking."),
+      uiOutput("dia_wiz_diann_log_status"))
+  })
+
+  observeEvent(input$dia_wiz_sn_setup, {
+    req(input$dia_wiz_sn_setup, rv$dia_software %in% c("spectronaut", "perseus"))
+    f  <- input$dia_wiz_sn_setup
+    lg <- spectronaut_read_setup(f$datapath)
+    rv$dia_diann_log          <- lg
+    rv$dia_diann_log_filename <- f$name
+    if (is.null(lg$error) && !is.na(lg$imputation) && !identical(tolower(lg$imputation), "none"))
+      showNotification(paste0("Spectronaut imputed missing values in this export (Imputation Strategy: ",
+                              lg$imputation, "). OSMSS expects values without imputation: export again with ",
+                              "imputation set to None, or keep in mind that missing values were filled."),
+                       type = "warning", duration = NULL)
+    logger(paste0("[DIA] Spectronaut settings ", f$name, ": ",
+                  if (!is.null(lg$error)) paste0("rejected - ", lg$error)
+                  else paste0("Spectronaut ", lg$version, ", normalization ", lg$norm_mode,
+                              ", imputation ", lg$imputation, ", protein q (experiment) ", lg$protein_q_experiment)))
+  })
 
   # Spectronaut's Q-value filtering is the user's to report; DIA-NN filters its matrix itself
   output$dia_wiz_qval_ui <- renderUI({
     if (identical(rv$dia_software, "diann")) return(NULL)
+    if (.dia_log_ok()) return(NULL)   # read from Spectronaut's settings file
     checkboxInput("dia_wiz_qval_applied",
                   "Q-value filtering (PG Q-value < 0.01) was applied in Spectronaut",
                   value = TRUE)
@@ -185,21 +220,27 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     lg <- rv$dia_diann_log
     if (is.null(lg))
       return(tags$div(class = "alert alert-secondary py-2 px-3 small mt-2",
-        icon("circle-info"), " No log or workflow uploaded (optional)."))
+        icon("circle-info"), " No settings file, log or workflow uploaded (optional)."))
     if (!is.null(lg$error))
       return(tags$div(class = "alert alert-danger py-2 px-3 small mt-2",
         icon("circle-xmark"), " ", lg$error, " You can continue without it."))
     tags$div(class = "alert alert-success py-2 px-3 small mt-2",
       icon("circle-check"), tags$b(paste0(" ", rv$dia_diann_log_filename, " (", .dia_log_who(lg), "): ")),
       if (isTRUE(lg$normalization))
-        paste0("DIA-NN cross-run normalization was ON (", lg$norm_mode, "), so OSMSS will not normalize ",
+        paste0(.dia_log_sw(), " cross-run normalization was ON (", lg$norm_mode, "), so OSMSS will not normalize ",
                "the quantities again.")
-      else "DIA-NN cross-run normalization was OFF (--no-norm), so OSMSS will apply median centering.",
+      else paste0(.dia_log_sw(), " cross-run normalization was OFF",
+                  if (identical(.dia_log_sw(), "DIA-NN")) " (--no-norm)" else "",
+                  ", so OSMSS will apply median centering."),
+      if (identical(lg$software, "Spectronaut"))
+        tags$div(class = "mt-1", paste0(
+          "Protein q-value cutoff: ", lg$protein_q_experiment %||% NA, " (experiment), ",
+          lg$protein_q_run %||% NA, " (per run). Imputation: ", lg$imputation %||% "not recorded", ".")),
       if (length(lg$runs_not_in_matrix) > 0L)
         tags$div(class = "text-muted mt-1", paste0(
           length(lg$runs_not_in_matrix), " run(s) in the log are not in the matrix (DIA-NN could not ",
           "load them or found nothing in them): ", paste(lg$runs_not_in_matrix, collapse = ", "), ".")),
-      if (length(lg$run_files) == 0L)
+      if (length(lg$run_files) == 0L && !identical(lg$software, "Spectronaut"))
         tags$div(class = "text-muted mt-1",
           "This file does not list the runs, so it could not be matched to the matrix\u2019s runs."))
   })
@@ -359,13 +400,14 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       lg <- rv$dia_diann_log
       return(tags$div(class = "card mb-3",
         tags$div(class = "card-body",
-          tags$strong("Cross-run normalization in DIA-NN"),
+          tags$strong(paste("Cross-run normalization in", .dia_log_sw())),
           tags$p(class = "small mb-2 mt-1",
             paste0("From ", rv$dia_diann_log_filename, " (", .dia_log_who(lg), "): "),
             if (isTRUE(lg$normalization))
               paste0("normalization was on (", lg$norm_mode, "). ", why,
                      " OSMSS therefore uses the quantities as they are and does not apply its own median centering.")
-            else "DIA-NN was run with --no-norm. OSMSS applies column-wise median centering (log2)."),
+            else if (identical(.dia_log_sw(), "DIA-NN")) "DIA-NN was run with --no-norm. OSMSS applies column-wise median centering (log2)."
+            else "Cross-run normalization was switched off in Spectronaut. OSMSS applies column-wise median centering (log2)."),
           uiOutput("dia_wiz_norm_check"))))
     }
     tags$div(class = "card mb-3",
@@ -818,12 +860,17 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       input_file           = rv$dia_filename,
       software             = if (is_diann) "DIA-NN" else "Spectronaut",
       software_version     = if (log_ok) rv$dia_diann_log$version else NA_character_,
+      protein_q_experiment = if (log_ok) rv$dia_diann_log$protein_q_experiment %||% NA_real_ else NA_real_,
+      protein_q_run        = if (log_ok) rv$dia_diann_log$protein_q_run %||% NA_real_ else NA_real_,
+      upstream_imputation  = if (log_ok) rv$dia_diann_log$imputation %||% NA_character_ else NA_character_,
       run_within           = if (log_ok) rv$dia_diann_log$run_within else NA_character_,
       exported_via         = if (via_perseus) "Perseus" else NA_character_,
       input_log2           = isTRUE(raw$input_log2),
       data_level           = "protein",
       # DIA-NN filters report.pg_matrix.tsv itself (1% protein-group FDR)
-      qvalue_filtered      = if (is_diann) NA else isTRUE(input$dia_wiz_qval_applied),
+      qvalue_filtered      = if (is_diann) NA
+                             else if (log_ok) isTRUE(rv$dia_diann_log$protein_q_experiment <= 0.01)
+                             else isTRUE(input$dia_wiz_qval_applied),
       normalization_source = if (log_ok) rv$dia_diann_log$source else "user",
       upstream_norm_mode   = if (log_ok) rv$dia_diann_log$norm_mode else NA_character_,
       n_proteins_input     = result$n_prots_input,
@@ -839,6 +886,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       norm_check_verdict           = norm_chk$verdict %||% NA_character_,
       norm_check_within_sd         = norm_chk$within_sd %||% NA_real_,
       norm_check_n_complete        = norm_chk$n_complete %||% NA_integer_,
+      norm_check_bend              = norm_chk$bend %||% NA_real_,
+      norm_check_bend_flagged      = isTRUE(norm_chk$bend_flagged),
       normalization_max_shift_log2 = result$normalization_max_shift_log2 %||% NA_real_,
       normalization_basis      = result$normalization_basis      %||% NA_character_,
       normalization_used_cc    = result$normalization_used_cc    %||% NA,

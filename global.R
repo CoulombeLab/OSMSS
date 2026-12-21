@@ -11802,6 +11802,45 @@ diann_norm_mode <- function(flags) {
   else "RT-dependent"
 }
 
+# Spectronaut's settings file of an export or analysis (<name>.setup.txt):
+# first line "Spectronaut <version>", then a tree of "Setting:<TAB>value" lines.
+# Read for what OSMSS otherwise asks the user: cross-run normalization (and its
+# strategy), imputation, and the protein q-value cutoffs. Written as UTF-8 by
+# Spectronaut 18-21; UTF-16 copies are read too. Returns the fields
+# diann_read_log() returns (normalization, norm_mode, version, run_files, ...)
+# plus software, imputation, protein_q_experiment, protein_q_run, precursor_q.
+spectronaut_read_setup <- function(path) {
+  r <- tryCatch(readBin(path, "raw", file.size(path)), error = function(e) raw(0))
+  if (!length(r)) return(list(error = "The settings file could not be read."))
+  txt <- if (length(r) > 1L && r[1] == as.raw(0xff) && r[2] == as.raw(0xfe))
+           iconv(list(r[-(1:2)]), "UTF-16LE", "UTF-8")
+         else { x <- rawToChar(r[r != as.raw(0)]); Encoding(x) <- "UTF-8"; x }
+  x <- strsplit(gsub("\r", "", sub("^\ufeff", "", txt)), "\n")[[1]]
+  if (!length(x) || !grepl("^Spectronaut\\s+[0-9]", x[1]))
+    return(list(error = paste0("This is not a Spectronaut settings file (its first line should read ",
+                               "\u2018Spectronaut <version>\u2019; the file is <name>.setup.txt).")))
+  kv  <- x[grepl(":\t", x, fixed = FALSE)]
+  key <- trimws(gsub("^[^A-Za-z]*", "", sub(":\t.*$", "", kv)))
+  val <- trimws(sub("^[^\t]*:\t", "", kv))
+  get <- function(k) { i <- match(k, key); if (is.na(i)) NA_character_ else val[i] }
+  crn <- get("Cross-Run Normalization")
+  if (is.na(crn))
+    return(list(error = "No \u2018Cross-Run Normalization\u2019 setting was found in this settings file."))
+  num <- function(k) suppressWarnings(as.numeric(get(k)))
+  list(
+    software             = "Spectronaut",
+    version              = sub("^Spectronaut\\s+", "", trimws(x[1])),
+    normalization        = identical(tolower(crn), "true"),
+    norm_mode            = if (identical(tolower(crn), "true")) tolower(get("Normalization Strategy") %||% "automatic") else "off",
+    imputation           = get("Imputation Strategy"),
+    protein_q_experiment = num("Protein Qvalue Cutoff (Experiment)"),
+    protein_q_run        = num("Protein Qvalue Cutoff (Run)"),
+    precursor_q          = num("Precursor Qvalue Cutoff"),
+    run_files            = character(0),
+    run_within           = NA_character_,
+    source               = "setup.txt")
+}
+
 diann_read_log <- function(path) {
   x <- tryCatch(readLines(path, warn = FALSE, encoding = "UTF-8"), error = function(e) character(0))
   x <- sub("\r$", "", x)
@@ -11880,15 +11919,49 @@ diann_read_fp_workflow <- function(path) {
 # unit / normalized_label only change the wording of the message (TMT passes
 # "channel" / "cross-channel normalized"); the defaults give the DIA wording.
 # -----------------------------------------------------------------------------
+# Run against reference across intensities (OSMSS 3.2, reviewer point on the
+# run-median check). For each condition with at least 2 runs, the reference is
+# the per-protein mean (log2) of its runs (a median would hide offsets when a
+# condition has 3 runs, as the middle run becomes the reference); each run's log2 ratio to that reference is
+# summarized as a median in n_bins intensity bins (quantiles of the protein's
+# mean log2 intensity over the runs used). Offsets are centred per condition and
+# bin. A normalized run is flat at 0 across intensities; a loading difference
+# moves the whole line, an intensity-dependent effect bends it.
+#   rms   root mean square of all run x bin offsets (overall deviation)
+#   level SD of each run's mean offset (what the run-median SD measured)
+#   bend  root mean square of the offsets after removing each run's level
+# x: log2 matrix of complete rows (features x runs); cond: condition per column.
+norm_run_profile <- function(x, cond, n_bins = 5L) {
+  ref <- x
+  for (g in unique(cond)) {
+    j <- which(cond == g)
+    ref[, j] <- rowMeans(x[, j, drop = FALSE])
+  }
+  ratio <- x - ref
+  a  <- rowMeans(x)
+  br <- unique(stats::quantile(a, seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(a, br, include.lowest = TRUE, labels = FALSE)
+  off <- vapply(seq_len(ncol(x)), function(r) tapply(ratio[, r], bin, stats::median), numeric(length(unique(bin))))
+  off <- matrix(off, ncol = ncol(x), dimnames = list(paste0("bin", seq_len(nrow(as.matrix(off)))), colnames(x)))
+  for (g in unique(cond)) {
+    j <- which(cond == g)
+    off[, j] <- off[, j] - rowMeans(off[, j, drop = FALSE])
+  }
+  lvl <- colMeans(off)
+  list(offsets = off, rms = sqrt(mean(off^2)), level = stats::sd(lvl),
+       bend = sqrt(mean(sweep(off, 2, lvl)^2)), bin_breaks = br)
+}
+
 dia_normalization_check <- function(protein_matrix, cond_groups,
                                     sd_normalized = 0.02, sd_not_normalized = 0.03,
                                     min_complete_n = 100L, min_complete_frac = 0.05,
                                     feature_label = "proteins",
-                                    unit = "run", normalized_label = "cross-run normalized") {
+                                    unit = "run", normalized_label = "cross-run normalized",
+                                    bend_flag = 0.04, verdict = TRUE) {
   .unit_cap <- paste0(toupper(substr(unit, 1L, 1L)), substr(unit, 2L, nchar(unit)))
   out <- list(verdict = "inconclusive", within_sd = NA_real_, n_complete = 0L,
               n_needed = NA_integer_, n_runs_used = 0L, between_offsets = NULL,
-              message = "")
+              bend = NA_real_, level = NA_real_, bend_flagged = FALSE, message = "")
   if (is.null(protein_matrix) || length(cond_groups) < 1L) {
     out$message <- "No data or no condition groups yet."
     return(out)
@@ -11919,6 +11992,27 @@ dia_normalization_check <- function(protein_matrix, cond_groups,
   resid <- unlist(tapply(off, cond, function(v) v - mean(v)))
   out$within_sd <- stats::sd(resid)
   out$between_offsets <- tapply(off, cond, mean)
+  # Run against reference across intensities (norm_run_profile): the bend is
+  # not part of the verdict (normalized inputs bend up to 0.035, see above) but
+  # flags intensity-dependent differences that median centering cannot remove.
+  prof <- tryCatch(norm_run_profile(x[cc, , drop = FALSE], unname(cond)), error = function(e) NULL)
+  if (!is.null(prof)) {
+    out$bend <- prof$bend; out$level <- prof$level; out$profile_offsets <- prof$offsets
+    out$bend_flagged <- isTRUE(prof$bend > bend_flag)
+  }
+  .bend_sent <- if (isTRUE(out$bend_flagged)) paste0(
+    " Replicate ", unit, "s also differ by intensity (bend ", formatC(out$bend, format = "f", digits = 3),
+    " log2 across intensity fifths): median centering cannot remove this; quantile or loess normalization ",
+    "(Advanced settings) can.") else ""
+  if (!isTRUE(verdict)) {
+    out$verdict <- "descriptive"
+    out$message <- paste0(
+      .unit_cap, " medians of the ", out$n_complete, " ", feature_label, " quantified in every ", unit, " differ between ",
+      "replicate ", unit, "s of the same condition by SD ", formatC(out$within_sd, format = "f", digits = 3),
+      " log2. The thresholds OSMSS uses to judge this were calibrated on DIA protein data, so for these data the ",
+      "number is descriptive.", .bend_sent)
+    return(out)
+  }
   out$verdict <- if (out$within_sd <= sd_normalized) "normalized"
                  else if (out$within_sd <= sd_not_normalized) "borderline"
                  else "not_normalized"
@@ -11929,7 +12023,8 @@ dia_normalization_check <- function(protein_matrix, cond_groups,
     switch(out$verdict,
       normalized     = paste0("This is consistent with ", normalized_label, " input."),
       borderline     = paste0("This is borderline: well-loaded ", unit, "s can look normalized without being normalized."),
-      not_normalized = paste0("This suggests the input was NOT ", normalized_label, ".")))
+      not_normalized = paste0("This suggests the input was NOT ", normalized_label, ".")),
+    .bend_sent)
   out
 }
 

@@ -278,7 +278,7 @@ server_de <- function(input, output, session, rv, logger) {
         style = "border-left: 4px solid #0d6efd;",
         icon("circle-info", class = "mt-1 flex-shrink-0"),
         tags$div(
-          tags$b("Presence/Absence Analysis \u2014 Proteins Excluded from Statistical Testing"),
+          tags$b("Presence/Absence Analysis \u2014 Proteins Excluded from Statistical Testing (for hypothesis generation)"),
           tags$br(),
           "These proteins were not testable by limma because they lack sufficient ",
           "detection across both groups. Rather than discarding them, this analysis ",
@@ -288,6 +288,8 @@ server_de <- function(input, output, session, rv, logger) {
           "Significance (Fisher\u2019s exact, BH-corrected) reflects enriched detection ",
           "in one condition; fold change is estimated from LOD-imputed values to ",
           "give a directional signal even for proteins completely absent in one group.",
+          tags$br(), tags$br(),
+          "Use this table to find candidates, not to confirm them: these proteins were picked for it because of their missing values, and the test then asks about those same missing values, so its p-values are for hypothesis generation. Confirm a candidate with an independent measurement (e.g. a targeted assay or western blot).",
           tags$br(), tags$br(),
           tags$b("Benjamini-Hochberg correction for this table is computed within the ",
                  "excluded protein set only, independently of the main limma results. ",
@@ -3239,6 +3241,7 @@ observeEvent(input$prerun_bait_confirm, {
       # Fisher BH is applied within this set only, independent of the limma
       # table (see de_download_csv), so the family travels with the export.
       out_df$FDR_family <- "nmar_fisher"
+      out_df$Use        <- "hypothesis generation (proteins selected by their missing values)"
 
       # Per-sample abundances the Fisher test counted detections from
       # (NA = not detected), test samples first, after a blank separator.
