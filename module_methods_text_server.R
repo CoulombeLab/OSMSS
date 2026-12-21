@@ -593,6 +593,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
             # fit_scope_reason from the former 1.5-fold rule and keep that text.
             if (!is.null(de$array_weights_applied) && isTRUE(de$fit_all_groups)) {
               .aw <- de$array_weights_by_condition
+              .aw <- .aw[!is.na(.aw)]
               paste0(
                 if (isTRUE(as.integer(de$n_conditions_fitted) > 2L))
                   paste0(" A single linear model was fitted across all ", de$n_conditions_fitted,
@@ -609,8 +610,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
                                                         collapse = ", "), ")") else "",
                          ".")
                 else
-                  paste0("Per-condition sample weights could not be estimated (they require at least 50 ",
-                         "proteins without missing values), so the fit was unweighted."))
+                  paste0("Per-condition sample weights could not be estimated (they need at least 50 ",
+                         "proteins quantified in every sample and a usable estimate), so the fit was unweighted."))
             } else if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
               .ratio <- if (.has(de$fit_scope_ratio) && !is.na(de$fit_scope_ratio))
                           formatC(as.numeric(de$fit_scope_ratio), format = "f", digits = 2) else NULL

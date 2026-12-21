@@ -383,7 +383,8 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_knn_values_protein          = as.numeric(res$n_knn_values_protein %||% NA_real_),
       knn_imputation                = isTRUE(res$knn_imputation),
       imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de &&
-                                          identical(rv$dia_ptm_software, "maxquant"))
+                                          identical(rv$dia_ptm_software, "maxquant") &&
+                                          identical(cache$acquisition_mode, "dda"))
         "No k-NN imputation is performed at this step (OSMSS 3.2 default). MaxQuant DDA data were already MinProb-imputed when the files were summarized, so the models are fitted on those values."
       else if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
         "No imputation is performed (OSMSS 3.2 default): all three models are fitted by lmFit on the observed values only."

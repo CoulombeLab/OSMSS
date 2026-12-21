@@ -775,7 +775,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         not_normalized = tags$span(" OSMSS median centering is recommended (box unticked)."),
         NULL),
       if (is.matrix(chk$log2_matrix))
-        tagList(tags$br(), actionLink("tmt_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"))),
+        tagList(tags$br(), actionLink("tmt_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"), class = "small")),
       uiOutput("tmt_wiz_norm_look_ui"))
   })
 

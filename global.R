@@ -7853,7 +7853,8 @@ qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt"
   })
   names(sds) <- conds
   w <- NULL
-  rep_conds <- conds[lengths(sds) > 0]
+  # Bridge (Norm) channels are not in the DE model, so not in the weights either
+  rep_conds <- setdiff(conds[lengths(sds) > 0], "Norm")
   if (isTRUE(weights) && length(rep_conds) >= 2L) {
     j  <- qc$cond %in% rep_conds
     x  <- qc$after[, j, drop = FALSE]; g <- factor(qc$cond[j], levels = rep_conds)
@@ -12039,8 +12040,13 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     # Model scope: what was fitted
     fit_all_groups          = isTRUE(fit_all_groups) || .is_factorial,
     # Per-condition weight (arrayWeights with var.group gives one value per condition)
-    array_weights_by_condition = if (!is.null(aw))
-      vapply(split(as.numeric(aw), group_vec), function(w) w[1], numeric(1)) else NULL,
+    # A condition with one sample has no residual, so its weight means nothing: NA
+    array_weights_by_condition = if (!is.null(aw)) {
+      .w <- vapply(split(as.numeric(aw), group_vec), function(w) w[1], numeric(1))
+      .n <- table(group_vec)[names(.w)]
+      .w[.n < 2L] <- NA_real_
+      .w
+    } else NULL,
     n_samples_fitted        = length(use_samples),
     n_conditions_fitted     = length(unique(group_vec)),
     # Exported per-sample abundances stay on the two compared conditions in an

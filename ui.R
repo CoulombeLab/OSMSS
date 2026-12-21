@@ -2797,7 +2797,7 @@ title = tags$a(
             tags$p(class = "small text-muted mb-1", "Proteins (or sites) with no value in each sample, among those in the analysis. Samples of one condition should look alike; a sample with many more gaps than its group had fewer identifications and is worth checking."),
             plotlyOutput("qc_missing_plot", height = "420px"),
             tags$h6(class = "mt-4 mb-1", "Missing values by protein intensity"),
-            tags$p(class = "small text-muted mb-1", "Share of missing values from low- to high-intensity proteins (or sites). When gaps pile up at low intensity, most values are missing because they fell below detection (not at random). A protein or site absent from one condition goes to the presence/absence (NMAR) test instead of the volcano plot."),
+            tags$p(class = "small text-muted mb-1", "Share of missing values from low- to high-intensity proteins (or sites). When gaps pile up at low intensity, most values are missing because they fell below detection (not at random). What happens to a protein or site missing from one condition depends on the route: the DIA and PTM tests send it to the presence/absence (NMAR) test, proDA (label-free DDA) keeps it in its model, and TMT lists it in a separate table."),
             plotlyOutput("qc_missing_int_plot", height = "380px")
           ),
           nav_panel("Sample Correlation",
@@ -2807,7 +2807,7 @@ title = tags$a(
           ),
           nav_panel("Variability",
             tags$h6(class = "mt-2 mb-1", "Variability within each condition"),
-            tags$p(class = "small text-muted mb-1", "Spread of each protein (or site) across the replicates of a condition (standard deviation of log2 values; 0.1 is about a 7% coefficient of variation). Lower is more reproducible. For DIA and TMT proteins, the weight above each box is how much that condition counts in the statistical test: a noisier condition gets a lower weight, so it does not inflate the variance of the others."),
+            tags$p(class = "small text-muted mb-1", "Spread of each protein (or site) across the replicates of a condition (standard deviation of log2 values; 0.1 is about a 7% coefficient of variation). Lower is more reproducible. For DIA and TMT proteins, the weight above each box is how much that condition counts in the limma test: a noisier condition gets a lower weight, so it does not inflate the variance of the others."),
             uiOutput("qc_var_note"),
             plotlyOutput("qc_var_plot", height = "440px")
           )

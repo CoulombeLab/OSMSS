@@ -33,7 +33,10 @@ server_qc <- function(input, output, session, rv, logger) {
   output$qc_source_ui <- renderUI({
     ch <- qc_choices()
     if (length(ch) < 2L) return(NULL)
-    radioButtons("qc_source", "Data to check:", choices = ch, selected = qc_default())
+    # keep the person's choice when the list is rebuilt
+    cur <- isolate(input$qc_source)
+    radioButtons("qc_source", "Data to check:", choices = ch,
+                 selected = if (!is.null(cur) && cur %in% ch) cur else qc_default())
   })
 
   qc_data <- reactive({
@@ -82,8 +85,8 @@ server_qc <- function(input, output, session, rv, logger) {
                               length(qc$colors), " conditions."), tags$br(),
       paste0("Normalization: ", qc$norm_label, "."),
       if (!isTRUE(qc$has_before))
-        tagList(tags$br(), tags$i("This summary was made before OSMSS 3.2 and has no copy of the data before ",
-                                  "normalization; summarize again to see it.")),
+        tagList(tags$br(), tags$i("No copy of the data before normalization is available for this summary ",
+                                  "(summaries made before OSMSS 3.2 do not keep one); summarize again to see it.")),
       if (!is.null(chk) && nzchar(chk$message %||% ""))
         tagList(tags$br(), "Before normalization: ", chk$message))
   })
@@ -127,12 +130,12 @@ server_qc <- function(input, output, session, rv, logger) {
     qc <- qc_data(); req(qc); v <- qc_var()
     tags$p(class = "small text-muted fst-italic",
       if (!is.null(v$weights))
-        "Weights from limma arrayWeights with one weight per condition, on the proteins quantified in every sample; the DE test estimates them the same way (its model can also hold batch or pairing terms, which can shift them slightly)."
+        "Weights from limma arrayWeights with one weight per condition (bridge channels left out), on the proteins quantified in every sample; the limma DE test estimates them the same way (its model can also hold batch or pairing terms, which can shift them slightly; Perseus LOD mode is unweighted)."
       else if (isTRUE(v$weights_requested))
         "No weights shown: they need at least 50 proteins quantified in every sample and two conditions with replicates. The DE test is then unweighted."
       else if (startsWith(qc$source, "ptm"))
         "The PTM test (limma) does not weight conditions, so no weights are shown."
       else
-        "Label-free DDA data are tested with proDA, which does not weight conditions.")
+        "Label-free data are tested with proDA (or SAINTexpress / a background test for IP data), none of which weight conditions.")
   })
 }

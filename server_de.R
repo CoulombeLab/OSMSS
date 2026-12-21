@@ -2087,6 +2087,10 @@ observeEvent(input$prerun_bait_confirm, {
         apply_normalization = lf_apply_normalization_effective(rv),
         logger         = logger
       )
+      # QC page: the matrix before normalization, as compute_lf_summarization keeps it
+      if (is.matrix(cache_result$protein_matrix))
+        cache_result$protein_matrix_before_norm <- qc_align_before(mat_result$protein_matrix,
+                                                                   cache_result$protein_matrix)
       incProgress(0.9, detail = "Done!")
     })
 
@@ -3269,7 +3273,7 @@ observeEvent(input$prerun_bait_confirm, {
     # drop-downs, which may have changed since): DIA and TMT record a
     # "test vs ref" label, label-free routes cond_group/ctrl_group.
     .pde <- isolate(rv$provenance$de)
-    cmp <- if (length(.pde$comparison) == 1 && nzchar(.pde$comparison)) {
+    cmp <- if (length(.pde$comparison) == 1 && !is.na(.pde$comparison) && nzchar(.pde$comparison)) {
       .pde$comparison
     } else if (length(.pde$cond_group) == 1 && length(.pde$ctrl_group) == 1) {
       paste0(.pde$cond_group, " vs ", .pde$ctrl_group)
