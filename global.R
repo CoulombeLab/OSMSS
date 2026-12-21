@@ -11055,55 +11055,6 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
 }
 
 # -----------------------------------------------------------------------------
-# dia_fit_scope_guard()
-# Decides the model scope for dia_limma_de(fit_all_groups = "auto"): fit all
-# conditions in one model (pooled residual variance, more degrees of freedom)
-# unless the conditions differ clearly in typical within-condition variability.
-# Per condition with >= min_n samples: median, over proteins with >= 2 values in
-# that condition, of the within-condition SD (log2). ratio = max / min over those
-# conditions. ratio <= threshold (1.5) -> all conditions; otherwise only the two
-# compared conditions are fitted. Fewer than 2 conditions with >= min_n samples:
-# the ratio cannot be assessed and the two compared conditions are fitted.
-# Two-condition designs give the same fit either way.
-# Returns list(all_groups, ratio, threshold, n_conditions, n_assessed,
-#              median_sd (named), reason, message).
-# -----------------------------------------------------------------------------
-dia_fit_scope_guard <- function(mat, design_df, threshold = 1.5, min_n = 3L) {
-  ok    <- !is.na(design_df$condition) & nzchar(design_df$condition) & design_df$sample_name %in% colnames(mat)
-  dd    <- design_df[ok, , drop = FALSE]
-  conds <- unique(dd$condition)
-  sizes <- table(dd$condition)[conds]
-  big   <- conds[sizes >= min_n]
-  med   <- vapply(big, function(cn) {
-    x  <- mat[, dd$sample_name[dd$condition == cn], drop = FALSE]
-    nv <- rowSums(!is.na(x))
-    s  <- apply(x[nv >= 2L, , drop = FALSE], 1, stats::sd, na.rm = TRUE)
-    stats::median(s, na.rm = TRUE)
-  }, numeric(1))
-  ratio <- if (length(med) >= 2L && all(is.finite(med)) && min(med) > 0) max(med) / min(med) else NA_real_
-  out <- list(threshold = threshold, n_conditions = length(conds), n_assessed = length(big),
-              median_sd = med, ratio = ratio)
-  if (length(conds) <= 2L) {
-    out$all_groups <- TRUE; out$reason <- "two_conditions"
-    out$message <- "two conditions in the design, so all-conditions and two-condition fits coincide."
-  } else if (is.na(ratio)) {
-    out$all_groups <- FALSE; out$reason <- "not_assessable"
-    out$message <- paste0("within-condition variability could not be compared (fewer than 2 conditions with >= ",
-                          min_n, " samples); only the two compared conditions are fitted.")
-  } else if (ratio <= threshold) {
-    out$all_groups <- TRUE; out$reason <- "homogeneous"
-    out$message <- paste0("all ", length(conds), " conditions fitted in one model (typical within-condition SD ",
-                          "differs between conditions by a factor of ", formatC(ratio, format = "f", digits = 2),
-                          ", within ", threshold, ").")
-  } else {
-    out$all_groups <- FALSE; out$reason <- "heterogeneous"
-    out$message <- paste0("only the two compared conditions fitted (typical within-condition SD differs between ",
-                          "conditions by a factor of ", formatC(ratio, format = "f", digits = 2), ", above ", threshold, ").")
-  }
-  out
-}
-
-# -----------------------------------------------------------------------------
 # dia_limma_de()
 # Differential expression for DIA protein-level data using limma.
 # eBayes(trend=TRUE, robust=TRUE). Supports pairing (duplicateCorrelation),
@@ -11153,31 +11104,19 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   # extracts only the requested contrast. This substantially increases residual df
   # and gives every comparison one consistent empirical Bayes prior.
   #
-  # CURRENT STATE - read before changing the default:
-  #   - TMT (compute_tmt_de) passes TRUE. Enabled and validated.
-  #   - DIA passes FALSE (the default). This is DELIBERATE, not an oversight.
-  #     DIA routes proteins failing the comparison filter to dia_nmar_fisher()
-  #     for presence/absence analysis. Fitting across all conditions changes
-  #     which contrasts are estimable and therefore which proteins are routed
-  #     where, so enabling it for DIA requires re-validating that interaction.
-  #     It also strengthens the common-residual-variance assumption across a
-  #     larger and more heterogeneous set of conditions.
-  #
-  # Do not flip the default without scoping that work separately.
-  #
-  # fit_all_groups = "auto" (passed by the DIA DE screen since 2026-10-04): fit all
-  # conditions unless dia_fit_scope_guard() finds that the conditions differ clearly
-  # in typical within-condition variability (max / min ratio > 1.5), in which case
-  # only the two compared conditions are fitted. The scoped interactions above were
-  # handled as follows: the test filter (and therefore NMAR routing) is evaluated on
-  # the two compared conditions in either scope, and k-NN imputation fills only the
-  # compared conditions' columns, so other conditions enter the fit as observed.
-  fit_scope_guard <- NULL
-  if (identical(fit_all_groups, "auto")) {
-    fit_scope_guard <- dia_fit_scope_guard(mat, design_df)
-    fit_all_groups  <- isTRUE(fit_scope_guard$all_groups)
-    logger(paste0("[DIA] Model scope: ", fit_scope_guard$message))
-  }
+  # CURRENT STATE:
+  #   - TMT (compute_tmt_de) and the DIA DE screen (OSMSS 3.2+) pass TRUE together
+  #     with use_array_weights = TRUE: one model over every condition, with
+  #     per-condition sample weights (limma::arrayWeights, var.group = condition),
+  #     so a noisier condition contributes less to the pooled residual variance.
+  #     This replaced the DIA "auto" rule of OSMSS 3.1 (fit all conditions only when
+  #     their typical within-condition SD differed by at most 1.5-fold, else only
+  #     the two compared ones): choosing the model scope after looking at the data
+  #     is model selection on the outcome (reviewer point B4).
+  #   - The test filter (and therefore NMAR routing) is evaluated on the two
+  #     compared conditions in either scope, and k-NN imputation (opt-in) fills
+  #     only the compared conditions' columns.
+  #   - Perseus LOD mode is a two-group Welch test and is called with FALSE.
   .is_factorial <- !is.null(factorial_design) && isTRUE(factorial_design$enabled)
   if (!is.null(factorial_design) && isTRUE(factorial_design$enabled)) {
     use_samples <- colnames(mat)
@@ -11756,9 +11695,11 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     n_test_samples = length(i_test),
     n_ref_samples  = length(i_ref),
     comparison   = comp_label,
-    # Model scope ("auto" guard): what was fitted and why
+    # Model scope: what was fitted
     fit_all_groups          = isTRUE(fit_all_groups) || .is_factorial,
-    fit_scope_guard         = fit_scope_guard,
+    # Per-condition weight (arrayWeights with var.group gives one value per condition)
+    array_weights_by_condition = if (!is.null(aw))
+      vapply(split(as.numeric(aw), group_vec), function(w) w[1], numeric(1)) else NULL,
     n_samples_fitted        = length(use_samples),
     n_conditions_fitted     = length(unique(group_vec)),
     # Exported per-sample abundances stay on the two compared conditions in an

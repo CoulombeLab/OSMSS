@@ -1177,9 +1177,11 @@ observeEvent(input$prerun_bait_confirm, {
           subject_pairing  = rv$dia_subject_pairing,
           factorial_design = rv$dia_factorial_design,
           perseus_lod      = isTRUE(de_rv$dia_use_lod),
-          # all conditions in one model unless they differ clearly in variability
-          # (dia_fit_scope_guard(), threshold 1.5)
-          fit_all_groups   = "auto",
+          # OSMSS 3.2: one limma model over all conditions with per-condition
+          # sample weights (arrayWeights, var.group). Perseus LOD mode is a
+          # two-group Welch test and keeps the two compared conditions.
+          fit_all_groups    = !isTRUE(de_rv$dia_use_lod),
+          use_array_weights = !isTRUE(de_rv$dia_use_lod),
           logger           = logger
         ),
         error = function(e) list(error = conditionMessage(e))
@@ -1306,9 +1308,9 @@ observeEvent(input$prerun_bait_confirm, {
       n_knn_rows               = result$n_knn_rows               %||% 0L,
       n_left_na                = result$n_left_na                %||% 0L,
       fit_all_groups           = isTRUE(result$fit_all_groups),
-      fit_scope_reason         = result$fit_scope_guard$reason    %||% NA_character_,
-      fit_scope_ratio          = result$fit_scope_guard$ratio     %||% NA_real_,
-      fit_scope_threshold      = result$fit_scope_guard$threshold %||% NA_real_,
+      array_weights_applied    = isTRUE(result$array_weights_applied),
+      array_weights_by_condition = result$array_weights_by_condition,
+      n_array_weights_failed   = result$n_array_weights_failed   %||% 0L,
       n_conditions_fitted      = result$n_conditions_fitted      %||% NA_integer_,
       n_samples_fitted         = result$n_samples_fitted         %||% NA_integer_,
       n_sig         = .lod_n_sig,

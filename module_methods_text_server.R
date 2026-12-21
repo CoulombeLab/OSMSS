@@ -588,8 +588,30 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "variance moderation (eBayes with trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE) and ",
             "Benjamini\u2013Hochberg p-value adjustment. The trend\u2009=\u2009TRUE option explicitly models the ",
             "mean-intensity variance relationship common in label-free mass spectrometry data.",
-            # Model scope (dia_fit_scope_guard(); absent in results from before 2026-10-04)
-            if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
+            # Model scope. OSMSS 3.2+: always all conditions, with per-condition
+            # weights (array_weights_applied present). Results from 3.1 carry
+            # fit_scope_reason from the former 1.5-fold rule and keep that text.
+            if (!is.null(de$array_weights_applied) && isTRUE(de$fit_all_groups)) {
+              .aw <- de$array_weights_by_condition
+              paste0(
+                if (isTRUE(as.integer(de$n_conditions_fitted) > 2L))
+                  paste0(" A single linear model was fitted across all ", de$n_conditions_fitted,
+                         " conditions (", de$n_samples_fitted, " samples) and the comparison was extracted as a ",
+                         "contrast, so all conditions contributed to the residual variance and its empirical Bayes prior. ")
+                else
+                  paste0(" One linear model was fitted to the two conditions (", de$n_samples_fitted, " samples). "),
+                if (isTRUE(de$array_weights_applied))
+                  paste0("Sample weights were estimated per condition with limma::arrayWeights ",
+                         "(var.group = condition) and applied to the fit, so a condition with higher ",
+                         "variability contributes less to the pooled estimate",
+                         if (length(.aw) > 0)
+                           paste0(" (weights: ", paste0(names(.aw), " ", formatC(as.numeric(.aw), format = "f", digits = 2),
+                                                        collapse = ", "), ")") else "",
+                         ".")
+                else
+                  paste0("Per-condition sample weights could not be estimated (they require at least 50 ",
+                         "proteins without missing values), so the fit was unweighted."))
+            } else if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
               .ratio <- if (.has(de$fit_scope_ratio) && !is.na(de$fit_scope_ratio))
                           formatC(as.numeric(de$fit_scope_ratio), format = "f", digits = 2) else NULL
               .thr   <- de$fit_scope_threshold %||% 1.5
