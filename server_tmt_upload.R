@@ -1084,12 +1084,18 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
   # =========================================================================
 
   observeEvent(input$tmt_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(tmt_cov$get()) && length(tmt_upl_rv$limma_cache$covariates)) tmt_cov$set(tmt_upl_rv$limma_cache$covariates)
+    if (is.null(tmt_adv$get()) && !is.null(tmt_upl_rv$limma_cache$advanced)) tmt_adv$set(advanced_store_from(tmt_upl_rv$limma_cache$advanced))
     tmt_upl_rv$wizard_step       <- 1L
     tmt_upl_rv$wizard_modal_open <- TRUE
     showModal(.tmt_wiz_build_modal())
   })
 
   observeEvent(input$tmt_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(tmt_cov$get()) && length(tmt_upl_rv$limma_cache$covariates)) tmt_cov$set(tmt_upl_rv$limma_cache$covariates)
+    if (is.null(tmt_adv$get()) && !is.null(tmt_upl_rv$limma_cache$advanced)) tmt_adv$set(advanced_store_from(tmt_upl_rv$limma_cache$advanced))
     tmt_upl_rv$wizard_step       <- 1L
     tmt_upl_rv$wizard_modal_open <- TRUE
     showModal(.tmt_wiz_build_modal())

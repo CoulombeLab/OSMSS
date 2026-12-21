@@ -76,12 +76,24 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
   }
 
   observeEvent(input$dia_ptm_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && !identical(.pc$software, "pd_tmt")) {
+      if (!length(ptm_cov$get()) && length(.pc$covariates)) ptm_cov$set(.pc$covariates)
+      if (is.null(ptm_adv$get()) && !is.null(.pc$advanced)) ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     rv$dia_ptm_wizard_step       <- 1L
     rv$dia_ptm_wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
   })
 
   observeEvent(input$dia_ptm_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && !identical(.pc$software, "pd_tmt")) {
+      if (!length(ptm_cov$get()) && length(.pc$covariates)) ptm_cov$set(.pc$covariates)
+      if (is.null(ptm_adv$get()) && !is.null(.pc$advanced)) ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     rv$dia_ptm_wizard_step       <- 1L
     rv$dia_ptm_wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())

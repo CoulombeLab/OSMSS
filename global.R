@@ -8115,6 +8115,14 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
          paste(parts, collapse = "; "), ".")
 }
 
+# Panel store (strings) rebuilt from a summary's cache$advanced, so a wizard
+# opened on a loaded or earlier summary shows, and keeps, its settings.
+advanced_store_from <- function(adv) {
+  if (is.null(adv)) return(list())
+  Filter(Negate(is.null), list(normalization = adv$normalization, imputation = adv$imputation,
+                               cutoff = if (!is.null(adv$min_valid_frac)) as.character(adv$min_valid_frac)))
+}
+
 # TRUE when a summary was made with these advanced settings (the panel may have
 # been changed after summarizing).
 advanced_same <- function(cache_adv, adv) {
@@ -8211,15 +8219,22 @@ covariate_col_name <- function(x) make.names(paste0("cov_", gsub("[^A-Za-z0-9]+"
 covariate_model_columns <- function(covs, samples) {
   if (!length(covs)) return(NULL)
   df <- data.frame(row.names = samples)
-  for (cv in covs) {
+  # unique names even when two covariate names clean to the same text
+  nms <- make.unique(vapply(covs, function(cv) covariate_col_name(cv$name), ""), sep = "_")
+  for (i in seq_along(covs)) {
+    cv <- covs[[i]]
     v  <- trimws(as.character(cv$values[samples]))
-    nm <- covariate_col_name(cv$name)
+    nm <- nms[[i]]
     if (identical(cv$type, "numeric")) {
       x <- suppressWarnings(as.numeric(v)); df[[nm]] <- x - mean(x, na.rm = TRUE)
     } else df[[nm]] <- factor(v)
   }
   mm <- stats::model.matrix(~ ., data = df)
-  mm[, colnames(mm) != "(Intercept)", drop = FALSE]
+  mm <- mm[, colnames(mm) != "(Intercept)", drop = FALSE]
+  # Category values become part of the column name ("cov_Stage" + "late stage"):
+  # make them valid R names, or limma contrasts and proDA formulas fail
+  colnames(mm) <- make.names(colnames(mm), unique = TRUE)
+  mm
 }
 
 # Checks before a covariate set is used. cond: condition per sample (same
@@ -8274,6 +8289,13 @@ covariate_add_to_design <- function(design_mat, covs, samples, logger = message)
     msg <- "covariate values are missing for some samples in this comparison"
     logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
   }
+  .one <- vapply(covs, function(cv) !identical(cv$type, "numeric") &&
+                   length(unique(trimws(as.character(cv$values[samples])))) < 2L, logical(1))
+  if (any(.one)) {
+    msg <- paste0(paste(vapply(covs[.one], `[[`, "", "name"), collapse = ", "),
+                  " has only one value among the samples of this comparison")
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
   cm <- tryCatch(covariate_model_columns(covs, samples), error = function(e) NULL)
   if (is.null(cm) || anyNA(cm)) {
     msg <- "covariate values could not be read for every sample"
@@ -8281,7 +8303,11 @@ covariate_add_to_design <- function(design_mat, covs, samples, logger = message)
   }
   d2 <- cbind(design_mat, cm)
   if (qr(d2)$rank < ncol(d2) || nrow(d2) - ncol(d2) < 2L) {
-    msg <- "for the samples fitted, a covariate is confounded with the conditions (or too few samples remain)"
+    msg <- if (nrow(d2) - ncol(d2) < 2L && qr(d2)$rank == ncol(d2))
+      "too few samples remain to estimate variability with the covariates added"
+    else paste0("for the samples fitted, a covariate is fully determined by the other terms of the model ",
+                "(the conditions, or the batches or paired subjects when those are in the model; a property ",
+                "that is the same for both samples of a pair is already accounted for by the pairing)")
     logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
   }
   logger(paste0("[Covariates] Added to the model: ", paste(colnames(cm), collapse = ", ")))
@@ -8312,7 +8338,8 @@ covariate_methods_sentence <- function(used, dropped = NULL, engine = "limma") {
   paste0(" The ", engine, " model also included the covariate", if (length(parts) > 1) "s" else "", " ",
          paste(parts, collapse = " and "), if (length(parts) > 1) " as additive terms" else " as an additive term",
          ", as entered in the upload wizard, so the differences between conditions were estimated ",
-         "adjusting for ", if (length(parts) > 1) "them" else "it", ".")
+         "adjusting for ", if (length(parts) > 1) "them" else "it", ".",
+         if (!is.null(dropped)) paste0(" They were not used in one model: ", dropped, ".") else "")
 }
 
 # Numeric matrix of covariate columns for limma::removeBatchEffect (corrected
@@ -8350,7 +8377,9 @@ pca_display_correct <- function(mat_ps, groups, batch = NULL, covs = NULL, logge
   if (!is.null(covm) && anyNA(covm)) covm <- NULL
   out <- list(mat = mat_ps, batch_removed = FALSE, covariates_removed = FALSE, note = NULL)
   if (!use_batch && is.null(covm)) return(out)
-  design <- stats::model.matrix(~ factor(groups))
+  # one condition only (e.g. unmapped samples): intercept-only design
+  design <- if (length(unique(groups)) >= 2L) stats::model.matrix(~ factor(groups))
+            else matrix(1, length(groups), 1, dimnames = list(NULL, "(Intercept)"))
   bm <- if (use_batch) stats::model.matrix(~ factor(batch))[, -1, drop = FALSE] else NULL
   if (!is.null(covm) && qr(cbind(design, bm, covm))$rank < ncol(cbind(design, bm, covm))) {
     out$note <- "covariates not removed from the PCA: confounded with the conditions or batches for these samples"

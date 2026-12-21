@@ -226,12 +226,24 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
 
   # ── Open / Reopen wizard ───────────────────────────────────────────────────
   observeEvent(input$tmt_ptm_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && identical(.pc$software, "pd_tmt")) {
+      if (!length(tmt_ptm_cov$get()) && length(.pc$covariates)) tmt_ptm_cov$set(.pc$covariates)
+      if (is.null(tmt_ptm_adv$get()) && !is.null(.pc$advanced)) tmt_ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     ptm_upl_rv$wizard_step       <- 1L
     ptm_upl_rv$wizard_modal_open <- TRUE
     showModal(.build_modal())
   })
 
   observeEvent(input$tmt_ptm_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && identical(.pc$software, "pd_tmt")) {
+      if (!length(tmt_ptm_cov$get()) && length(.pc$covariates)) tmt_ptm_cov$set(.pc$covariates)
+      if (is.null(tmt_ptm_adv$get()) && !is.null(.pc$advanced)) tmt_ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     ptm_upl_rv$wizard_step       <- 1L
     ptm_upl_rv$wizard_modal_open <- TRUE
     showModal(.build_modal())

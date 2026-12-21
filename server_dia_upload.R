@@ -58,12 +58,18 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   }
 
   observeEvent(input$dia_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(dia_cov$get()) && length(rv$dia_master_cache$covariates)) dia_cov$set(rv$dia_master_cache$covariates)
+    if (is.null(dia_adv$get()) && !is.null(rv$dia_master_cache$advanced)) dia_adv$set(advanced_store_from(rv$dia_master_cache$advanced))
     rv$dia_wizard_step       <- 1L
     rv$dia_wizard_modal_open <- TRUE
     showModal(.dia_wiz_build_modal())
   })
 
   observeEvent(input$dia_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(dia_cov$get()) && length(rv$dia_master_cache$covariates)) dia_cov$set(rv$dia_master_cache$covariates)
+    if (is.null(dia_adv$get()) && !is.null(rv$dia_master_cache$advanced)) dia_adv$set(advanced_store_from(rv$dia_master_cache$advanced))
     rv$dia_wizard_step       <- 1L
     rv$dia_wizard_modal_open <- TRUE
     showModal(.dia_wiz_build_modal())
@@ -619,6 +625,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
 
   # ── Step 5: Advanced settings (shared panel, global.R) ──
   dia_adv <- advanced_settings_server(input, output, "dia_wiz", route_fn = function() "dia")
+  isolate(rv$on_experiment_reset)(function() { dia_cov$set(list()); dia_adv$set(list()) })
 
   # ── Step 3: Pairing inputs ──
   output$dia_wiz_pairing_inputs <- renderUI({
