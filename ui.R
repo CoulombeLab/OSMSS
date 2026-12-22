@@ -3107,6 +3107,11 @@ title = tags$a(
                 title = tags$span(icon("file-lines"), " Methods"),
                 value = "methods",
                 methodsTextUI("ptm_de_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                value = "script",
+                scriptUI("ptm_de_script")
               )
             ),
             br(),

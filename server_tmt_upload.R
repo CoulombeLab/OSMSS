@@ -77,23 +77,25 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     "wizard_modal_open", "wizard_step", "wizard_reachable_steps",
     "wizard_search_program", "wizard_data_level", "wizard_data_levels_raw",
     "shared_peptides",
-    "flat_dfs", "flat_names", "flat_n_files", "flat_mappings", "flat_current_idx"))
+    "flat_dfs", "flat_names", "flat_n_files", "flat_mappings", "flat_current_idx", "flat_paths"))
 
   # TMT summarization async task -----------------------------------------------
   tmt_wiz_task <- osmss_main_task(label = "Summarizing TMT data\u2026", fun = function(
       route, files, annotation_map, design_opt, wizard_data_level, rv_snapshot,
       shared_peptides, apply_centering = TRUE) {
     {
-      compute_tmt_summarization(
-        route             = route,
-        files             = files,
-        annotation_map    = annotation_map,
-        design_opt        = design_opt,
-        wizard_data_level = wizard_data_level,
-        shared_peptides   = shared_peptides,
-        rv_snapshot       = rv_snapshot,
-        apply_centering   = apply_centering
-      )
+      # OSMSS 4.0 (A8): logged when the read was
+      osmss_step(rv, "tmt_step_log", "summarize", "compute_tmt_summarization",
+        args = list(
+          route             = route,
+          files             = files,
+          annotation_map    = annotation_map,
+          design_opt        = design_opt,
+          wizard_data_level = wizard_data_level,
+          shared_peptides   = shared_peptides,
+          rv_snapshot       = rv_snapshot,
+          apply_centering   = apply_centering),
+        from = list(files = osmss_ref("read")))
     }
   })
 
@@ -113,13 +115,15 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     route  <- res$route
     # Channel-normalization answer and data check (step 6), carried in the cache
     # so the DE provenance and the methods text can report them.
-    .pn <- tmt_upl_rv$pending_norm
-    if (!is.null(.pn)) for (.k in names(.pn)) result[[.k]] <- .pn[[.k]]
     # Channels left out at the design step (not in annotation_map): reported in
     # the methods text, and kept with the cache so an exported bundle carries them.
-    result$excluded_channels <- tmt_upl_rv$excluded_channels %||% character(0)
-    # OSMSS 4.0: advanced settings (normalization choice applied now)
-    result <- advanced_apply(result, tmt_adv$get(), logger)
+    # OSMSS 4.0: advanced settings (normalization choice applied now).
+    # OSMSS 4.0 (A8): one logged step, tmt_finish_summary().
+    result <- osmss_step(rv, "tmt_step_log", "finish", "tmt_finish_summary",
+      args = list(summary = result, norm_answer = tmt_upl_rv$pending_norm,
+                  excluded_channels = tmt_upl_rv$excluded_channels %||% character(0),
+                  advanced = tmt_adv$get()),
+      from = list(summary = osmss_ref("summarize", "result")), logger = logger)
     tmt_upl_rv$limma_cache   <- result
     rv$tmt_limma_cache       <- result
     tmt_upl_rv$conditions    <- result$conditions
@@ -278,6 +282,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                         show_col_types = FALSE)
       )
       tmt_upl_rv$flat_names       <- file_info$name
+      tmt_upl_rv$flat_paths       <- file_info$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       tmt_upl_rv$flat_n_files     <- n
       tmt_upl_rv$flat_mappings    <- vector("list", n)
       tmt_upl_rv$flat_current_idx <- 1L
@@ -333,6 +338,9 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     })
 
     .do_finalize_upload(parsed_files)
+    # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
+    tmt_upl_rv$input_src <- if (length(parsed_files) == n && !any(vapply(parsed_files, is.null, TRUE)))
+      list(format = "pd", paths = file_info$datapath) else NULL
   })
 
   # ── Flat peptide: return to the wizard ──
@@ -415,7 +423,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                         length(pf$abund_cols), " channels"))
         }
       })
-      if (ok) .do_finalize_upload(parsed_files)
+      if (ok) {
+        .do_finalize_upload(parsed_files)
+        # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
+        tmt_upl_rv$input_src <- list(format = "flat", paths = tmt_upl_rv$flat_paths,
+                                     mappings = tmt_upl_rv$flat_mappings)
+      }
       # Success or failure, the mapping dialog is gone: bring the wizard back
       # (on failure the error notification is shown and the user can re-upload).
       .reopen_wizard_step3()
@@ -1236,8 +1249,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     }
     # Covariates travel with the summary (keyed by channel column); no re-summarizing needed
     if (!is.null(tmt_upl_rv$limma_cache)) {
-      .lc <- tmt_upl_rv$limma_cache
-      .lc$covariates <- if (!is.null(.ck)) tmt_cov$get() else NULL
+      # OSMSS 4.0 (A8): logged as "covariates", from the summary the wizard made
+      .base <- tmt_upl_rv$limma_cache
+      .base$covariates <- NULL
+      .lc <- osmss_step(rv, "tmt_step_log", "covariates", "osmss_set_covariates",
+        args = list(cache = .base, covariates = if (!is.null(.ck)) tmt_cov$get() else NULL),
+        from = list(cache = osmss_ref("finish")))
       tmt_upl_rv$limma_cache <- .lc
       rv$tmt_limma_cache     <- .lc
       if (length(.lc$covariates))
@@ -1306,9 +1323,23 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
     logger(paste0("TMT Wizard: Starting async summarization (route=", route,
                   if (!apply_centering) ", median centering skipped: input reported as normalized" else "", ")"))
+    # OSMSS 4.0 (A8): the uploaded files are read again as the first logged
+    # step and summarized from that, so the Script tab gives what ran. Without
+    # them (files synced from another TMT page), the old way, not logged.
+    .files <- tmt_upl_rv$files
+    .src   <- tmt_upl_rv$input_src
+    rv$tmt_step_log <- NULL
+    if (!is.null(.src) && length(.src$paths) && all(file.exists(.src$paths))) {
+      .rd <- tryCatch(osmss_run_read(id = "read", fn = "tmt_read_files", path = .src$paths,
+        role = if (identical(.src$format, "pd")) "Proteome Discoverer TMT export (.csv)"
+               else "TMT peptide table from other software",
+        file_arg = "file_paths", args = list(format = .src$format, mappings = .src$mappings),
+        logger = logger), error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL })
+      if (!is.null(.rd)) { rv$tmt_step_log <- .rd$log; .files <- .rd$result }
+    }
     tmt_wiz_task$invoke(
       route             = route,
-      files             = tmt_upl_rv$files,
+      files             = .files,
       annotation_map    = tmt_upl_rv$annotation_map,
       design_opt        = tmt_upl_rv$design_option,
       wizard_data_level = tmt_upl_rv$wizard_data_level,
@@ -1358,6 +1389,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         # Recorded so an imported bundle reports the setting it was built with,
         # rather than whatever the current default happens to be.
         shared_peptides = lc$shared_peptide_handling %||% tmt_upl_rv$shared_peptides,
+        # OSMSS 4.0 (A8): the steps that made the summary, for the Script tab
+        step_log       = rv$tmt_step_log,
         exported_at    = Sys.time()
       )
       bundle$pca_thumbnail <- make_pca_thumbnail(bundle)
@@ -1409,6 +1442,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     rv$tmt_conditions            <- bundle$conditions
     rv$tmt_design_option         <- bundle$design_option
     rv$tmt_limma_cache           <- bundle$limma_cache
+    rv$tmt_step_log              <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
     
     # 3. Reconstruct the legacy tmt_master_cache for Trend Clusters
     if (!is.null(bundle$limma_cache)) {

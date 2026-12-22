@@ -422,6 +422,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
     rv$dia_ptm_phospho_raw      <- result
     rv$dia_ptm_phospho_filename <- f$name
+    rv$dia_ptm_phospho_path     <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
   })
 
   observeEvent(input$dia_ptm_wiz_global_file, {
@@ -441,6 +442,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
     rv$dia_ptm_global_raw      <- result
     rv$dia_ptm_global_filename <- f$name
+    rv$dia_ptm_global_path     <- f$datapath   # OSMSS 4.0 (A8)
   })
 
   # ---------------------------------------------------------------------------
@@ -985,35 +987,52 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                         dia_normalization_check(global_raw$protein_matrix,
                           .ptm_global_groups(rv$dia_ptm_cond_groups, phospho_raw$sample_names, global_raw$sample_names)))
       }), error = function(e) NULL) else NULL
+    # OSMSS 4.0 (A8): the uploaded files are read again as the first logged
+    # step and summarized from that, so the Script tab gives what ran.
+    rv$dia_ptm_step_log <- NULL
+    .gpath <- if (ptm_only) NULL else rv$dia_ptm_global_path
+    if (length(rv$dia_ptm_phospho_path) == 1L && file.exists(rv$dia_ptm_phospho_path) &&
+        (ptm_only || (length(.gpath) == 1L && file.exists(.gpath)))) {
+      .rd <- tryCatch(osmss_run_read(id = "read", fn = "ptm_read_inputs", path = rv$dia_ptm_phospho_path,
+        role = "phospho (PTM) report", file_arg = "phospho_path", args = list(software = sw),
+        more_files = if (ptm_only) list() else list(global_path = list(path = .gpath, role = "global protein report")),
+        logger = logger), error = function(e) { logger(paste0("[DIA PTM] logged read failed: ", e$message)); NULL })
+      if (!is.null(.rd)) {
+        rv$dia_ptm_step_log <- .rd$log
+        phospho_raw <- .rd$result$phospho
+        if (!ptm_only) global_raw <- .rd$result$global
+      }
+    }
     withProgress(message = "Summarizing PTM data...", value = 0.1, {
       incProgress(0.1, detail = "Parsing observations...")
+      .glob_from <- if (ptm_only) list() else list(global_parsed = osmss_ref("read", "global"))
       result <- if (sw %in% c("maxquant", "spectronaut_pivot")) {
         tryCatch(
-          maxquant_ptm_summarize(
-            ptm_parsed      = phospho_raw,
-            global_parsed   = global_raw,
-            cond_groups     = rv$dia_ptm_cond_groups,
-            prob_threshold  = prob_thresh,
-            subject_pairing = subj_pairing,
-            acquisition_mode = if (sw == "maxquant") (rv$dia_ptm_acquisition %||% "dda") else "dia",
-            ptm_input_normalized    = norm_flags$ptm,
-            global_input_normalized = norm_flags$global,
-            logger          = logger
-          ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "maxquant_ptm_summarize",
+            args = list(
+              ptm_parsed      = phospho_raw,
+              global_parsed   = global_raw,
+              cond_groups     = rv$dia_ptm_cond_groups,
+              prob_threshold  = prob_thresh,
+              subject_pairing = subj_pairing,
+              acquisition_mode = if (sw == "maxquant") (rv$dia_ptm_acquisition %||% "dda") else "dia",
+              ptm_input_normalized    = norm_flags$ptm,
+              global_input_normalized = norm_flags$global),
+            from = c(list(ptm_parsed = osmss_ref("read", "phospho")), .glob_from), logger = logger),
           error = function(e) list(error = conditionMessage(e))
         )
       } else {
         tryCatch(
-          dia_ptm_summarize(
-            phospho_parsed  = phospho_raw,
-            global_parsed   = if (ptm_only) NULL else global_raw,
-            cond_groups     = rv$dia_ptm_cond_groups,
-            prob_threshold  = prob_thresh,
-            subject_pairing = subj_pairing,
-            ptm_input_normalized    = norm_flags$ptm,
-            global_input_normalized = norm_flags$global,
-            logger          = logger
-          ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "dia_ptm_summarize",
+            args = list(
+              phospho_parsed  = phospho_raw,
+              global_parsed   = if (ptm_only) NULL else global_raw,
+              cond_groups     = rv$dia_ptm_cond_groups,
+              prob_threshold  = prob_thresh,
+              subject_pairing = subj_pairing,
+              ptm_input_normalized    = norm_flags$ptm,
+              global_input_normalized = norm_flags$global),
+            from = c(list(phospho_parsed = osmss_ref("read", "phospho")), .glob_from), logger = logger),
           error = function(e) list(error = conditionMessage(e))
         )
       }
@@ -1027,7 +1046,9 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
 
     # OSMSS 4.0: advanced settings (normalization choice applied now)
-    rv$dia_ptm_master_cache <- advanced_apply(result, ptm_adv$get(), logger)
+    rv$dia_ptm_master_cache <- osmss_step(rv, "dia_ptm_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = ptm_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     logger(paste0("[DIA PTM] Summarization stored (",
                   toupper(sw), if (ptm_only) ", PTM only" else "", "): ",
                   result$n_sites_output, " sites",
@@ -1223,7 +1244,11 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
     # Covariates travel with the summary; they do not change it
     .ck <- ptm_cov$check()
-    cache$covariates <- if (!is.null(.ck) && isTRUE(.ck$ok)) ptm_cov$get() else NULL
+    # OSMSS 4.0 (A8): logged as "covariates", from the summary
+    .base <- cache; .base$covariates <- NULL
+    cache <- osmss_step(rv, "dia_ptm_step_log", "covariates", "osmss_set_covariates",
+      args = list(cache = .base, covariates = if (!is.null(.ck) && isTRUE(.ck$ok)) ptm_cov$get() else NULL),
+      from = list(cache = osmss_ref("advanced")))
     rv$dia_ptm_master_cache <- cache
     if (length(cache$covariates))
       logger(paste0("[DIA PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
@@ -1433,6 +1458,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
       # OSMSS 4.0: every saved experiment records the version that made it
       bundle$osmss_version <- OSMSS_VERSION
+      bundle$step_log      <- rv$dia_ptm_step_log   # OSMSS 4.0 (A8): the steps, for the Script tab
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
       preview$osmss_version <- OSMSS_VERSION
@@ -1472,6 +1498,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       incProgress(0.5, detail = "Restoring session\u2026")
 
       rv$dia_ptm_master_cache     <- cache
+      rv$dia_ptm_step_log         <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
       rv$dia_ptm_cond_groups      <- bundle$cond_groups
       rv$dia_ptm_software         <- bundle$software %||% "spectronaut"
       rv$dia_ptm_subject_pairing  <- bundle$subject_pairing

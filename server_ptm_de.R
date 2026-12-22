@@ -51,6 +51,11 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     data_format     = NULL,
     fc_scatter_data = NULL       # stores computed FC x FC data.frame + meta
   )
+  # OSMSS 4.0 (A8): Script tab - R code of what ran, from the step log
+  scriptServer("ptm_de_script",
+    log_fn    = reactive(rv$dia_ptm_step_log),
+    target_fn = reactive(ptm_rv$script_target))
+
   methodsTextServer("ptm_de_methods", provenance = rv$provenance,
                     section = reactive({
                       if (isTRUE(ptm_rv$design_option %in% c("dia_ptm", "tmt_ptm")))
@@ -230,18 +235,22 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       if (.batch_for_model)
         logger(paste0("PTM DE [TMT PTM]: plex batch covariate included (",
                       length(.batch_grps), " plexes)."))
+      # OSMSS 4.0 (A8): logged as "de: <test> vs <reference>", from the summary
+      .ids  <- vapply(isolate(rv$dia_ptm_step_log)$steps %||% list(), `[[`, "", "id")
+      .from <- c(intersect(c("covariates", "advanced"), .ids), "advanced")[1]
+      .de_id <- paste0("de: ", comparison)
       res <- tryCatch(
-        dia_ptm_limma_de(
-          cache           = cache,
-          cond_test       = group_a,
-          cond_ref        = group_b,
-          de_min_valid_per_cond = as.integer(
-            cache$min_valid_per_cond %||% formals(dia_ptm_limma_de)$de_min_valid_per_cond),
-          batch_groups    = .batch_grps,
-          batch_for_model = .batch_for_model,
-          subject_pairing = rv$dia_ptm_subject_pairing,
-          logger          = logger
-        ),
+        osmss_step(rv, "dia_ptm_step_log", .de_id, "dia_ptm_limma_de",
+          args = list(
+            cache           = cache,
+            cond_test       = group_a,
+            cond_ref        = group_b,
+            de_min_valid_per_cond = as.integer(
+              cache$min_valid_per_cond %||% formals(dia_ptm_limma_de)$de_min_valid_per_cond),
+            batch_groups    = .batch_grps,
+            batch_for_model = .batch_for_model,
+            subject_pairing = rv$dia_ptm_subject_pairing),
+          from = list(cache = osmss_ref(.from)), logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.8)
@@ -280,7 +289,11 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     # DE tab has not run has no numbers in Single, and Single could not fit it
     # itself while the helpers were locals of this observer. The bodies moved
     # unchanged; gene_map / acc_gene / adj_map are read from the cache there.
-    .views <- ptm_de_annotate_views(res, cache)
+    # OSMSS 4.0 (A8): the tables shown, logged as "tables: <comparison>"
+    .views <- osmss_step(rv, "dia_ptm_step_log", paste0("tables: ", comparison), "ptm_de_annotate_views",
+      args = list(res = res, cache = cache),
+      from = list(res = osmss_ref(.de_id), cache = osmss_ref(.from)))
+    ptm_rv$script_target <- paste0("tables: ", comparison)
     ptm_rv$de_result_adjusted   <- .views$adjusted
     ptm_rv$de_result_unadjusted <- .views$unadjusted
     ptm_rv$de_result_protein    <- .views$protein

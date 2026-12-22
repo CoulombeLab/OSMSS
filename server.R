@@ -1738,6 +1738,7 @@ server <- function(input, output, session) {
       rv$wizard_search_program <- "pd"
       rv$lf_input_mode         <- "peptide"
       rv$lf_input_format       <- "pd_nested"
+      rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       ok <- tryCatch({ parse_pd_csv(f); TRUE }, error = function(e) {
         logger(paste0("!!! LF Wizard: PD CSV parse failed: ", e$message))
         FALSE
@@ -1798,6 +1799,7 @@ server <- function(input, output, session) {
       rv$wizard_data_types     <- "protein"
       rv$lf_input_mode         <- "peptide"
       rv$lf_input_format       <- "pd_nested"
+      rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       rv$pd_levels_available   <- "protein"
       rv$pd_raw_lines          <- cv$lines
       rv$pd_protein_line_idx   <- cv$protein_idx
@@ -3134,12 +3136,8 @@ server <- function(input, output, session) {
       # loosening validation, which would let a genuinely wrong value pass
       # silently. A valid setting, including "keep_all" restored from a legacy
       # bundle, is passed through untouched.
-      mat_res <- build_proda_protein_matrix(
-        rv, rv$lf_cond_groups,
-        shared_peptides = { .sp <- rv$lf_shared_peptides
-                            if (length(.sp) != 1L || is.na(.sp) ||
-                                !nzchar(.sp)) "unique_only" else .sp },
-        logger = logger)
+      # OSMSS 4.0 (A8): read, wizard choices and matrix as logged steps (global.R)
+      mat_res <- lf_build_matrix_logged(rv, rv$lf_cond_groups, logger)
       if (!is.null(mat_res$error)) {
         output$wiz_summarize_status <- renderUI({
           tags$div(class = "alert alert-danger py-2 px-3 small mt-2",
@@ -3160,17 +3158,7 @@ server <- function(input, output, session) {
                                fragpipe_settings  = rv$lf_fp_workflow)
       # Shared-peptide provenance. NULL on the routes that aggregate no
       # peptides, so the methods renderer stays silent there.
-      rv$lf_shared_pep_stats <- if (is.null(mat_res$shared_peptide_handling) ||
-                                    is.na(mat_res$shared_peptide_handling)) NULL else list(
-        shared_peptide_handling     = mat_res$shared_peptide_handling,
-        n_peptides_total            = mat_res$n_peptides_total,
-        n_peptides_shared           = mat_res$n_peptides_shared,
-        n_peptides_removed_shared   = mat_res$n_peptides_removed_shared,
-        shared_detection_method     = mat_res$shared_detection_method,
-        shared_detection_applicable = mat_res$shared_detection_applicable,
-        n_peptides_razor_assigned             = mat_res$n_peptides_razor_assigned,
-        n_peptides_dropped_no_unique_evidence = mat_res$n_peptides_dropped_no_unique_evidence,
-        razor_basis                           = mat_res$razor_basis)
+      rv$lf_shared_pep_stats <- lf_shared_peptide_stats(mat_res)
     }
 
 
@@ -3214,13 +3202,17 @@ server <- function(input, output, session) {
       type = "message", duration = NULL, id = "uniprot_lookup_progress"
     )
 
-    new_a2g <- tryCatch(
-      lookup_gene_names_uniprot(accessions, logger = logger),
+    .lf_ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+    new_cache <- tryCatch(
+      osmss_step(rv, "lf_step_log", "gene names", "lf_lookup_gene_names",
+        args = list(cache = cache),
+        from = list(cache = osmss_ref(c(intersect("finish", .lf_ids), "finish")[1])), logger = logger),
       error = function(e) {
         showNotification(paste0("UniProt lookup failed: ", e$message), type = "error", duration = 10)
         NULL
       }
     )
+    new_a2g <- new_cache$acc_to_gene
 
     removeNotification("uniprot_lookup_progress")
 
@@ -3575,18 +3567,23 @@ server <- function(input, output, session) {
       mode, protein_matrix, design_df, acc_to_gene, aggregation_method,
       genes_from_data, ip_sub, igg_conditions, skip_impute, apply_normalization = TRUE) {
     {
-      compute_lf_summarization(
-        mode               = mode,
-        protein_matrix     = protein_matrix,
-        design_df          = design_df,
-        acc_to_gene        = acc_to_gene,
-        aggregation_method = aggregation_method,
-        genes_from_data    = genes_from_data,
-        ip_sub             = ip_sub,
-        igg_conditions     = igg_conditions,
-        skip_impute        = skip_impute,
-        apply_normalization = apply_normalization
-      )
+      # OSMSS 4.0 (A8): logged when the matrix step was (it is the input here)
+      .ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+      osmss_step(rv, "lf_step_log", "summarize", "compute_lf_summarization",
+        args = list(
+          mode               = mode,
+          protein_matrix     = protein_matrix,
+          design_df          = design_df,
+          acc_to_gene        = acc_to_gene,
+          aggregation_method = aggregation_method,
+          genes_from_data    = genes_from_data,
+          ip_sub             = ip_sub,
+          igg_conditions     = igg_conditions,
+          skip_impute        = skip_impute,
+          apply_normalization = apply_normalization),
+        from = if ("protein matrix" %in% .ids) list(protein_matrix = osmss_ref("protein matrix", "protein_matrix"),
+                                                    design_df      = osmss_ref("protein matrix", "design_df"),
+                                                    acc_to_gene    = osmss_ref("protein matrix", "acc_to_gene")) else list())
     }
   })
 
@@ -3610,19 +3607,15 @@ server <- function(input, output, session) {
     use_proda <- identical(rv$lf_de_engine, "proda") && isTRUE(.PRODA_AVAILABLE)
     use_saint <- identical(rv$lf_de_engine, "saint") && isTRUE(.SAINT_AVAILABLE)
 
-    rv$lf_master_cache <- result
-    # Covariates from the wizard, keyed by the summary's sample columns
-    rv$lf_master_cache$covariates <- covariates_for_cache(rv$lf_covariates, result$design_df)
-    # Advanced settings (normalization choice applied now, so every page uses it)
-    rv$lf_master_cache <- advanced_apply(rv$lf_master_cache, isolate(rv$lf_advanced), logger)
-    # Carried from the synchronous matrix build; the async task does not see it.
-    rv$lf_master_cache$shared_peptide_stats <- rv$lf_shared_pep_stats
-    # Route provenance, matching what the DE-module build attaches (server_de.R).
-    # Only filled when absent, so a value the summarization set itself wins.
-    for (.bm in names(rv$lf_build_meta)) {
-      if (is.null(rv$lf_master_cache[[.bm]]) && !is.null(rv$lf_build_meta[[.bm]]))
-        rv$lf_master_cache[[.bm]] <- rv$lf_build_meta[[.bm]]
-    }
+    # Covariates from the wizard, keyed by the summary's sample columns; advanced
+    # settings (normalization choice applied now, so every page uses it); the
+    # matrix build's shared-peptide stats and route details (only filled when
+    # absent, so a value the summarization set itself wins). OSMSS 4.0 (A8): one
+    # logged step, lf_finish_summary().
+    rv$lf_master_cache <- osmss_step(rv, "lf_step_log", "finish", "lf_finish_summary",
+      args = list(summary = result, covariates = rv$lf_covariates, advanced = isolate(rv$lf_advanced),
+                  shared_peptide_stats = rv$lf_shared_pep_stats, build_meta = rv$lf_build_meta),
+      from = list(summary = osmss_ref("summarize", "result")), logger = logger)
     rv$lf_master_cache_meta <- list(
       pipeline       = rv$lf_pipeline,
       ip_sub         = rv$lf_ip_sub,

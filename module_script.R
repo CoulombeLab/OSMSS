@@ -22,6 +22,9 @@
 .script_var <- function(ids) {
   v <- gsub("^_+|_+$", "", gsub("[^A-Za-z0-9]+", "_", ids))
   v[!grepl("^[A-Za-z]", v)] <- paste0("step_", v[!grepl("^[A-Za-z]", v)])
+  # never the name of a function (an R or OSMSS one), so the script reads clearly
+  clash <- vapply(v, exists, logical(1), mode = "function")
+  v[clash] <- paste0(v[clash], "_result")
   make.unique(v, sep = "_")
 }
 
@@ -121,9 +124,9 @@ osmss_script <- function(log, target, env = globalenv()) {
            ". Every call below is a step OSMSS ran, with the choices made in the app."),
     "# Steps that use random numbers set a fixed seed themselves, so a rerun gives the same numbers.",
     "",
-    "# Where your input file is: replace the text in quotes with the file's location on this computer.")
+    "# Where your input files are: replace each text in quotes with that file's location on this computer.")
   used_inputs <- unique(unlist(lapply(steps, function(s)
-    vapply(Filter(function(a) inherits(a, "osmss_input"), s$args), function(a) a$input, ""))))
+    lapply(Filter(function(a) inherits(a, "osmss_input"), s$args), function(a) a$input))))
   for (k in used_inputs) {
     fp <- log$files[[k]]
     run <- c(run,
@@ -135,7 +138,9 @@ osmss_script <- function(log, target, env = globalenv()) {
   for (i in seq_along(steps)) {
     s <- steps[[i]]
     args <- c(
-      lapply(s$args, function(a) if (inherits(a, "osmss_input")) a$input else .script_deparse(a)),
+      lapply(s$args, function(a) if (!inherits(a, "osmss_input")) .script_deparse(a)
+                                 else if (length(a$input) == 1L) a$input
+                                 else paste0("c(", paste(a$input, collapse = ", "), ")")),
       lapply(s$from, function(r) .script_ref(vars[[r$step]], r$path)))
     args <- args[c(intersect(names(formals(get(s$fn, envir = env))), names(args)),
                    setdiff(names(args), names(formals(get(s$fn, envir = env)))))]

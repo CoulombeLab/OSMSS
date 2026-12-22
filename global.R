@@ -5450,6 +5450,410 @@ mq_resolve_quant_col <- function(raw_file_name, raw_to_exp, cn_norm) {
 #   cond_groups   -" named list: group_name → c(col1, col2, ...)
 #   logger        -" logging function
 # =============================================================================
+# --- Label-free input as logged steps (OSMSS 4.0, A8) ------------------------
+# lf_read_input() reads the file(s) as the label-free upload does (server.R)
+# and returns the fields build_proda_protein_matrix() reads;
+# lf_input_choices() adds the wizard's answers that change how they are read.
+# The wizard summarizes from these, so the app and its script take one path.
+
+# MaxQuant evidence.txt: run -> experiment map and match-between-runs counts.
+mq_evidence_info <- function(evidence_path) {
+  hdrs_orig <- colnames(data.table::fread(evidence_path, nrows = 0, data.table = FALSE))
+  hdrs      <- make.names(hdrs_orig, unique = TRUE)
+  raw_col   <- which(hdrs == "Raw.file")
+  raw_files <- unique(as.character(data.table::fread(evidence_path, select = raw_col, data.table = FALSE)[[1]]))
+  raw_to_exp <- NULL
+  if ("Experiment" %in% hdrs) {
+    pairs <- unique(data.table::fread(evidence_path, select = c(raw_col, which(hdrs == "Experiment")), data.table = FALSE))
+    raw_to_exp <- stats::setNames(as.character(pairs[[2]]), as.character(pairs[[1]]))
+  }
+  mbr <- list(on = NULL, n_match = NULL, n_evidence = NULL)
+  mcols <- intersect(c("Type", "Match.score", "Match.time.difference"), hdrs)
+  if (length(mcols)) {
+    mb <- data.table::fread(evidence_path, select = match(mcols, hdrs), data.table = FALSE)
+    names(mb) <- hdrs[match(mcols, hdrs)]
+    is_match <- rep(FALSE, nrow(mb))
+    if ("Type" %in% names(mb)) is_match <- is_match | grepl("MATCH", mb$Type, fixed = TRUE)
+    for (mc in intersect(c("Match.score", "Match.time.difference"), names(mb)))
+      is_match <- is_match | (!is.na(mb[[mc]]) & nzchar(as.character(mb[[mc]])))
+    mbr <- list(on = any(is_match), n_match = sum(is_match), n_evidence = nrow(mb))
+  }
+  list(headers = hdrs, raw_files = raw_files, raw_to_exp = raw_to_exp, mbr = mbr)
+}
+
+lf_read_input <- function(file_path, program = c("pd", "fragpipe", "maxquant"),
+                          evidence_path = NULL, logger = message) {
+  program <- match.arg(program)
+  if (identical(program, "maxquant")) {
+    if (is.null(evidence_path)) stop("MaxQuant input needs evidence.txt as well as proteinGroups.txt.")
+    ev <- mq_evidence_info(evidence_path)
+    return(list(wizard_search_program = "maxquant", wizard_data_types = "maxquant",
+                lf_input_mode = "maxquant", lf_input_format = "maxquant",
+                mq_proteingroups_path = file_path, mq_rawfile_to_experiment = ev$raw_to_exp,
+                mq_mbr_on = ev$mbr$on, mq_n_match_features = ev$mbr$n_match,
+                mq_n_evidence_features = ev$mbr$n_evidence))
+  }
+  if (identical(program, "fragpipe")) {
+    cv <- fp_combined_protein_to_pd(file_path)
+    if (!is.null(cv$error)) stop(cv$error)
+    return(list(wizard_search_program = "fragpipe", wizard_data_types = "protein",
+                lf_input_mode = "peptide", lf_input_format = "pd_nested",
+                pd_raw_lines = cv$lines, pd_protein_line_idx = cv$protein_idx,
+                pd_has_gn = FALSE, pd_gene_col = if (isTRUE(cv$has_gene)) "Gene Symbol" else NULL))
+  }
+  # Proteome Discoverer: same steps as parse_pd_csv() (server.R)
+  lines <- collapse_multiline_csv(readLines(file_path, warn = FALSE))
+  cf    <- pd_filter_high_confidence(lines)
+  lines <- cf$lines
+  hdr   <- lines[1]
+  headers <- as.character(utils::read.csv(text = hdr, header = FALSE, stringsAsFactors = FALSE, check.names = FALSE))
+  headers <- headers[!is.na(headers) & nchar(trimws(headers)) > 0]
+  pidx  <- pd_protein_row_idx(lines, hdr)
+  smp   <- tryCatch(utils::read.csv(text = paste(c(hdr, lines[pidx[seq_len(min(50, length(pidx)))]]), collapse = "\n"),
+                                    header = TRUE, stringsAsFactors = FALSE, check.names = FALSE,
+                                    na.strings = c("", "NA")), error = function(e) NULL)
+  gd    <- detect_gene_column(headers, sample_df = smp, logger = logger)
+  list(wizard_search_program = "pd", wizard_data_types = if (length(pidx)) "protein" else "peptide",
+       lf_input_mode = "peptide", lf_input_format = "pd_nested",
+       pd_raw_lines = lines, pd_protein_line_idx = pidx,
+       pd_has_gn = identical(gd$source, "gn"),
+       pd_gene_col = if (identical(gd$source, "column")) gd$column else NULL)
+}
+
+# The wizard's answers that change how the input is read: PD protein or
+# peptide level, the gene-name column, MaxQuant contaminants, and the route
+# (engine, normalization) that decides whether peptides are normalized.
+lf_input_choices <- function(input, data_types = NULL, has_gn = NULL, gene_col = NULL,
+                             remove_contaminants = NULL, de_engine = NULL, ip_sub = NULL,
+                             apply_normalization = NULL) {
+  if (!is.null(data_types))          input$wizard_data_types     <- data_types
+  if (!is.null(has_gn))              input$pd_has_gn             <- has_gn
+  if (!is.null(gene_col))            input$pd_gene_col           <- gene_col
+  if (!is.null(remove_contaminants)) input$mq_remove_contaminants <- remove_contaminants
+  if (!is.null(de_engine))           input$lf_de_engine          <- de_engine
+  if (!is.null(ip_sub))              input$lf_ip_sub             <- ip_sub
+  if (!is.null(apply_normalization)) input$lf_apply_normalization <- apply_normalization
+  input
+}
+
+# What the wizard does to a fresh label-free summary: attach covariates, apply
+# the advanced settings, and keep the matrix build's route details.
+lf_finish_summary <- function(summary, covariates = NULL, advanced = NULL,
+                              shared_peptide_stats = NULL, build_meta = list(), logger = message) {
+  cache <- summary
+  cache$covariates <- covariates_for_cache(covariates, summary$design_df)
+  cache <- advanced_apply(cache, advanced, logger)
+  cache$shared_peptide_stats <- shared_peptide_stats
+  for (bm in names(build_meta))
+    if (is.null(cache[[bm]]) && !is.null(build_meta[[bm]])) cache[[bm]] <- build_meta[[bm]]
+  cache
+}
+
+# Gene names looked up at UniProt for a summary without them (asks UniProt
+# over the internet, as the app did).
+lf_lookup_gene_names <- function(cache, logger = message) {
+  cache$acc_to_gene <- lookup_gene_names_uniprot(names(cache$acc_to_gene), logger = logger)
+  cache
+}
+
+# The label-free protein matrix, for the wizard and for Differential Expression.
+# OSMSS 4.0 (A8): the input is read again from the uploaded file(s) as the first
+# logged step, the wizard's answers are applied as the second, and the matrix
+# is built from that (not from the session), so the Script tab gives what ran.
+# When the file cannot be found (e.g. an analysis reopened from a save), the
+# matrix is built from the session as before and the log is cleared.
+lf_build_matrix_logged <- function(rv, cond_groups, logger = message) {
+  sp <- rv$lf_shared_peptides
+  sp <- if (length(sp) != 1L || is.na(sp) || !nzchar(sp)) "unique_only" else sp
+  prog <- rv$wizard_search_program %||% ""
+  path <- if (identical(prog, "maxquant")) rv$mq_proteingroups_path else rv$lf_input_path
+  ev   <- rv$mq_evidence_path
+  logged <- prog %in% c("pd", "fragpipe", "maxquant") && length(path) == 1L && file.exists(path) &&
+            (!identical(prog, "maxquant") || (length(ev) == 1L && file.exists(ev)))
+  if (!logged) {
+    rv$lf_step_log <- NULL
+    return(build_proda_protein_matrix(rv, cond_groups, shared_peptides = sp, logger = logger))
+  }
+  tryCatch({
+    rd <- osmss_run_read(id = "read", fn = "lf_read_input", path = path,
+      role = switch(prog, pd = "Proteome Discoverer proteins with nested peptides (.csv)",
+                    fragpipe = "FragPipe combined protein table (.tsv)",
+                    maxquant = "MaxQuant protein groups table (.txt)"),
+      args = list(program = prog),
+      more_files = if (identical(prog, "maxquant"))
+        list(evidence_path = list(path = ev, role = "MaxQuant evidence table (.txt)")) else list(),
+      logger = logger)
+    rv$lf_step_log <- rd$log
+    inp <- osmss_step(rv, "lf_step_log", "wizard choices", "lf_input_choices",
+      args = list(input = rd$result, data_types = rv$wizard_data_types, has_gn = rv$pd_has_gn,
+                  gene_col = rv$pd_gene_col, remove_contaminants = rv$mq_remove_contaminants,
+                  de_engine = rv$lf_de_engine, ip_sub = rv$lf_ip_sub,
+                  apply_normalization = rv$lf_apply_normalization),
+      from = list(input = osmss_ref("read")), logger = logger)
+    osmss_step(rv, "lf_step_log", "protein matrix", "build_proda_protein_matrix",
+      args = list(rv = inp, cond_groups = cond_groups, shared_peptides = sp),
+      from = list(rv = osmss_ref("wizard choices")), logger = logger)
+  }, error = function(e) {
+    rv$lf_step_log <- NULL
+    list(error = conditionMessage(e))
+  })
+}
+
+# Shared-peptide provenance from a matrix build; NULL on routes that aggregate
+# no peptides, so the methods text stays silent there.
+# Peptide-level background Z-test (Proteome Discoverer's "t-test (Background
+# Based)" design), used when a replicate is too poor for proDA or SAINT:
+# per-peptide log2 fold changes (both groups observed, no imputation), a global
+# background SD by iterative 3-sigma clipping, roll-up to proteins
+# (z = mean peptide log2FC * sqrt(N peptides) / background SD), BH correction.
+# pd_lines: the nested Proteome Discoverer export's lines (with peptide rows).
+# Moved here unchanged from the Differential Expression page (OSMSS 4.0, A8).
+# SD by iterative sigma clipping (background Z-test).
+.calc_sigma_clip_sd <- function(x, sigma = 3, max_iter = 10) {
+  x  <- x[!is.na(x)]
+  mu <- median(x)
+  s  <- sd(x)
+  for (i in seq_len(max_iter)) {
+    keep <- abs(x - mu) < sigma * s
+    ns   <- sd(x[keep])
+    nm   <- median(x[keep])
+    if (abs(s - ns) < 1e-4) { s <- ns; break }
+    s  <- ns
+    mu <- nm
+  }
+  s
+}
+
+lf_background_ztest <- function(cache, pd_lines, ctrl_label, cond_label, logger = message) {
+  design_df      <- cache$design_df
+  protein_matrix <- cache$protein_matrix
+  acc_to_gene    <- cache$acc_to_gene
+  all_lines      <- pd_lines %||% character(0)
+  pep_hdr_idx    <- grep("^,.*Annotated Sequence", all_lines)
+  if (!length(pep_hdr_idx))
+    return(list(success = FALSE, error = "The input has no nested peptide rows."))
+
+  ctrl_samps <- design_df$sample_name[design_df$condition == ctrl_label]
+  cond_samps <- design_df$sample_name[design_df$condition == cond_label]
+  ctrl_samps <- intersect(ctrl_samps, colnames(protein_matrix))
+  cond_samps <- intersect(cond_samps, colnames(protein_matrix))
+
+  ctrl_mat <- protein_matrix[, ctrl_samps, drop = FALSE]  # log2 normalized values
+  cond_mat <- protein_matrix[, cond_samps, drop = FALSE]
+  proteins   <- rownames(protein_matrix)
+  n_proteins <- length(proteins)
+
+  logger(paste0("[BgZ] Parsing peptides from nested CSV (",
+                length(all_lines), " lines)"))
+
+  # ── Parse peptide table from nested PD CSV ──────────────────────────────
+  all_nested_idx <- grep("^,", all_lines)
+  pep_data_idx   <- setdiff(all_nested_idx, pep_hdr_idx)
+  pep_block      <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]),
+                          collapse = "\n")
+  pep_df <- tryCatch(
+    read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
+             check.names = FALSE, na.strings = c("", "NA")),
+    error = function(e) { logger(paste0("[BgZ] Peptide parse error: ", e$message)); NULL }
+  )
+  if (is.null(pep_df) || nrow(pep_df) < 5)
+    return(list(success = FALSE, error = "Peptide data parse error."))
+  logger(paste0("[BgZ] Parsed ", nrow(pep_df), " peptides"))
+
+  # ── Map peptide abundance columns to ctrl/cond ──────────────────────────
+  pep_cn       <- colnames(pep_df)
+  master_col   <- grep("Master Protein Accessions", pep_cn, value = TRUE)[1]
+  # Match by sample name (ctrl_samps/cond_samps are column names in protein_matrix
+  # which use short names; peptide CSV uses full "Abundance: F1: ..." style)
+  # Strategy: match any column whose name contains the sample name as a substring
+  find_pep_cols <- function(samp_names) {
+    cols <- character(0)
+    for (sn in samp_names) {
+      # exact match first, then substring
+      m <- pep_cn[pep_cn == sn]
+      if (!length(m)) m <- pep_cn[grep(sn, pep_cn, fixed = TRUE)]
+      if (!length(m)) m <- pep_cn[grep(paste0("\\b", sn, "\\b"), pep_cn)]
+      if (length(m)) cols <- c(cols, m[1])
+    }
+    cols
+  }
+  # Also try matching by "F<n>" run tag embedded in column names
+  design_ctrl <- design_df[design_df$condition == ctrl_label, ]
+  design_cond <- design_df[design_df$condition == cond_label, ]
+
+  # Extract run IDs from design (e.g. "F1", "F3", "F5")
+  run_tag_ctrl <- design_ctrl$run_id %||% design_ctrl$sample_name
+  run_tag_cond <- design_cond$run_id %||% design_cond$sample_name
+
+  # Build ctrl/cond abundance columns in peptide data
+  build_pep_abund_cols <- function(run_tags) {
+    abund_pep_all <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
+    abund_pep_all <- abund_pep_all[!grepl("ratio|p-value|variability|normalized|grouped|count",
+                                           abund_pep_all, ignore.case = TRUE)]
+    matched <- character(0)
+    for (tag in run_tags) {
+      m <- abund_pep_all[grep(paste0("\\b", tag, "\\b"), abund_pep_all)]
+      if (!length(m)) m <- abund_pep_all[grep(tag, abund_pep_all, fixed = TRUE)]
+      if (length(m)) matched <- c(matched, m[1])
+    }
+    matched
+  }
+
+  ctrl_cols_pep <- build_pep_abund_cols(run_tag_ctrl)
+  cond_cols_pep <- build_pep_abund_cols(run_tag_cond)
+
+  # Fallback: use protein matrix column names directly if they exist in peptide CSV
+  if (!length(ctrl_cols_pep)) ctrl_cols_pep <- find_pep_cols(ctrl_samps)
+  if (!length(cond_cols_pep)) cond_cols_pep <- find_pep_cols(cond_samps)
+
+  if (!length(ctrl_cols_pep) || !length(cond_cols_pep)) {
+    # Last-resort: auto-assign first n_ctrl / n_cond abundance cols in peptide CSV
+    abund_fallback <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
+    abund_fallback <- abund_fallback[!grepl("ratio|p-value|variability|normalized|grouped|count",
+                                            abund_fallback, ignore.case = TRUE)]
+    if (length(abund_fallback) >= length(ctrl_samps) + length(cond_samps)) {
+      ctrl_cols_pep <- abund_fallback[seq_len(length(ctrl_samps))]
+      cond_cols_pep <- abund_fallback[seq_len(length(cond_samps)) + length(ctrl_samps)]
+      logger("[BgZ] Peptide column fallback: using positional assignment")
+    } else {
+      return(list(success = FALSE,
+        error = "Cannot map condition groups to peptide abundance columns. Upload a full PD nested export."))
+    }
+  }
+
+  logger(paste0("[BgZ] Peptide ctrl cols: ", paste(ctrl_cols_pep, collapse = ", ")))
+  logger(paste0("[BgZ] Peptide cond cols: ", paste(cond_cols_pep, collapse = ", ")))
+
+
+  # ── Per-peptide log2 FC (valid pairs only  -" no imputation) ──────────────
+  pep_ctrl_mat <- log2(matrix(as.numeric(unlist(pep_df[, ctrl_cols_pep, drop = FALSE])),
+                              ncol = length(ctrl_cols_pep)))
+  pep_cond_mat <- log2(matrix(as.numeric(unlist(pep_df[, cond_cols_pep, drop = FALSE])),
+                              ncol = length(cond_cols_pep)))
+
+  pep_ctrl_mean <- rowMeans(pep_ctrl_mat, na.rm = TRUE)
+  pep_cond_mean <- rowMeans(pep_cond_mat, na.rm = TRUE)
+  pep_ctrl_mean[rowSums(!is.na(pep_ctrl_mat)) == 0] <- NA
+  pep_cond_mean[rowSums(!is.na(pep_cond_mat)) == 0] <- NA
+
+  # Valid peptide: must have at least 1 obs in BOTH groups
+  pep_log2fc <- pep_cond_mean - pep_ctrl_mean
+  valid_pep  <- !is.na(pep_log2fc)
+  logger(paste0("[BgZ] Valid paired peptides: ", sum(valid_pep), " / ", nrow(pep_df)))
+
+  if (sum(valid_pep) < 20) {
+    return(list(success = FALSE,
+      error = paste0("Only ", sum(valid_pep), " peptides have valid observations in both groups. ",
+                     "Background z-test requires \u226520 paired peptides.")))
+  }
+
+  # ── Background SD via iterative 3σ clipping ─────────────────────────────
+  bg_sd <- .calc_sigma_clip_sd(pep_log2fc[valid_pep], sigma = 3)
+  logger(paste0("[BgZ] Background SD (3\u03c3 clipped): ", round(bg_sd, 4)))
+
+  # ── Roll up to protein level ─────────────────────────────────────────────
+  pep_protein <- sub(";.*", "", trimws(pep_df[[master_col]]))
+
+  n_pep_valid  <- integer(n_proteins)
+  log2fc_vec   <- rep(NA_real_, n_proteins)
+  for (i in seq_len(n_proteins)) {
+    rows <- pep_protein == proteins[i] & valid_pep
+    n_pep_valid[i] <- sum(rows)
+    if (n_pep_valid[i] > 0)
+      log2fc_vec[i] <- mean(pep_log2fc[rows], na.rm = TRUE)
+  }
+
+  # ── Z-test and BH correction ─────────────────────────────────────────────
+  se_vec   <- bg_sd / sqrt(pmax(n_pep_valid, 1L))
+  z_vec    <- log2fc_vec / se_vec
+  pval_vec <- 2 * pnorm(-abs(z_vec))
+  pval_vec[n_pep_valid == 0] <- NA
+
+  adj_pval_vec <- rep(NA_real_, n_proteins)
+  valid_p      <- which(!is.na(pval_vec))
+  if (length(valid_p) > 0)
+    adj_pval_vec[valid_p] <- p.adjust(pval_vec[valid_p], method = "BH")
+
+  # For protein-level FC display: also compute directly from protein matrix
+  # (normalized, use as a consistent FC estimate for the volcano)
+  ctrl_mean_vec <- rowMeans(ctrl_mat, na.rm = TRUE)
+  cond_mean_vec <- rowMeans(cond_mat, na.rm = TRUE)
+  ctrl_n_vec    <- rowSums(!is.na(ctrl_mat))
+  cond_n_vec    <- rowSums(!is.na(cond_mat))
+  # Prefer peptide-level FC (more observations), fall back to protein-level
+  log2fc_vec    <- ifelse(!is.na(log2fc_vec), log2fc_vec,
+                          cond_mean_vec - ctrl_mean_vec)
+
+
+  avg_intensity <- rowMeans(cbind(ctrl_mat, cond_mat), na.rm = TRUE)
+  gene_vec      <- acc_to_gene[proteins]
+  gene_vec[is.na(gene_vec)] <- proteins[is.na(gene_vec)]
+
+  ctrl_rep_df <- as.data.frame(ctrl_mat)
+  colnames(ctrl_rep_df) <- paste0("Ctrl_Rep", seq_len(ncol(ctrl_rep_df)))
+  ctrl_rep_df$Accession <- proteins
+  cond_rep_df <- as.data.frame(cond_mat)
+  colnames(cond_rep_df) <- paste0("Cond_Rep", seq_len(ncol(cond_rep_df)))
+  cond_rep_df$Accession <- proteins
+
+  result_df <- data.frame(
+    GeneName     = gene_vec,
+    Accession    = proteins,
+    AvgIntensity = round(avg_intensity, 3),
+    Log2FC       = round(log2fc_vec, 4),
+    NPeptides    = n_pep_valid,
+    CtrlDetected = paste0(ctrl_n_vec, "/", length(ctrl_samps)),
+    CondDetected = paste0(cond_n_vec, "/", length(cond_samps)),
+    AdjPvalue    = round(adj_pval_vec, 6),
+    RawPvalue    = round(pval_vec, 6),
+    stringsAsFactors = FALSE
+  )
+
+  result_df <- merge(result_df, ctrl_rep_df, by = "Accession", all.x = TRUE)
+  result_df <- merge(result_df, cond_rep_df, by = "Accession", all.x = TRUE)
+
+  col_order <- c("GeneName", "Accession", "AvgIntensity", "Log2FC", "NPeptides",
+                 sort(grep("^Ctrl_Rep|^Cond_Rep", colnames(result_df), value = TRUE)),
+                 "CtrlDetected", "CondDetected", "AdjPvalue", "RawPvalue")
+  col_order  <- intersect(col_order, colnames(result_df))
+  result_df  <- result_df[, col_order, drop = FALSE]
+  # Most significant first (untested proteins last), larger effect breaking ties
+  result_df  <- result_df[order(result_df$AdjPvalue, -abs(result_df$Log2FC),
+                                na.last = TRUE), ]
+  rownames(result_df) <- NULL
+
+  plot_df <- data.frame(
+    Accession    = result_df$Accession,
+    GeneName     = result_df$GeneName,
+    FC_linear    = 2 ^ result_df$Log2FC,
+    Log2FC       = result_df$Log2FC,
+    AdjPValue    = result_df$AdjPvalue,
+    NegLog10P    = -log10(pmax(result_df$AdjPvalue, .Machine$double.xmin)),
+    IsCapped     = FALSE,
+    IsImputed    = FALSE,
+    AvgIntensity = result_df$AvgIntensity,
+    stringsAsFactors = FALSE
+  )
+  plot_df$NegLog10P[is.na(result_df$AdjPvalue)] <- 0
+
+  list(success = TRUE, result_df = result_df, plot_data = plot_df, acc_to_gene = acc_to_gene,
+       background_sd = bg_sd, n_peptides_used = sum(valid_pep), n_prots_pval_na = sum(is.na(result_df$AdjPvalue)))
+}
+
+lf_shared_peptide_stats <- function(m) {
+  if (is.null(m$shared_peptide_handling) || is.na(m$shared_peptide_handling)) return(NULL)
+  list(
+    shared_peptide_handling     = m$shared_peptide_handling,
+    n_peptides_total            = m$n_peptides_total,
+    n_peptides_shared           = m$n_peptides_shared,
+    n_peptides_removed_shared   = m$n_peptides_removed_shared,
+    shared_detection_method     = m$shared_detection_method,
+    shared_detection_applicable = m$shared_detection_applicable,
+    n_peptides_razor_assigned             = m$n_peptides_razor_assigned,
+    n_peptides_dropped_no_unique_evidence = m$n_peptides_dropped_no_unique_evidence,
+    razor_basis                           = m$razor_basis)
+}
+
 build_proda_protein_matrix <- function(rv, cond_groups,
                                        shared_peptides = "unique_only",
                                        logger = message) {
@@ -8802,7 +9206,16 @@ osmss_file_fingerprint <- function(path, role) {
        extension = tolower(tools::file_ext(path)))
 }
 
-.osmss_hash <- function(x) tryCatch(rlang::hash(x), error = function(e) NA_character_)
+# What differs per computer, session or run does not count towards the
+# fingerprint: list elements named "..._path" (a file location a result keeps
+# for a later step) and "timestamp" (when a step ran, kept in provenance).
+.osmss_hash_strip <- function(x) {
+  if (!is.list(x) || is.data.frame(x)) return(x)
+  if (!is.null(names(x))) x <- x[!grepl("_path$|^timestamp$", names(x))]
+  for (i in seq_along(x)) if (is.list(x[[i]]) && !is.data.frame(x[[i]])) x[i] <- list(.osmss_hash_strip(x[[i]]))
+  x
+}
+.osmss_hash <- function(x) tryCatch(rlang::hash(.osmss_hash_strip(x)), error = function(e) NA_character_)
 
 # Steps that depend on `id`, directly or through other steps.
 .osmss_log_dependents <- function(steps, id) {
@@ -8822,11 +9235,17 @@ osmss_file_fingerprint <- function(path, role) {
 # value is (part of) an earlier step's result: they are run with the value
 # given in args but recorded as a reference. A step with the same id replaces
 # the earlier one and removes the steps that used it, unless nothing changed.
+# Without a log in rv[[key]] (no file was read in this dataset, e.g. a saved
+# experiment from before 4.0) the step runs but is not recorded.
 osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = NULL) {
   f <- get(fn, mode = "function")
   run_args <- args
   if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
   res <- do.call(f, run_args)
+  # A step that failed (returned an error instead of a result) is not recorded,
+  # and nothing is recorded without a log: a log starts with reading a file.
+  if (is.list(res) && (!is.null(res[["error"]]) || identical(res[["success"]], FALSE))) return(res)
+  if (is.null(shiny::isolate(rv[[key]]))) return(res)
   rec <- list(id = id, fn = fn, args = args[setdiff(names(args), names(from))],
               from = from, result_hash = .osmss_hash(res),
               time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
@@ -8858,18 +9277,32 @@ osmss_log_add <- function(log, rec) {
 # the previous one (pass `log` to add a second file of the same dataset). The
 # file argument becomes input_N; the file's fingerprint (no name, no path) is
 # kept in log$files.
+# more_files: other file arguments of the same call, as
+# list(<argument> = list(path = ..., role = ...)) (e.g. MaxQuant's evidence.txt).
 osmss_run_read <- function(log = NULL, id, fn, path, role, file_arg = "file_path",
-                           args = list(), logger = NULL) {
+                           args = list(), more_files = list(), logger = NULL) {
   if (is.null(log)) log <- osmss_log_new()
   f <- get(fn, mode = "function")
-  run_args <- c(stats::setNames(list(path), file_arg), args)
+  all_files <- c(stats::setNames(list(list(path = path, role = role)), file_arg), more_files)
+  run_args <- c(lapply(all_files, `[[`, "path"), args)
   if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
   res <- do.call(f, run_args)
-  fp  <- osmss_file_fingerprint(path, role)
-  hit <- which(vapply(log$files, function(x) identical(x$md5, fp$md5) && identical(x$role, role), logical(1)))
-  k   <- if (length(hit)) names(log$files)[hit[1]] else paste0("input_", length(log$files) + 1L)
-  log$files[[k]] <- fp
-  rec <- list(id = id, fn = fn, args = c(stats::setNames(list(osmss_input(k)), file_arg), args),
+  file_refs <- list()
+  # An argument may hold several files (e.g. one per TMT plex): each is an input.
+  for (a in names(all_files)) {
+    pths <- all_files[[a]]$path; keys <- character(0)
+    for (j in seq_along(pths)) {
+      role <- all_files[[a]]$role
+      if (length(pths) > 1L) role <- paste0(role, ", file ", j, " of ", length(pths))
+      fp  <- osmss_file_fingerprint(pths[[j]], role)
+      hit <- which(vapply(log$files, function(x) identical(x$md5, fp$md5) && identical(x$role, fp$role), logical(1)))
+      k   <- if (length(hit)) names(log$files)[hit[1]] else paste0("input_", length(log$files) + 1L)
+      log$files[[k]] <- fp
+      keys <- c(keys, k)
+    }
+    file_refs[[a]] <- osmss_input(keys)
+  }
+  rec <- list(id = id, fn = fn, args = c(file_refs, args),
               from = list(), result_hash = .osmss_hash(res),
               time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
   list(result = res, log = osmss_log_add(log, rec))
@@ -8902,7 +9335,7 @@ osmss_replay <- function(log, files, upto = NULL, check = TRUE, logger = functio
   }
   res <- list(); same <- logical(0)
   for (s in steps) {
-    a <- lapply(s$args, function(v) if (inherits(v, "osmss_input")) files[[v$input]] else v)
+    a <- lapply(s$args, function(v) if (inherits(v, "osmss_input")) unname(unlist(files[v$input])) else v)
     for (nm in names(s$from)) {
       r <- s$from[[nm]]; v <- res[[r$step]]
       for (p in r$path) v <- v[[p]]
@@ -10454,6 +10887,81 @@ tmt_normalization_check <- function(files, annotation_map, rv = list(),
   res$log2_matrix <- pm$protein_matrix[, .bc, drop = FALSE]
   res$groups      <- split(.bc, bio$Condition[match(.bc, bio$ColumnName)])
   res
+}
+
+# --- TMT input as logged steps (OSMSS 4.0, A8) -------------------------------
+# tmt_read_files() reads the uploaded files (one per plex) as the TMT upload
+# does (server_tmt_upload.R): Proteome Discoverer exports, or peptide tables
+# from other software with the column mapping chosen in the app. Files are
+# named "file 1", "file 2"... so no file name enters a result or the script.
+tmt_read_files <- function(file_paths, format = c("pd", "flat"), mappings = NULL, logger = message) {
+  format <- match.arg(format)
+  parsed <- vector("list", length(file_paths))
+  for (i in seq_along(file_paths)) {
+    nm <- paste0("file ", i)
+    if (identical(format, "pd")) {
+      lines <- readLines(file_paths[[i]], warn = FALSE)
+      if (length(lines) < 2) stop("Could not read ", nm, ".")
+      if (pd_is_tab_text(lines[1])) stop(nm, ": ", PD_TAB_TEXT_MESSAGE)
+      parsed[[i]] <- parse_tmt_file_structure(collapse_multiline_csv(lines), nm)
+    } else {
+      d <- readr::read_delim(file_paths[[i]],
+             delim = header_separator(tryCatch(readLines(file_paths[[i]], n = 1L, warn = FALSE),
+                                               error = function(e) "")),
+             col_types = readr::cols(.default = "c"), show_col_types = FALSE)
+      lines <- flat_tmt_build_mock_pd(d, mappings[[i]], plex_idx = i)
+      # Converted from another program: its "High" labels are placeholders, not
+      # PD's protein FDR, so the High-confidence filter is not applied.
+      parsed[[i]] <- parse_tmt_file_structure(lines, nm, high_confidence_only = FALSE)
+    }
+  }
+  tmt_disambiguate_plex_files(parsed, logger)
+}
+
+# What the wizard adds to a fresh TMT summary: the channel-normalization answer
+# and data check, the channels left out at the design step, and the advanced
+# settings (normalization choice applied now).
+tmt_finish_summary <- function(summary, norm_answer = NULL, excluded_channels = character(0),
+                               advanced = NULL, logger = message) {
+  for (k in names(norm_answer)) summary[[k]] <- norm_answer[[k]]
+  summary$excluded_channels <- excluded_channels %||% character(0)
+  advanced_apply(summary, advanced, logger)
+}
+
+# --- Phospho input as logged steps (OSMSS 4.0, A8) ---------------------------
+# ptm_read_inputs(): the DIA / label-free phospho wizard's two files, read as
+# its upload does (server_dia_ptm_upload.R). global_path NULL in PTM-only mode.
+ptm_read_inputs <- function(phospho_path, global_path = NULL, software = "spectronaut", logger = message) {
+  piv <- software %in% c("maxquant", "spectronaut_pivot")
+  ph  <- if (piv) parse_maxquant_ptm(phospho_path, logger = logger)
+         else parse_spectronaut_phospho(phospho_path, logger = logger)
+  if (!is.null(ph$error)) stop(ph$error)
+  gl <- NULL
+  if (!is.null(global_path)) {
+    gl <- if (piv) parse_maxquant_global(global_path, logger = logger)
+          else parse_spectronaut_pivot(global_path, dedup_order = "always", logger = logger)
+    if (!is.null(gl$error)) stop(gl$error)
+  }
+  list(phospho = ph, global = gl)
+}
+
+# tmt_ptm_read_files(): the TMT phospho wizard's files (Proteome Discoverer
+# exports, one phospho-enriched and one global file per plex), read as its
+# parse step does (server_tmt_ptm_upload.R). Files are named "phospho file 1",
+# "global file 1"..., so no file name enters a result or the script.
+tmt_ptm_read_files <- function(phospho_paths, global_paths) {
+  rd <- function(p, nm, phospho) {
+    lines <- collapse_multiline_csv(readLines(p, warn = FALSE))
+    if (phospho) {
+      # Phospho-enriched file: peptides are filtered on their own q-value or
+      # Confidence later, so the protein-confidence filter is not applied.
+      s <- parse_tmt_file_structure(lines, nm, high_confidence_only = FALSE)
+      s$.peptide_df_cache <- parse_pd_peptide_data(s)
+      s
+    } else parse_tmt_file_structure(lines, nm)
+  }
+  list(phospho = lapply(seq_along(phospho_paths), function(i) rd(phospho_paths[[i]], paste0("phospho file ", i), TRUE)),
+       global  = lapply(seq_along(global_paths),  function(i) rd(global_paths[[i]],  paste0("global file ", i), FALSE)))
 }
 
 compute_tmt_summarization <- function(

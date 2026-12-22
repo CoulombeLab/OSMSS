@@ -42,6 +42,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     phospho_raw        = list(),    # per-plex: list(datapath, name)
     global_raw         = list(),    # per-plex: list(datapath, name)
     # Parsed structs — populated after async parse completes
+    phospho_paths      = list(),    # per-plex uploaded file location (OSMSS 4.0, A8)
+    global_paths       = list(),
     phospho_files      = list(),    # parsed file structs
     global_files       = list(),    # parsed file structs
     phospho_statuses   = list(),    # per-plex: list(uploaded/n_peptides/n_channels/error)
@@ -437,6 +439,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         f <- input[[paste0("tmt_ptm_phos_", pi)]]
         req(f)
         ptm_upl_rv$phospho_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
+        ptm_upl_rv$phospho_paths[[pi]]    <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
         ptm_upl_rv$phospho_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
         ptm_upl_rv$phospho_files[[pi]]    <- NULL   # clear any previous parse result
       }, ignoreInit = TRUE)
@@ -445,6 +448,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         f <- input[[paste0("tmt_ptm_glob_", pi)]]
         req(f)
         ptm_upl_rv$global_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
+        ptm_upl_rv$global_paths[[pi]]    <- f$datapath    # OSMSS 4.0 (A8)
         ptm_upl_rv$global_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
         ptm_upl_rv$global_files[[pi]]    <- NULL   # clear any previous parse result
       }, ignoreInit = TRUE)
@@ -1086,27 +1090,50 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     design_opt     <- as.integer(ptm_upl_rv$design_option %||% 1L)
     target_ptms    <- ptm_upl_rv$selected_ptms %||% "Phospho"
 
+    # OSMSS 4.0 (A8): the uploaded files (the plexes that were read) are read
+    # again as the first logged step and summarized from that, so the Script
+    # tab gives what ran.
+    rv$dia_ptm_step_log <- NULL
+    .ok_p <- which(!vapply(ptm_upl_rv$phospho_files, is.null, TRUE))
+    .ok_g <- which(!vapply(ptm_upl_rv$global_files,  is.null, TRUE))
+    .pp <- unlist(lapply(.ok_p, function(i) ptm_upl_rv$phospho_paths[i][[1]]))
+    .gp <- unlist(lapply(.ok_g, function(i) ptm_upl_rv$global_paths[i][[1]]))
+    if (length(.pp) == length(.ok_p) && length(.gp) == length(.ok_g) && all(file.exists(c(.pp, .gp)))) {
+      .rd <- tryCatch(osmss_run_read(id = "read", fn = "tmt_ptm_read_files", path = .pp,
+        role = "Proteome Discoverer phospho-enriched TMT export (.csv)", file_arg = "phospho_paths",
+        more_files = list(global_paths = list(path = .gp, role = "Proteome Discoverer global TMT export (.csv)"))),
+        error = function(e) { logger(paste0("[TMT PTM Wizard] logged read failed: ", e$message)); NULL })
+      if (!is.null(.rd)) {
+        rv$dia_ptm_step_log <- .rd$log
+        phospho_files <- .rd$result$phospho
+        global_files  <- .rd$result$global
+      }
+    }
+
     withProgress(message = "Summarizing TMT PTM data...", value = 0.1, {
       incProgress(0.1, detail = "Parsing sites and building matrices...")
 
       .ptm_debug_stack <- NULL
       result <- tryCatch(
         withCallingHandlers(
-          tmt_ptm_limma_summarize(
-            ptm_parsed_files  = phospho_files,
-            prot_parsed_files = global_files,
-            annotation_map    = ann,
-            target_ptms        = target_ptms,
-            prob_threshold     = prob_threshold,
-            min_valid_per_cond = as.integer(ptm_upl_rv$min_valid_per_cond %||% 2L),
-            interference_threshold =
-              as.numeric(ptm_upl_rv$interference_threshold %||% 50),
-            design_opt         = design_opt,
-            subject_pairing   = NULL,
-            rv                = list(
-              pd_has_gn  = isTRUE(rv$pd_has_gn),
-              pd_gene_col = rv$pd_gene_col
-            ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "tmt_ptm_limma_summarize",
+            args = list(
+              ptm_parsed_files  = phospho_files,
+              prot_parsed_files = global_files,
+              annotation_map    = ann,
+              target_ptms        = target_ptms,
+              prob_threshold     = prob_threshold,
+              min_valid_per_cond = as.integer(ptm_upl_rv$min_valid_per_cond %||% 2L),
+              interference_threshold =
+                as.numeric(ptm_upl_rv$interference_threshold %||% 50),
+              design_opt         = design_opt,
+              subject_pairing   = NULL,
+              rv                = list(
+                pd_has_gn  = isTRUE(rv$pd_has_gn),
+                pd_gene_col = rv$pd_gene_col
+              )),
+            from = list(ptm_parsed_files  = osmss_ref("read", "phospho"),
+                        prot_parsed_files = osmss_ref("read", "global")),
             logger = logger
           ),
           error = function(.e) {
@@ -1134,7 +1161,9 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     }
 
     # OSMSS 4.0: advanced settings (normalization choice applied now)
-    result <- advanced_apply(result, tmt_ptm_adv$get(), logger)
+    result <- osmss_step(rv, "dia_ptm_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = tmt_ptm_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     rv$dia_ptm_master_cache            <- result
     ptm_upl_rv$summarization_done      <- TRUE
     ptm_upl_rv$n_sites                 <- result$n_sites_output %||% 0L
@@ -1167,7 +1196,11 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
     # Covariates travel with the summary (keyed by channel column); they do not change it
-    cache$covariates <- if (!is.null(.ck)) tmt_ptm_cov$get() else NULL
+    # OSMSS 4.0 (A8): logged as "covariates", from the summary
+    .base <- cache; .base$covariates <- NULL
+    cache <- osmss_step(rv, "dia_ptm_step_log", "covariates", "osmss_set_covariates",
+      args = list(cache = .base, covariates = if (!is.null(.ck)) tmt_ptm_cov$get() else NULL),
+      from = list(cache = osmss_ref("advanced")))
     rv$dia_ptm_master_cache <- cache
     if (length(cache$covariates))
       logger(paste0("[TMT PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
@@ -1378,6 +1411,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
       # OSMSS 4.0: every saved experiment records the version that made it
       bundle$osmss_version <- OSMSS_VERSION
+      bundle$step_log      <- rv$dia_ptm_step_log   # OSMSS 4.0 (A8): the steps, for the Script tab
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
       preview$osmss_version <- OSMSS_VERSION
@@ -1408,6 +1442,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       incProgress(0.5, detail = "Restoring session\u2026")
 
       rv$dia_ptm_master_cache     <- cache
+      rv$dia_ptm_step_log         <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
       rv$tmt_ptm_wizard_completed <- TRUE
       rv$data_source              <- "tmt_ptm"
 
