@@ -497,7 +497,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
           "Protein group quantities were taken from the ", g_sw_ver,
           g_export, g_via, ". ", g_log_sent,
           if (g_from_log)
-            paste0("According to ", g_log_file, ", DIA-NN cross-run normalization was switched off (--no-norm).", chk_sent, " ")
+            paste0("According to ", g_log_file, ", ",
+                   switch(g$normalization_source,
+                     setup.txt          = "Spectronaut cross-run normalization was switched off.",
+                     fragpipe.workflow  = "cross-run normalization was switched off in the FragPipe workflow.",
+                     "DIA-NN cross-run normalization was switched off (--no-norm)."), chk_sent, " ")
           else if (!is.null(g) && isFALSE(g$input_normalized_upstream))
             paste0("The user reported that cross-run normalization had not been applied in ", g_software, ".", chk_sent, " ")
           else "",
@@ -528,7 +532,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
         prefilter_sent <- if (!is.na(g_in) && !is.na(g_out)) {
           paste0(
             "The input file contained ", g_in, " protein groups; ", g_out,
-            " were retained after requiring at least 50% valid values in at least one ",
+            " were retained after requiring at least ", round(100 * as.numeric(g$prefilter_frac %||% 0.5)),
+            "% valid values in at least one ",
             "condition group across the full experiment. Proteins failing this global ",
             "filter were excluded from all downstream analysis, including the ",
             "presence/absence analysis described below.",
@@ -551,7 +556,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "(s0\u2009=\u20090.1, following Perseus defaults). ",
             "Significance was determined by permutation-based FDR (250 label permutations; ",
             "the expected false-positive count at each threshold was taken as the median ",
-            "null count across permutations), rather than by analytical p-value adjustment."
+            "null count across permutations), rather than by analytical p-value adjustment.",
+            covariate_methods_sentence(NULL, de$covariates_dropped)
           )
         } else {
           .k          <- de$knn_k %||% NA
@@ -1919,8 +1925,8 @@ identifiers."))
         sentences <- c(sentences, if (identical(.hm_pbp,
                                                "after_batch_correction")) {
           paste0(
-            "Batch correction was computed from the observed values only; ",
-            "limma::removeBatchEffect estimates each protein from the samples ",
+            "Batch correction was computed from the observed values only, with condition ",
+            "membership kept in the design; limma::removeBatchEffect estimates each protein from the samples ",
             "in which it was quantified, so no values were substituted ",
             "beforehand. Afterwards, for display purposes only, the ",
             format(.hm_pbn, big.mark = ","), " remaining missing value",
@@ -4456,6 +4462,15 @@ hierarchical clustering distance only."))
               "."
             )
           else NULL,
+          if (!is.null(.n_nmar) && .n_nmar > 0L)
+            glue::glue(
+              "Sites that failed this filter in the compared conditions ({.n_nmar} site{if (.n_nmar == 1L) '' else 's'}) ",
+              "were assessed instead for a non-random detection pattern by Fisher's exact test on detected / ",
+              "not-detected counts, corrected by the Benjamini-Hochberg procedure within that set only; ",
+              "because the sites were selected by their missing values, these p-values are reported for ",
+              "hypothesis generation, not as confirmatory tests."
+            )
+          else NULL,
           if (identical(pd$advanced$imputation, "minprob"))
             paste0("Missing values in the absolute phosphosite", if (.ptm_only) "" else " and global protein",
                    " matrices were imputed by left-censored imputation as in Perseus (advanced setting, see below); ",
@@ -4849,6 +4864,11 @@ hierarchical clustering distance only."))
       # to get it (osmss_citation_sentence(), global.R); the closing sentence then
       # names only R.
       .cite_first <- osmss_citation_sentence(prov$env$osmss_version %||% OSMSS_VERSION)
+      if (!is.null(prov$loaded_summary_version))
+        .cite_first <- paste0(.cite_first, " The summarized data were reopened from an experiment saved with ",
+                              if (identical(prov$loaded_summary_version, "before 4.0")) "an OSMSS version before 4.0"
+                              else paste0("OSMSS ", prov$loaded_summary_version),
+                              "; the upload and summarization steps below were run by that version.")
 
       # For DE: prepend global context sentence
       if (sec == "de") {

@@ -14,6 +14,17 @@ OSMSS_RELEASE_DATE <- "in preparation"
 # all-versions DOI, which moves to the newest release).
 OSMSS_URL <- "https://github.com/CoulombeLab/OSMSS"
 OSMSS_DOI <- NA_character_
+# Lowest package versions OSMSS 4.0 accepts (also in installer/install_packages.R). limma 3.62.0 brought the
+# empirical Bayes estimate the 4.0 benchmarks used; older limma gives (slightly) different P values whenever
+# proteins have different numbers of values. The app warns at start when an older copy is loaded.
+OSMSS_MIN_VERSIONS <- c(limma = "3.62.0")
+osmss_old_packages <- function() {
+  old <- vapply(names(OSMSS_MIN_VERSIONS), function(p) {
+    v <- tryCatch(utils::packageVersion(p), error = function(e) NULL)
+    !is.null(v) && v < OSMSS_MIN_VERSIONS[[p]]
+  }, logical(1))
+  names(OSMSS_MIN_VERSIONS)[old]
+}
 
 osmss_citation_sentence <- function(version = OSMSS_VERSION) {
   v <- as.character(version %||% OSMSS_VERSION)[1]
@@ -35,7 +46,8 @@ saved_version_notice <- function(bundle_version) {
          if (nzchar(v) && !is.na(v)) paste0("OSMSS ", v) else "an OSMSS version before 4.0",
          ". OSMSS ", OSMSS_VERSION, " changed default analyses after peer review (no k-NN imputation ",
          "by default, one weighted limma model across all DIA conditions, Proteome Discoverer proteins ",
-         "with High FDR confidence only), so its results can differ from what this version gives for ",
+         "with High FDR confidence only; a 3.x error that left batch out of DIA models is corrected), so its ",
+         "results can differ from what this version gives for ",
          "the same data. We strongly suggest uploading the data again and saving a new experiment.")
 }
 
@@ -4397,8 +4409,13 @@ heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_
       # coefficients were then applied to every real value. A row with too
       # few observations to estimate a coefficient passes through
       # uncorrected rather than being dropped.
+      # Condition membership is kept as the design (as for PCA), so the
+      # correction removes only the batch offset and not condition differences
+      # that happen to line up with a batch.
+      .hm_cond <- factor(matched_conds)
+      .hm_design <- if (nlevels(.hm_cond) >= 2L) model.matrix(~ .hm_cond) else NULL
       mat <- withCallingHandlers(
-        limma::removeBatchEffect(mat, batch = batch_vec),
+        limma::removeBatchEffect(mat, batch = batch_vec, design = .hm_design %||% matrix(1, ncol(mat), 1)),
         warning = function(w) {
           .wm <- conditionMessage(w)
           logger(paste0("HM [Cache]: limma removeBatchEffect: ", .wm))
@@ -8995,7 +9012,7 @@ tmt_coverage_profile <- function(mat, annotation_map, proteins, gene_lookup = NU
 # and whether each protein is in the DE results / volcano. A protein with at least one value in both compared
 # conditions was tested (real p-value, in the FDR correction and the volcano); one with no value at all in a compared
 # condition has no estimable contrast, no p-value, and is not plotted. `result_df` = compute_tmt_de()$result_df.
-tmt_low_coverage_display <- function(one_arm_df, result_df) {
+tmt_low_coverage_display <- function(one_arm_df, result_df, min_valid_frac = 0.5) {
   if (is.null(one_arm_df) || !nrow(one_arm_df)) return(one_arm_df)
   .cmp  <- strsplit(as.character(one_arm_df$Comparison[1]), " vs ", fixed = TRUE)[[1]]
   .test <- .cmp[1]; .ref <- if (length(.cmp) > 1) .cmp[2] else "reference"
@@ -9008,7 +9025,7 @@ tmt_low_coverage_display <- function(one_arm_df, result_df) {
                     check.names = FALSE, stringsAsFactors = FALSE)
   out[[paste0(.test, " (test): channels observed")]]      <- paste0(one_arm_df$n_valid_test, "/", one_arm_df$n_test)
   out[[paste0(.ref, " (reference): channels observed")]]  <- paste0(one_arm_df$n_valid_ref, "/", one_arm_df$n_ref)
-  out[["Adequately covered in (>= 50% of channels)"]]     <- one_arm_df$DetectedIn
+  out[[paste0("Adequately covered in (>= ", round(100 * (min_valid_frac %||% 0.5)), "% of channels)")]] <- one_arm_df$DetectedIn
   out[["In DE table & volcano"]] <- ifelse(est, "Yes (tested)",
                                            paste0("No: no value in ", ifelse(is.na(empty), "one condition", empty),
                                                   " (no estimable contrast, no p-value)"))
@@ -10245,13 +10262,13 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
 # "tmt_bridge", "dia_ptm", "tmt_ptm".
 
 ADVANCED_NORM_LABELS <- c(
-  none     = "None (values as summarized, without OSMSS normalization)",
+  none     = "None (values as summarized, without OSMSS normalization; any normalization done by the search program stays)",
   median   = "Median centering",
   quantile = "Quantile normalization",
   loess    = "Cyclic loess normalization")
 
 ADVANCED_NORM_METHODS <- c(
-  none     = "no normalization (values as summarized, without the OSMSS normalization step)",
+  none     = "no normalization by OSMSS (values as summarized, without the OSMSS normalization step; any normalization applied by the search program was kept)",
   median   = "median centering (each sample shifted so that its median equals the median of all samples)",
   quantile = "quantile normalization (limma::normalizeQuantiles)",
   loess    = "cyclic loess normalization (limma::normalizeCyclicLoess, method \"fast\")")
@@ -12379,13 +12396,18 @@ osmss_log_add <- function(log, rec) {
 # more_files: other file arguments of the same call, as
 # list(<argument> = list(path = ..., role = ...)) (e.g. MaxQuant's evidence.txt).
 osmss_run_read <- function(log = NULL, id, fn, path, role, file_arg = "file_path",
-                           args = list(), more_files = list(), logger = NULL) {
+                           args = list(), more_files = list(), logger = NULL, precomputed = NULL) {
   if (is.null(log)) log <- osmss_log_new()
   f <- get(fn, mode = "function")
   all_files <- c(stats::setNames(list(list(path = path, role = role)), file_arg), more_files)
-  run_args <- c(lapply(all_files, `[[`, "path"), args)
-  if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
-  res <- do.call(f, run_args)
+  # `precomputed`: what fn(...) returns for these files, already built at upload by the
+  # same calls, so the files are not read a second time. The self-test's script
+  # replay reads the files again and fails if it differs.
+  res <- if (!is.null(precomputed)) precomputed else {
+    run_args <- c(lapply(all_files, `[[`, "path"), args)
+    if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+    do.call(f, run_args)
+  }
   file_refs <- list()
   # An argument may hold several files (e.g. one per TMT plex): each is an input.
   for (a in names(all_files)) {
@@ -14616,8 +14638,8 @@ compute_tmt_de <- function(
         .none <- rowSums(!is.na(.pm_all[.gf$Protein, .ann_cols, drop = FALSE])) == 0
         .gf <- data.frame(.gf[1:2], Stage = ifelse(.none, TMT_STAGE_NO_VALUES, "Before DE (missingness filter)"),
                           Reason = ifelse(.none, TMT_REASON_NO_VALUES,
-                                          paste0("Fewer than 50% of channels observed in every condition (best: ", .best,
-                                                 "); at least 50% in one condition required")),
+                                          paste0("Fewer than ", round(100 * min_valid_frac), "% of channels observed in every condition (best: ", .best,
+                                                 "); at least ", round(100 * min_valid_frac), "% in one condition required")),
                           .gf[-(1:2)], check.names = FALSE, stringsAsFactors = FALSE)
       }
       .cd <- tmt_master_cache$coverage_dropped
@@ -16018,7 +16040,13 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
                                  norm_min_complete_n    = 100L,
                                  norm_min_complete_frac = 0.05,
                                  apply_centering        = TRUE,
+                                 min_valid_frac         = 0.5,
                                  logger = message) {
+  # The pre-filter keeps a protein with this share of values in at least one
+  # condition. 50% by default; a lower advanced cutoff (the per-comparison test
+  # filter) lowers it too, so this filter does not undo the person's choice.
+  .pre_frac <- min(0.5, suppressWarnings(as.numeric(min_valid_frac %||% 0.5)), na.rm = TRUE)
+  if (!is.finite(.pre_frac) || .pre_frac <= 0) .pre_frac <- 0.5
   logger(paste0("[DIA] Starting summarization (log2",
                 if (isTRUE(apply_centering)) " + median centering" else
                   "; no median centering: input already cross-run normalized", ")..."))
@@ -16042,12 +16070,12 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
     any(vapply(cond_groups, function(g_samples) {
       s  <- intersect(g_samples, colnames(mat))
       ns <- length(s)
-      ns > 0 && (sum(!is.na(row[s])) / ns) >= 0.5
+      ns > 0 && (sum(!is.na(row[s])) / ns) >= .pre_frac
     }, logical(1)))
   })
   mat <- mat[keep_global, , drop = FALSE]
   logger(paste0("[DIA] Removed ", n_prots_input - nrow(mat),
-                " proteins failing the \u226550% valid-in-\u22651-group filter (",
+                " proteins failing the \u2265", round(100 * .pre_frac), "% valid-in-\u22651-group filter (",
                 n_prots_input, " \u2192 ", nrow(mat), ")."))
 
   # 4. Column-wise median centering
@@ -16178,6 +16206,7 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
                          else "DIA (limma, input cross-run normalized upstream)",
     n_prots_input      = n_prots_input,
     n_prots_processed  = n_prots_processed,
+    prefilter_frac     = .pre_frac,
     software           = "spectronaut",
     normalization      = if (isTRUE(apply_centering)) "median_centering" else "none_upstream_normalized",
     normalization_applied      = isTRUE(apply_centering),
@@ -18151,6 +18180,9 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   sec2pri <- global_parsed$secondary_to_primary %||% character(0)
 
   # ── DDA: MinProb imputation on both matrices before stoichiometric subtraction ──
+  # NOTE (OSMSS 4.0): this DDA branch is not reachable from the interface (the MaxQuant / Perseus DDA PTM
+  # route was removed from the wizard on 2026-10-10, untested). If the route is rebuilt, follow 4.0's default
+  # of no imputation (limma on observed values) and offer this fill only as an advanced option.
   # Applied independently per matrix using the Perseus-style per-column downshifted
   # Gaussian: values drawn from N(mean(col) - 1.8*sd(col), (0.3*sd(col))^2).
   # This handles MNAR missingness characteristic of DDA data.

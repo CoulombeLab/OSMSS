@@ -909,6 +909,7 @@ server_ptm_trends <- function(input, output, session, rv, logger) {
     content = function(file) {
       req(ptrnd$zscore_df)
       save_data <- list(
+        osmss_version = OSMSS_VERSION,
         zscore_df         = ptrnd$zscore_df,
         cluster_means     = ptrnd$cluster_means,
         cluster_info      = ptrnd$cluster_info,
@@ -943,6 +944,9 @@ server_ptm_trends <- function(input, output, session, rv, logger) {
 
     tryCatch({
       loaded <- readRDS(input$ptm_trends_load_rds$datapath)
+      .ver_note <- saved_version_notice(loaded$osmss_version)
+      if (!is.null(.ver_note)) showNotification(sub("saved experiment", "saved analysis file", .ver_note, fixed = TRUE),
+                                                type = "warning", duration = NULL)
       # A saved trends file holds the clusters, not the steps that made them
       ptrnd$script      <- NULL
       ptrnd$script_note <- paste0("These clusters were loaded from a saved trends file (.rds), which holds the ",

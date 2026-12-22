@@ -329,7 +329,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     if (length(parsed_files) > 0 && !is.null(parsed_files[[1]])) rv$pd_raw_path <- file_info$datapath[1]
     # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
     tmt_upl_rv$input_src <- if (length(parsed_files) == n && !any(vapply(parsed_files, is.null, TRUE)))
-      list(format = "pd", paths = file_info$datapath) else NULL
+      list(format = "pd", paths = file_info$datapath, parsed = parsed_files) else NULL
   })
 
   # ── Flat peptide: return to the wizard ──
@@ -1323,7 +1323,13 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         role = if (identical(.src$format, "pd")) "Proteome Discoverer TMT export (.csv)"
                else "TMT peptide table from other software",
         file_arg = "file_paths", args = list(format = .src$format, mappings = .src$mappings),
-        logger = logger), error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL }))
+        logger = logger,
+        # PD files were parsed at upload by the same calls as tmt_read_files(); only their
+        # names differ ("file i" in the record), so that parse is reused, not read again.
+        precomputed = if (identical(.src$format, "pd") && length(.src$parsed) == length(.src$paths))
+          tmt_disambiguate_plex_files(Map(function(p, i) { p$name <- paste0("file ", i); p },
+                                          .src$parsed, seq_along(.src$parsed)), function(...) invisible(NULL))),
+        error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL }))
       if (!is.null(.rd)) { rv$tmt_step_log <- .rd$log; .files <- .rd$result }
     }
     tmt_wiz_task$invoke(

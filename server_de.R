@@ -484,7 +484,7 @@ server_de <- function(input, output, session, rv, logger) {
     n_f_mf <- n_f - n_f_pc - n_f_nv                                              # missingness filter
     .dopt  <- as.integer(rv$tmt_limma_cache$design_option %||% rv$tmt_design_option %||% 1L)
     .pct   <- paste0(round(100 * (rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)), "%")   # advanced setting
-    odf_disp <- tmt_low_coverage_display(odf, de_rv$result_df)
+    odf_disp <- tmt_low_coverage_display(odf, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)
     n_o_yes  <- if (n_o > 0L) sum(startsWith(odf_disp[["In DE table & volcano"]], "Yes")) else 0L
 
     not_tested_ui <- if (n_f == 0L) {
@@ -602,7 +602,7 @@ server_de <- function(input, output, session, rv, logger) {
   )
 
   output$de_tmt_onearm_table <- DT::renderDT({
-    df <- tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df)
+    df <- tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)
     req(!is.null(df), nrow(df) > 0L)
     DT::datatable(
       df,
@@ -622,7 +622,7 @@ server_de <- function(input, output, session, rv, logger) {
       # The reactive value persists across a switch to a non-TMT data source,
       # and this handler is reachable independently of the tab's visibility.
       df <- if (identical(de_rv$analysis_mode, "tmt"))
-              tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df) else NULL
+              tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5) else NULL
       utils::write.csv(if (is.null(df)) data.frame() else df,
                        file, row.names = FALSE)
     }

@@ -270,14 +270,23 @@ scriptUI <- function(id) {
 scriptServer <- function(id, log_fn, target_fn, note_fn = function() NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
+    # What this tab's script depends on: the target step, the steps it came from
+    # and the input files. Other steps added to the same record (another page's
+    # analysis) do not rebuild it (bindCache), and a burst of steps is waited out (0.5 s).
+    script_key <- debounce(reactive({
+      nt <- note_fn(); tg <- target_fn()
+      if (!is.null(nt) || is.null(tg) || !nzchar(tg)) return(list(note = nt, target = tg))
+      lg <- log_fn()
+      list(target = tg, chain = .osmss_hash(list(tryCatch(osmss_log_chain(lg, tg), error = function(e) NULL), lg$files)))
+    }), 500)
     script <- reactive({
-      nt <- note_fn()
-      if (!is.null(nt)) return(list(error = nt))
-      tg <- target_fn()
+      k <- script_key()
+      if (!is.null(k$note)) return(list(error = k$note))
+      tg <- k$target
       if (is.null(tg) || !nzchar(tg)) return(list(error = "Run the analysis to see its script."))
-      tryCatch(osmss_script(log_fn(), tg),
+      tryCatch(osmss_script(isolate(log_fn()), tg),
                error = function(e) list(error = paste0("The script could not be written: ", conditionMessage(e))))
-    })
+    }) |> bindCache(script_key(), cache = "session")   # same steps -> the script already written
     pre_style <- "max-height: 420px; overflow: auto; font-size: 0.78em; background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 6px; padding: 10px; white-space: pre;"
     output$body <- renderUI({
       s <- script()

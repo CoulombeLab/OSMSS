@@ -84,6 +84,12 @@ server <- function(input, output, session) {
 
   osmss_file_log("Session started", level = "INFO", module = "Server",
                  session_id = .sid)
+  .old_pk <- osmss_old_packages()
+  if (length(.old_pk) > 0) showNotification(
+    paste0("This R has an older ", paste(.old_pk, collapse = ", "), " than OSMSS 4.0 needs (limma ",
+           OSMSS_MIN_VERSIONS[["limma"]], " or newer). Results can differ slightly from the published benchmarks. ",
+           "Run the OSMSS installer again to update it."),
+    type = "warning", duration = NULL)
   message(paste0("[", format(Sys.time(), "%H:%M:%S"), "] DEBUG: Server Session Started (OSMSS) [", .sid, "]"))
 
   # ===========================================================================
@@ -399,6 +405,8 @@ server <- function(input, output, session) {
           }
         }
       }
+      # Version of a reopened saved experiment (methods text); a new upload clears it
+      rv$provenance$loaded_summary_version <- NULL
       for (fn in reset_hooks) fn()
     }
   })

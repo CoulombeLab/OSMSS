@@ -836,7 +836,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
             cond_groups      = rv$dia_cond_groups,
             subject_pairing  = subj_pairing,
             factorial_design = fac_design,
-            apply_centering  = apply_centering),
+            apply_centering  = apply_centering,
+            min_valid_frac   = advanced_from_store(dia_adv$get(), "dia")$min_valid_frac %||% 0.5),
           from = list(parsed_data = osmss_ref("read")),
           logger = logger),
         error = function(e) list(error = conditionMessage(e))
@@ -869,6 +870,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     log_ok      <- .dia_log_ok()
     rv$provenance$dia_global <- list(
       input_file           = rv$dia_filename,
+      prefilter_frac       = result$prefilter_frac %||% 0.5,
       software             = if (is_diann) "DIA-NN" else "Spectronaut",
       software_version     = if (log_ok) rv$dia_diann_log$version else NA_character_,
       protein_q_experiment = if (log_ok) rv$dia_diann_log$protein_q_experiment %||% NA_real_ else NA_real_,

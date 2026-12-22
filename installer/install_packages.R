@@ -16,6 +16,10 @@ pkgs <- c("shiny", "shinyjs", "bslib", "DT", "plotly", "sortable", "htmltools", 
           "bio3d", "NGLVieweR", "msigdbr", "rstudioapi", "limma", "proDA", "QFeatures", "MsCoreUtils",
           "SummarizedExperiment", "S4Vectors", "impute", "PhosR", "Biostrings", "msa", "drawProteins",
           "clusterProfiler")
+# Lowest versions OSMSS accepts. An older installed copy is treated as missing and updated (only that
+# package). limma 3.62.0 brought the empirical Bayes estimate OSMSS 4.0 was benchmarked with (it differs
+# from older limma when proteins have different numbers of values, as without imputation).
+min_versions <- c(limma = "3.62.0")
 # Packages from other repositories, as name = repository URL (none needed at present;
 # msigdbr downloads the MSigDB gene sets itself, so msigdbdf is not required).
 extra <- character(0)
@@ -33,7 +37,12 @@ say("R ", as.character(getRversion()), " | installing into: ", lib)
 
 options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = max(600, getOption("timeout")),
         Ncpus = max(1L, parallel::detectCores(logical = FALSE) - 1L, na.rm = TRUE))   # parallel source builds (Linux)
-is_installed <- function(p) nzchar(system.file(package = p))
+is_installed <- function(p) {
+  if (!nzchar(system.file(package = p))) return(FALSE)
+  if (!p %in% names(min_versions)) return(TRUE)
+  v <- tryCatch(utils::packageVersion(p), error = function(e) NULL)
+  !is.null(v) && v >= min_versions[[p]]
+}
 
 all_pkgs <- c(pkgs, names(extra))
 pre      <- all_pkgs[vapply(all_pkgs, is_installed, logical(1))]

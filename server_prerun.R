@@ -292,6 +292,9 @@ server_prerun <- function(input, output, session, rv, logger) {
     # Wipe all analytical state back to factory defaults using our snapshot manager.
     # This prevents old dataset settings (like Bait proteins) from bleeding over!
     rv$reset_experiment_state()
+    # The methods text says which version made the reopened summary when it is older than this one
+    rv$provenance$loaded_summary_version <- if (is.null(saved_version_notice(bundle$osmss_version))) NULL
+                                            else (bundle$osmss_version %||% "before 4.0")
 
     .ver_note <- saved_version_notice(bundle$osmss_version)
     if (!is.null(.ver_note)) {

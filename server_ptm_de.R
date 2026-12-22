@@ -1589,6 +1589,7 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     content = function(file) {
       req(ptm_rv$de_result)
       save_data <- list(
+        osmss_version = OSMSS_VERSION,
         de_result = ptm_rv$de_result,
         de_result_adjusted   = ptm_rv$de_result_adjusted,
         de_result_unadjusted = ptm_rv$de_result_unadjusted,
@@ -1722,6 +1723,9 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     req(input$ptm_load_rds)
     tryCatch({
       loaded <- readRDS(input$ptm_load_rds$datapath)
+      .ver_note <- saved_version_notice(loaded$osmss_version)
+      if (!is.null(.ver_note)) showNotification(sub("saved experiment", "saved analysis file", .ver_note, fixed = TRUE),
+                                                type = "warning", duration = NULL)
       # A loaded analysis file holds tables only, not the steps that made them
       ptm_rv$script_target <- NULL
       ptm_rv$script_note   <- paste0("This analysis was loaded from a saved analysis file (.rds), which ",
