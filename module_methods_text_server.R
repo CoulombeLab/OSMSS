@@ -1919,6 +1919,9 @@ identifiers."))
       # fabricated cells no longer enter the model that estimates the batch
       # coefficients. The position is recorded in provenance so old and new
       # runs can be told apart.
+      if (isTRUE(hm$batch_not_separable))
+        sentences <- c(sentences, paste0("Batch could not be separated from condition (each batch contained ",
+          "samples of a single condition), so no batch correction was applied to the heatmap."))
       .hm_pbn <- suppressWarnings(as.integer(hm$prebatch_n_imputed %||% NA))
       .hm_pbp <- hm$prebatch_imputation_position %||% NA_character_
       if (!is.na(.hm_pbn) && .hm_pbn > 0) {
@@ -4864,10 +4867,13 @@ hierarchical clustering distance only."))
       # to get it (osmss_citation_sentence(), global.R); the closing sentence then
       # names only R.
       .cite_first <- osmss_citation_sentence(prov$env$osmss_version %||% OSMSS_VERSION)
-      if (!is.null(prov$loaded_summary_version))
+      .lsv <- prov$loaded_summary_version
+      .lsv_here <- is.list(.lsv) && (if (identical(.lsv$kind, "ptm")) grepl("ptm", sec)
+                                     else !grepl("ptm", sec) && !sec %in% c("rank_fc", "trends"))
+      if (.lsv_here)
         .cite_first <- paste0(.cite_first, " The summarized data were reopened from an experiment saved with ",
-                              if (identical(prov$loaded_summary_version, "before 4.0")) "an OSMSS version before 4.0"
-                              else paste0("OSMSS ", prov$loaded_summary_version),
+                              if (identical(.lsv$version, "before 4.0")) "an OSMSS version before 4.0"
+                              else paste0("OSMSS ", .lsv$version),
                               "; the upload and summarization steps below were run by that version.")
 
       # For DE: prepend global context sentence

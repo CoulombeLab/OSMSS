@@ -293,8 +293,12 @@ server_prerun <- function(input, output, session, rv, logger) {
     # This prevents old dataset settings (like Bait proteins) from bleeding over!
     rv$reset_experiment_state()
     # The methods text says which version made the reopened summary when it is older than this one
+    # list(version, kind): kind "ptm" for phospho summaries (cleared when new phospho data are summarized),
+    # "protein" otherwise (cleared by reset_experiment_state() on a new protein upload)
+    .bv <- as.character(bundle$osmss_version %||% "")[1]
     rv$provenance$loaded_summary_version <- if (is.null(saved_version_notice(bundle$osmss_version))) NULL
-                                            else (bundle$osmss_version %||% "before 4.0")
+      else list(version = if (is.na(.bv) || !nzchar(.bv)) "before 4.0" else .bv,
+                kind = if (identical(bundle$type, "ptm_summarization")) "ptm" else "protein")
 
     .ver_note <- saved_version_notice(bundle$osmss_version)
     if (!is.null(.ver_note)) {

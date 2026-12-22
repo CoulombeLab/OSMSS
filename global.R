@@ -37,6 +37,15 @@ osmss_citation_sentence <- function(version = OSMSS_VERSION) {
 # Notice for a saved experiment made before OSMSS 4.0 (no osmss_version, or an
 # older one): 4.0 changed default analyses, so its results may differ from what
 # the current version gives for the same data. NULL when no notice is needed.
+# Version written into a saved experiment: a summary reopened from an older save keeps that save's version
+# (NA when it had none), so the notice and the methods text still say which version made the summary.
+osmss_save_version <- function(prov, kind = "protein") {
+  l <- tryCatch(prov$loaded_summary_version, error = function(e) NULL)
+  if (is.list(l) && identical(l$kind, kind))
+    return(if (identical(l$version, "before 4.0")) NA_character_ else l$version)
+  OSMSS_VERSION
+}
+
 saved_version_notice <- function(bundle_version) {
   v <- as.character(bundle_version %||% "")[1]
   older <- !nzchar(v) || is.na(v) ||
@@ -4400,7 +4409,16 @@ heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_
     for (bl in names(bg_remapped)) {
       batch_vec[cn_mat %in% bg_remapped[[bl]]] <- bl
     }
-    if (!any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2) {
+    # Batch that cannot be separated from condition (every batch inside one condition): nothing can be
+    # corrected without removing the condition difference, so no correction is applied and the methods say so.
+    .hm_cond_chk <- factor(matched_conds)
+    batch_not_separable <- !any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2 && nlevels(.hm_cond_chk) >= 2 && {
+      .X0 <- model.matrix(~ .hm_cond_chk)   # batch adds no column the conditions do not already span
+      qr(cbind(.X0, model.matrix(~ factor(batch_vec))[, -1, drop = FALSE]))$rank == qr(.X0)$rank
+    }
+    if (batch_not_separable)
+      logger("HM [Cache]: batch cannot be separated from condition (each batch lies within one condition); no batch correction applied")
+    if (!batch_not_separable && !any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2) {
       # Batch correction runs on REAL VALUES ONLY. limma fits each row from
       # its available observations, so no fill is needed beforehand, and
       # filling first was circular: a per-sample median is close to the very
@@ -4429,9 +4447,8 @@ heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_
       )
       batch_applied <- TRUE
       if (.n_partial_na_rows > 0L)
-        logger(paste0("HM [Cache]: ", .n_partial_na_rows, " protein(s) had ",
-                      "too few observations to estimate a batch coefficient ",
-                      "and are displayed UNCORRECTED"))
+        logger(paste0("HM [Cache]: ", .n_partial_na_rows, " protein(s) lacked a whole condition or batch; ",
+                      "limma corrected them with the batch coefficients it could estimate (none estimable: shown uncorrected)"))
       logger(paste0("HM [Cache]: removeBatchEffect applied (",
                     length(unique(batch_vec)), " batches)"))
       # Fill with the PER-SAMPLE (column) median, now AFTER correction, so
@@ -4480,6 +4497,7 @@ heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_
     n_proteins       = nrow(mat_raw), n_samples = ncol(mat_raw),
     condition_names  = names(cond_groups),
     batch_corrected  = batch_applied,
+    batch_not_separable = isTRUE(batch_not_separable),
     missing_mode     = missing_mode,
     n_omitted        = n_omitted_mv,
     lod_n_imputed    = n_lod_imputed,
@@ -17226,8 +17244,13 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
                                #                              cancel in the subtraction up to a constant
                                ptm_input_normalized    = FALSE,
                                global_input_normalized = FALSE,
+                               # Share of a condition's samples a site needs in at least one condition
+                               # (OSMSS 4.0): 0.5 = the default rule; an advanced cutoff below 50% lowers it
+                               # so the test's own cutoff is not undone here (a higher one applies at DE).
+                               min_valid_frac  = 0.5,
                                logger          = message) {
   site_summarization <- match.arg(site_summarization)
+  .pre_frac <- min(0.5, as.numeric(min_valid_frac %||% 0.5), na.rm = TRUE)
 
   logger(paste0("[DIA PTM] Starting summarization (prob_threshold=", prob_threshold, "%)..."))
 
@@ -17640,7 +17663,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     intersect(cond_groups[[cond]], matched_samples))
   names(.cond_sample_sets) <- .cond_names
   min_valid_per_cond_effective <- vapply(.cond_sample_sets, function(samps)
-    max(.min_valid, as.integer(ceiling(0.5 * length(samps)))), integer(1))
+    max(.min_valid, as.integer(ceiling(.pre_frac * length(samps)))), integer(1))
   names(min_valid_per_cond_effective) <- .cond_names
   .cond_valid <- vapply(.cond_names, function(cond) {
     samps <- .cond_sample_sets[[cond]]

@@ -272,13 +272,14 @@ scriptServer <- function(id, log_fn, target_fn, note_fn = function() NULL) {
     ns <- session$ns
     # What this tab's script depends on: the target step, the steps it came from
     # and the input files. Other steps added to the same record (another page's
-    # analysis) do not rebuild it (bindCache), and a burst of steps is waited out (0.5 s).
-    script_key <- debounce(reactive({
+    # analysis) do not rebuild it (bindCache). It stays lazy: nothing is computed until the tab is shown
+    # (a debounce() here would evaluate hidden tabs and their pages' steps).
+    script_key <- reactive({
       nt <- note_fn(); tg <- target_fn()
       if (!is.null(nt) || is.null(tg) || !nzchar(tg)) return(list(note = nt, target = tg))
       lg <- log_fn()
       list(target = tg, chain = .osmss_hash(list(tryCatch(osmss_log_chain(lg, tg), error = function(e) NULL), lg$files)))
-    }), 500)
+    })
     script <- reactive({
       k <- script_key()
       if (!is.null(k$note)) return(list(error = k$note))

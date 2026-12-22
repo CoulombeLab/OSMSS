@@ -1202,6 +1202,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       args = list(cache = .base, covariates = if (!is.null(.ck)) tmt_ptm_cov$get() else NULL),
       from = list(cache = osmss_ref("advanced")))
     rv$dia_ptm_master_cache <- cache
+    # New phospho data: a reopened phospho experiment's version note no longer applies
+    if (identical(rv$provenance$loaded_summary_version$kind, "ptm")) rv$provenance$loaded_summary_version <- NULL
     if (length(cache$covariates))
       logger(paste0("[TMT PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
 
@@ -1410,11 +1412,11 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
       # OSMSS 4.0: every saved experiment records the version that made it
-      bundle$osmss_version <- OSMSS_VERSION
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "ptm")
       bundle$step_log      <- rv$dia_ptm_step_log   # OSMSS 4.0 (A8): the steps, for the Script tab
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
-      preview$osmss_version <- OSMSS_VERSION
+      preview$osmss_version <- osmss_save_version(rv$provenance, "ptm")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

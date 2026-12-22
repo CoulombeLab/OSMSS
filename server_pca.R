@@ -45,7 +45,7 @@ server_pca <- function(input, output, session, rv, logger) {
         saveRDS(list(type = "lf_summarization_empty", error = "No cache"), file)
         return()
       }
-      saveRDS(list(type = "lf_summarization", version = 1L, osmss_version = OSMSS_VERSION,
+      saveRDS(list(type = "lf_summarization", version = 1L, osmss_version = osmss_save_version(rv$provenance, "protein"),
                    cache = cache, meta = rv$lf_master_cache_meta), file)
       logger("PCA: Summarization exported")
     }

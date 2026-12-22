@@ -702,10 +702,10 @@ server_de <- function(input, output, session, rv, logger) {
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
       # OSMSS 4.0: every saved experiment records the version that made it
-      bundle$osmss_version <- OSMSS_VERSION
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
-      preview$osmss_version <- OSMSS_VERSION
+      preview$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
