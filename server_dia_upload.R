@@ -1063,7 +1063,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     if (isTRUE(input$dia_wiz_batch_enabled)) {
       n_batches   <- as.integer(input$dia_wiz_batch_n %||% 2L)
       bat_choices <- paste0("Batch ", seq_len(n_batches))
-      samples     <- unlist(rv$dia_cond_groups)
+      samples     <- unname(unlist(rv$dia_cond_groups))   # names, not "Control1"-style list names (4.0 fix)
       bat_assign  <- vapply(samples, function(sn)
         input[[paste0("dia_wiz_batch_sel_", make.names(sn))]] %||% bat_choices[1],
         character(1))
@@ -1163,7 +1163,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       rv$dia_cond_groups       <- bundle$cond_groups
       rv$dia_subject_pairing   <- bundle$subject_pairing
       rv$dia_factorial_design  <- bundle$factorial_design
-      rv$dia_batch_groups      <- bundle$batch_groups
+      # Saves before 4.0 stored batch members as list names ("Control1") instead of
+      # sample names, which left batch out of the model: map them back.
+      rv$dia_batch_groups      <- dia_repair_batch_groups(bundle$batch_groups, bundle$cond_groups)
       rv$dia_batch_corrected   <- bundle$batch_corrected
       rv$dia_batch_for_model   <- bundle$batch_for_model
       rv$dia_sample_names      <- colnames(bundle$cache$protein_matrix)

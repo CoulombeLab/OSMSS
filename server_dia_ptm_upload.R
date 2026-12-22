@@ -993,10 +993,10 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     .gpath <- if (ptm_only) NULL else rv$dia_ptm_global_path
     if (length(rv$dia_ptm_phospho_path) == 1L && file.exists(rv$dia_ptm_phospho_path) &&
         (ptm_only || (length(.gpath) == 1L && file.exists(.gpath)))) {
-      .rd <- tryCatch(osmss_run_read(id = "read", fn = "ptm_read_inputs", path = rv$dia_ptm_phospho_path,
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "ptm_read_inputs", path = rv$dia_ptm_phospho_path,
         role = "phospho (PTM) report", file_arg = "phospho_path", args = list(software = sw),
         more_files = if (ptm_only) list() else list(global_path = list(path = .gpath, role = "global protein report")),
-        logger = logger), error = function(e) { logger(paste0("[DIA PTM] logged read failed: ", e$message)); NULL })
+        logger = logger), error = function(e) { logger(paste0("[DIA PTM] logged read failed: ", e$message)); NULL }))
       if (!is.null(.rd)) {
         rv$dia_ptm_step_log <- .rd$log
         phospho_raw <- .rd$result$phospho

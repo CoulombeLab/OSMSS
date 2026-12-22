@@ -54,7 +54,8 @@ server_ptm_de <- function(input, output, session, rv, logger) {
   # OSMSS 4.0 (A8): Script tab - R code of what ran, from the step log
   scriptServer("ptm_de_script",
     log_fn    = reactive(rv$dia_ptm_step_log),
-    target_fn = reactive(ptm_rv$script_target))
+    target_fn = reactive(ptm_rv$script_target),
+    note_fn   = reactive(ptm_rv$script_note))
 
   methodsTextServer("ptm_de_methods", provenance = rv$provenance,
                     section = reactive({
@@ -294,6 +295,7 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       args = list(res = res, cache = cache),
       from = list(res = osmss_ref(.de_id), cache = osmss_ref(.from)))
     ptm_rv$script_target <- paste0("tables: ", comparison)
+    ptm_rv$script_note   <- NULL
     ptm_rv$de_result_adjusted   <- .views$adjusted
     ptm_rv$de_result_unadjusted <- .views$unadjusted
     ptm_rv$de_result_protein    <- .views$protein
@@ -1720,6 +1722,11 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     req(input$ptm_load_rds)
     tryCatch({
       loaded <- readRDS(input$ptm_load_rds$datapath)
+      # A loaded analysis file holds tables only, not the steps that made them
+      ptm_rv$script_target <- NULL
+      ptm_rv$script_note   <- paste0("This analysis was loaded from a saved analysis file (.rds), which ",
+        "holds the result tables but not the steps that made them, so OSMSS cannot write its script. ",
+        "Run the comparison again in OSMSS to get the script.")
 
       # Restore all 3 models if available (backward-compatible with old RDS files,
       # whose single de_result was the adjusted table; a PTM-only save has an

@@ -5552,7 +5552,16 @@ lf_finish_summary <- function(summary, covariates = NULL, advanced = NULL,
 # Gene names looked up at UniProt for a summary without them (asks UniProt
 # over the internet, as the app did).
 lf_lookup_gene_names <- function(cache, logger = message) {
-  cache$acc_to_gene <- lookup_gene_names_uniprot(names(cache$acc_to_gene), logger = logger)
+  a2g <- lookup_gene_names_uniprot(names(cache$acc_to_gene), logger = logger)
+  if (is.null(a2g)) return(list(error = "UniProt returned no gene names."))
+  cache$acc_to_gene <- a2g
+  # the protein-level table carries the gene names too (used by later pages)
+  pld <- cache$processed$ProteinLevelData
+  if (!is.null(pld)) {
+    pld$Gene <- a2g[pld$Protein]
+    pld$Gene[is.na(pld$Gene)] <- pld$Protein[is.na(pld$Gene)]
+    cache$processed$ProteinLevelData <- pld
+  }
   cache
 }
 
@@ -5574,15 +5583,24 @@ lf_build_matrix_logged <- function(rv, cond_groups, logger = message) {
     rv$lf_step_log <- NULL
     return(build_proda_protein_matrix(rv, cond_groups, shared_peptides = sp, logger = logger))
   }
-  tryCatch({
-    rd <- osmss_run_read(id = "read", fn = "lf_read_input", path = path,
+  rd <- tryCatch(osmss_run_read(id = "read", fn = "lf_read_input", path = path,
       role = switch(prog, pd = "Proteome Discoverer proteins with nested peptides (.csv)",
                     fragpipe = "FragPipe combined protein table (.tsv)",
                     maxquant = "MaxQuant protein groups table (.txt)"),
       args = list(program = prog),
       more_files = if (identical(prog, "maxquant"))
         list(evidence_path = list(path = ev, role = "MaxQuant evidence table (.txt)")) else list(),
-      logger = logger)
+      logger = logger), error = function(e) {
+        logger(paste0("[Step log] the input file could not be read again (", conditionMessage(e),
+                      "): summarizing from the session's data, without a script."))
+        NULL })
+  # Without a re-read, the summary is built from the data read at upload, as
+  # before 4.0 (no step log, so no script).
+  if (is.null(rd)) {
+    rv$lf_step_log <- NULL
+    return(build_proda_protein_matrix(rv, cond_groups, shared_peptides = sp, logger = logger))
+  }
+  tryCatch({
     rv$lf_step_log <- rd$log
     inp <- osmss_step(rv, "lf_step_log", "wizard choices", "lf_input_choices",
       args = list(input = rd$result, data_types = rv$wizard_data_types, has_gn = rv$pd_has_gn,
@@ -9181,11 +9199,9 @@ osmss_progress <- function(detail, value = NA_real_) {
 # A step is list(id, fn, args, from, result_hash, time). `from` maps argument
 # names to osmss_ref(step id, path within that step's result).
 
-OSMSS_LOG_PACKAGES <- c("limma", "proDA", "statmod", "imputeLCMD", "vsn",
-                        "preprocessCore", "fgsea", "msigdbr", "data.table")
-
 osmss_log_new <- function() {
-  pk <- OSMSS_LOG_PACKAGES[vapply(OSMSS_LOG_PACKAGES, requireNamespace, logical(1), quietly = TRUE)]
+  # every package loaded in this session (the script lists the ones it uses)
+  pk <- sort(setdiff(loadedNamespaces(), c("base", "stats", "utils", "methods", "graphics", "grDevices", "datasets")))
   list(osmss_version = OSMSS_VERSION, created = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
        session = list(R = paste(R.version$major, R.version$minor, sep = "."),
                       packages = vapply(pk, function(p) as.character(utils::packageVersion(p)), "")),
@@ -9217,6 +9233,13 @@ osmss_file_fingerprint <- function(path, role) {
 }
 .osmss_hash <- function(x) tryCatch(rlang::hash(.osmss_hash_strip(x)), error = function(e) NA_character_)
 
+# Copies a page keeps of a long computation so it is not redone (the phospho
+# k-NN imputation): not part of the data a step passes on.
+.OSMSS_MEMO_FIELDS <- c("ptm_abs_matrix_imputed", "global_matrix_imputed", "impute_stats", "ptm_impute_cap")
+.osmss_strip_memo <- function(x) {
+  if (is.list(x) && !is.data.frame(x) && !is.null(names(x))) x[setdiff(names(x), .OSMSS_MEMO_FIELDS)] else x
+}
+
 # Steps that depend on `id`, directly or through other steps.
 .osmss_log_dependents <- function(steps, id) {
   out <- character(0); frontier <- id
@@ -9241,6 +9264,8 @@ osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = N
   f <- get(fn, mode = "function")
   run_args <- args
   if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+  if (!is.null(logger) && "logger_fn" %in% names(formals(f)) && is.null(run_args$logger_fn))
+    run_args$logger_fn <- logger
   res <- do.call(f, run_args)
   # A step that failed (returned an error instead of a result) is not recorded,
   # and nothing is recorded without a log: a log starts with reading a file.
@@ -9249,6 +9274,23 @@ osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = N
   rec <- list(id = id, fn = fn, args = args[setdiff(names(args), names(from))],
               from = from, result_hash = .osmss_hash(res),
               time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  # Check each link: the value passed must be the recorded result of the step
+  # it is said to come from (whole results only; memo copies kept for speed are
+  # left out). A mismatch is kept in the log and shown in the script.
+  .lg  <- shiny::isolate(rv[[key]])
+  .sid <- vapply(.lg$steps, `[[`, "", "id")
+  bad <- character(0)
+  for (nm in names(from)) {
+    r <- from[[nm]]
+    if (length(r$path) || !(r$step %in% .sid) || is.null(args[[nm]])) next
+    if (!identical(.osmss_hash(.osmss_strip_memo(args[[nm]])), .lg$steps[[match(r$step, .sid)]]$result_hash))
+      bad <- c(bad, paste0(nm, " (from ", r$step, ")"))
+  }
+  if (length(bad)) {
+    rec$link_mismatch <- bad
+    if (!is.null(logger)) logger(paste0("[Step log] ", id, ": ", paste(bad, collapse = ", "),
+                                        " differs from the recorded step result."))
+  }
   big <- names(rec$args)[vapply(rec$args, function(a) utils::object.size(a) > 2e5, logical(1))]
   if (length(big) && !is.null(logger))
     logger(paste0("[Step log] ", id, ": argument(s) ", paste(big, collapse = ", "),
@@ -9348,6 +9390,15 @@ osmss_replay <- function(log, files, upto = NULL, check = TRUE, logger = functio
   }
   attr(res, "same_as_recorded") <- same
   res
+}
+
+# DIA batch groups saved before 4.0 hold names like "Control1" (unlist() names of
+# the condition groups) instead of the sample names; map them back.
+dia_repair_batch_groups <- function(batch_groups, cond_groups) {
+  if (is.null(batch_groups) || is.null(cond_groups)) return(batch_groups)
+  smp <- unlist(cond_groups)
+  if (all(unlist(batch_groups) %in% smp)) return(batch_groups)
+  lapply(batch_groups, function(m) { v <- unname(smp[m]); ifelse(is.na(v), m, v) })
 }
 
 # Small helper steps for what the app used to do inline, so they can be logged.

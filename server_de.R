@@ -1754,6 +1754,7 @@ observeEvent(input$prerun_bait_confirm, {
     has_peptides <- length(pep_hdr_idx) > 0
 
     if (!has_peptides) {
+      flag <- rv$lf_rep_quality_flag %||% rv$lf_master_cache_meta$rep_quality_flag
       showModal(modalDialog(
         title = tags$span(icon("triangle-exclamation"), " Peptide Data Required"),
         tagList(
@@ -1790,6 +1791,7 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
+    .bz_ok <- FALSE
     withProgress(message = "DE Analysis \u2014 Peptide-Level Background Z-Test...", value = 0, {
       incProgress(0.10, detail = "Selecting group columns...")
 
@@ -1805,6 +1807,7 @@ observeEvent(input$prerun_bait_confirm, {
         showNotification(bz$error, type = "error", duration = 12)
         return()
       }
+      .bz_ok <- TRUE
       result_df <- bz$result_df; plot_df <- bz$plot_data; bg_sd <- bz$background_sd
       valid_pep <- rep(TRUE, bz$n_peptides_used)   # count, for the provenance below
       de_rv$script_target <- .de_id; de_rv$script_note <- NULL
@@ -1864,6 +1867,8 @@ observeEvent(input$prerun_bait_confirm, {
       )
     })
 
+    # return() above only leaves withProgress: no completion message after a failure
+    if (!.bz_ok) return()
     n_sig <- sum(!is.na(de_rv$result_df$AdjPvalue) & de_rv$result_df$AdjPvalue < 0.05,
                  na.rm = TRUE)
     batch_note <- if (!is.null(rv$lf_batch_groups) && length(rv$lf_batch_groups) > 0)
@@ -1926,7 +1931,8 @@ observeEvent(input$prerun_bait_confirm, {
                     apply_normalization = lf_apply_normalization_effective(rv)),
         from = if ("protein matrix" %in% .ids) list(protein_matrix = osmss_ref("protein matrix", "protein_matrix"),
                                                     design_df      = osmss_ref("protein matrix", "design_df"),
-                                                    acc_to_gene    = osmss_ref("protein matrix", "acc_to_gene")) else list())
+                                                    acc_to_gene    = osmss_ref("protein matrix", "acc_to_gene")) else list(),
+        logger = logger)
       incProgress(0.9, detail = "Done!")
     })
 

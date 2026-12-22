@@ -178,7 +178,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$phospho_statuses[[i]] <- list(error = r$error)
       } else {
         ptm_upl_rv$phospho_files[[i]]    <- r$struct
-        ptm_upl_rv$phospho_raw[[i]]      <- NULL   # clear raw after successful parse
+        ptm_upl_rv$phospho_raw[i]      <- list(NULL)   # clear raw after successful parse
         ptm_upl_rv$phospho_statuses[[i]] <- list(
           n_peptides = r$n_peptides,
           n_channels = r$n_channels
@@ -192,7 +192,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$global_statuses[[i]] <- list(error = r$error)
       } else {
         ptm_upl_rv$global_files[[i]]    <- r$struct
-        ptm_upl_rv$global_raw[[i]]      <- NULL   # clear raw after successful parse
+        ptm_upl_rv$global_raw[i]      <- list(NULL)   # clear raw after successful parse
         ptm_upl_rv$global_statuses[[i]] <- list(
           n_proteins = r$n_proteins,
           n_channels = r$n_channels
@@ -441,7 +441,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$phospho_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
         ptm_upl_rv$phospho_paths[[pi]]    <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
         ptm_upl_rv$phospho_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
-        ptm_upl_rv$phospho_files[[pi]]    <- NULL   # clear any previous parse result
+        ptm_upl_rv$phospho_files[pi]    <- list(NULL)   # clear any previous parse result
       }, ignoreInit = TRUE)
 
       observeEvent(input[[paste0("tmt_ptm_glob_", pi)]], {
@@ -450,7 +450,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$global_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
         ptm_upl_rv$global_paths[[pi]]    <- f$datapath    # OSMSS 4.0 (A8)
         ptm_upl_rv$global_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
-        ptm_upl_rv$global_files[[pi]]    <- NULL   # clear any previous parse result
+        ptm_upl_rv$global_files[pi]    <- list(NULL)   # clear any previous parse result
       }, ignoreInit = TRUE)
     })
   }
@@ -1099,10 +1099,10 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     .pp <- unlist(lapply(.ok_p, function(i) ptm_upl_rv$phospho_paths[i][[1]]))
     .gp <- unlist(lapply(.ok_g, function(i) ptm_upl_rv$global_paths[i][[1]]))
     if (length(.pp) == length(.ok_p) && length(.gp) == length(.ok_g) && all(file.exists(c(.pp, .gp)))) {
-      .rd <- tryCatch(osmss_run_read(id = "read", fn = "tmt_ptm_read_files", path = .pp,
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "tmt_ptm_read_files", path = .pp,
         role = "Proteome Discoverer phospho-enriched TMT export (.csv)", file_arg = "phospho_paths",
         more_files = list(global_paths = list(path = .gp, role = "Proteome Discoverer global TMT export (.csv)"))),
-        error = function(e) { logger(paste0("[TMT PTM Wizard] logged read failed: ", e$message)); NULL })
+        error = function(e) { logger(paste0("[TMT PTM Wizard] logged read failed: ", e$message)); NULL }))
       if (!is.null(.rd)) {
         rv$dia_ptm_step_log <- .rd$log
         phospho_files <- .rd$result$phospho

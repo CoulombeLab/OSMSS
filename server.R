@@ -891,8 +891,11 @@ server <- function(input, output, session) {
   # Both fileInputs (de_csv_file, pca_csv_file, etc.) trigger the same parse
   # ===========================================================================
 
-  parse_pd_csv <- function(file_info) {
+  parse_pd_csv <- function(file_info, from_wizard = FALSE) {
     csv_path <- file_info$datapath
+    # Another page (Rank Fold Change, Trends) replaces the session's PD data: the
+    # label-free summary must then not re-read the wizard's earlier file.
+    if (!isTRUE(from_wizard)) rv$lf_input_path <- NULL
     orig_name <- file_info$name
     if (!file.exists(csv_path)) {
       showNotification("Uploaded file could not be read.", type = "error")
@@ -1739,7 +1742,7 @@ server <- function(input, output, session) {
       rv$lf_input_mode         <- "peptide"
       rv$lf_input_format       <- "pd_nested"
       rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
-      ok <- tryCatch({ parse_pd_csv(f); TRUE }, error = function(e) {
+      ok <- tryCatch({ parse_pd_csv(f, from_wizard = TRUE); TRUE }, error = function(e) {
         logger(paste0("!!! LF Wizard: PD CSV parse failed: ", e$message))
         FALSE
       })
@@ -1833,9 +1836,12 @@ server <- function(input, output, session) {
     tryCatch({
       stable <- file.path(tempdir(), paste0("wiz_mq_evidence_", substr(session$token, 1, 8), "_",
                                             basename(f$name)))
-      file.copy(f$datapath, stable, overwrite = TRUE)
+      # Checked from the upload itself; copied to the stable path only once it
+      # passes, so a refused second evidence.txt cannot replace the accepted one
+      # (the summary reads it again at Summarize).
+      cand <- f$datapath
       # data.table::fread preserves original column names (spaces, etc.); normalise to R dot-notation
-      hdrs_orig <- colnames(data.table::fread(stable, nrows = 0, data.table = FALSE))
+      hdrs_orig <- colnames(data.table::fread(cand, nrows = 0, data.table = FALSE))
       hdrs      <- make.names(hdrs_orig, unique = TRUE)
       required  <- c("Raw.file", "Sequence", "Proteins", "Intensity")
       missing   <- required[!required %in% hdrs]
@@ -1845,13 +1851,13 @@ server <- function(input, output, session) {
         return()
       }
       raw_col_idx <- which(hdrs == "Raw.file")
-      raw_dt      <- data.table::fread(stable, select = raw_col_idx, data.table = FALSE)
+      raw_dt      <- data.table::fread(cand, select = raw_col_idx, data.table = FALSE)
       raw_files   <- unique(as.character(raw_dt[[1]]))
       # Raw.file -> Experiment mapping (used by Route MQ for quantity column names)
       raw_to_exp <- NULL
       if ("Experiment" %in% hdrs) {
         exp_col_idx <- which(hdrs == "Experiment")
-        exp_dt <- data.table::fread(stable, select = c(raw_col_idx, exp_col_idx),
+        exp_dt <- data.table::fread(cand, select = c(raw_col_idx, exp_col_idx),
                                     data.table = FALSE)
         raw_exp_pairs <- unique(exp_dt)
         raw_to_exp <- setNames(as.character(raw_exp_pairs[[2]]),
@@ -1869,6 +1875,7 @@ server <- function(input, output, session) {
                        "from the same MaxQuant search."))
         return()
       }
+      file.copy(cand, stable, overwrite = TRUE)
       rv$mq_evidence_path         <- stable
       rv$mq_evidence_filename     <- f$name
       rv$mq_raw_files             <- raw_files
@@ -3212,27 +3219,20 @@ server <- function(input, output, session) {
         NULL
       }
     )
+    removeNotification("uniprot_lookup_progress")
+    if (is.null(new_cache) || !is.null(new_cache$error)) {
+      if (!is.null(new_cache$error)) showNotification(paste0("UniProt lookup failed: ", new_cache$error),
+                                                      type = "error", duration = 10)
+      return()
+    }
     new_a2g <- new_cache$acc_to_gene
 
-    removeNotification("uniprot_lookup_progress")
-
-    if (is.null(new_a2g)) return()
-
-    # Update acc_to_gene in master cache
-    rv$lf_master_cache$acc_to_gene <- new_a2g
+    # The step also wrote the gene names into the protein-level table
+    rv$lf_master_cache <- new_cache
 
     # Also update in master_cache_meta if stored there
     if (!is.null(rv$lf_master_cache_meta$acc_to_gene))
       rv$lf_master_cache_meta$acc_to_gene <- new_a2g
-
-    # Update ProteinLevelData gene annotations if present (for downstream modules)
-    if (!is.null(cache$processed$ProteinLevelData)) {
-      # Some modules use a "Gene" column if present
-      pld <- rv$lf_master_cache$processed$ProteinLevelData
-      pld$Gene <- new_a2g[pld$Protein]
-      pld$Gene[is.na(pld$Gene)] <- pld$Protein[is.na(pld$Gene)]
-      rv$lf_master_cache$processed$ProteinLevelData <- pld
-    }
 
     n_resolved <- sum(new_a2g != names(new_a2g))
     showNotification(

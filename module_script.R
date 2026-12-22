@@ -14,7 +14,7 @@
 # R code for a value: deparse without line noise.
 .script_deparse <- function(x) {
   d <- deparse(x, width.cutoff = 70L,
-               control = c("keepNA", "keepInteger", "niceNames", "showAttributes"))
+               control = c("keepNA", "keepInteger", "niceNames", "showAttributes", "digits17"))
   paste(d, collapse = "\n")
 }
 
@@ -61,7 +61,34 @@ osmss_script_dependencies <- function(names, env = globalenv()) {
       if (length(w) && !(w[1] %in% .SCRIPT_BASE_PKGS)) pkgs <- c(pkgs, w[1])
     }
   }
-  list(objects = found, packages = unique(pkgs))
+  # packages called as pkg::fn
+  for (nm in found) {
+    obj <- get(nm, envir = env, inherits = FALSE)
+    txt <- if (is.function(obj)) paste(deparse(obj), collapse = "\n") else ""
+    m   <- unique(sub("::$", "", regmatches(txt, gregexpr("[A-Za-z][A-Za-z0-9.]*::", txt))[[1]]))
+    pkgs <- c(pkgs, m[vapply(m, function(p) nzchar(system.file(package = p)), logical(1))])
+  }
+  list(objects = found, packages = setdiff(unique(pkgs), .SCRIPT_BASE_PKGS))
+}
+
+# Packages a script needs, with the version the analysis ran with (from the log;
+# else the installed one) and where to get them.
+.script_package_lines <- function(pkgs, recorded) {
+  if (!length(pkgs)) return(character(0))
+  pkgs <- sort(unique(pkgs))
+  ver  <- vapply(pkgs, function(p) recorded[[p]] %||%
+            tryCatch(as.character(utils::packageVersion(p)), error = function(e) NA_character_), "")
+  bioc <- vapply(pkgs, function(p) !is.null(suppressWarnings(utils::packageDescription(p)$biocViews)), logical(1))
+  c("# Packages this analysis used, with their versions (install missing ones with",
+    "# install.packages(\"name\"), or BiocManager::install(\"name\") for Bioconductor ones):",
+    paste0("#   ", pkgs, " ", ver, ifelse(bioc, " (Bioconductor)", " (CRAN)")),
+    paste0(".osmss_packages <- ", .script_deparse(stats::setNames(unname(ver), pkgs))),
+    "for (.p in names(.osmss_packages)) {",
+    "  if (!requireNamespace(.p, quietly = TRUE)) stop(\"Please install the R package \", .p, \" first.\")",
+    "  if (!is.na(.osmss_packages[[.p]]) && as.character(utils::packageVersion(.p)) != .osmss_packages[[.p]])",
+    "    message(\"Note: \", .p, \" \", utils::packageVersion(.p), \" is installed; OSMSS used \", .osmss_packages[[.p]],",
+    "            \". Results can differ slightly between versions.\")",
+    "}")
 }
 
 .script_object_source <- function(nm, env = globalenv()) {
@@ -82,8 +109,10 @@ osmss_script_dependencies <- function(names, env = globalenv()) {
 # text, or list(error = "...") when the log cannot give a complete script.
 osmss_script <- function(log, target, env = globalenv()) {
   if (is.null(log) || !length(log$steps))
-    return(list(error = paste0("This analysis has no record of its steps. Analyses reopened from a saved ",
-      "experiment made before OSMSS 4.0 have none: upload the data again to get the script.")))
+    return(list(error = paste0("OSMSS has no record of the steps behind this analysis, so it cannot write ",
+      "its script. This happens for an experiment saved before OSMSS 4.0, or when the uploaded file could ",
+      "not be read again at Summarize (for example after a page reload). Upload the data again and ",
+      "summarize to get the script.")))
   ids <- vapply(log$steps, `[[`, "", "id")
   if (!(target %in% ids)) return(list(error = "Run the analysis to see its script."))
   steps <- osmss_log_chain(log, target)
@@ -100,14 +129,14 @@ osmss_script <- function(log, target, env = globalenv()) {
   # Constants first (functions may refer to them when called, not when defined)
   is_fun <- vapply(objs, function(o) is.function(get(o, envir = env, inherits = FALSE)), logical(1))
   objs <- c(objs[!is_fun], sort(objs[is_fun]))
-  pk <- log$session$packages %||% character(0)
-  pk_txt <- if (length(pk)) paste(paste0(names(pk), " ", pk), collapse = ", ") else "not recorded"
+  pk <- as.list(log$session$packages %||% character(0))
 
   functions <- paste(c(
     paste0("# ==== Part 1 of 2: the OSMSS functions this analysis uses ====================="),
     paste0("# Copied unchanged from OSMSS ", log$osmss_version %||% OSMSS_VERSION, " (", OSMSS_URL, ", file global.R),"),
     "# GPL-3.0-or-later. Run this part first: it loads the packages and defines the functions.",
-    paste0("# The analysis ran with R ", log$session$R %||% "?", "; ", pk_txt, "."),
+    paste0("# The analysis ran with R ", log$session$R %||% "?", "."),
+    .script_package_lines(dep$packages, pk),
     if (length(dep$packages)) c(
       "suppressPackageStartupMessages({",
       paste0("  library(", sort(dep$packages), ")"),
@@ -123,8 +152,12 @@ osmss_script <- function(log, target, env = globalenv()) {
     paste0("# Recorded by OSMSS ", log$osmss_version %||% OSMSS_VERSION, " on ", log$created %||% "?",
            ". Every call below is a step OSMSS ran, with the choices made in the app."),
     "# Steps that use random numbers set a fixed seed themselves, so a rerun gives the same numbers.",
+    unlist(lapply(steps, function(s) if (length(s$link_mismatch)) paste0(
+      "# CAUTION: at step '", s$id, "' the app's data (", paste(s$link_mismatch, collapse = ", "),
+      ") differed from the recorded result of the earlier step, so this script may not give exactly the result shown."))),
     "",
-    "# Where your input files are: replace each text in quotes with that file's location on this computer.")
+    "# Where your input files are: replace each text in quotes with that file's location on this computer.",
+    "# On Windows write the location with / (C:/Users/...), not \\, or use file.choose() to pick the file.")
   used_inputs <- unique(unlist(lapply(steps, function(s)
     lapply(Filter(function(a) inherits(a, "osmss_input"), s$args), function(a) a$input))))
   for (k in used_inputs) {

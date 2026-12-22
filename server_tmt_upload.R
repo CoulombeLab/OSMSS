@@ -1330,11 +1330,11 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     .src   <- tmt_upl_rv$input_src
     rv$tmt_step_log <- NULL
     if (!is.null(.src) && length(.src$paths) && all(file.exists(.src$paths))) {
-      .rd <- tryCatch(osmss_run_read(id = "read", fn = "tmt_read_files", path = .src$paths,
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "tmt_read_files", path = .src$paths,
         role = if (identical(.src$format, "pd")) "Proteome Discoverer TMT export (.csv)"
                else "TMT peptide table from other software",
         file_arg = "file_paths", args = list(format = .src$format, mappings = .src$mappings),
-        logger = logger), error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL })
+        logger = logger), error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL }))
       if (!is.null(.rd)) { rv$tmt_step_log <- .rd$log; .files <- .rd$result }
     }
     tmt_wiz_task$invoke(
