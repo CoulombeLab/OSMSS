@@ -667,7 +667,9 @@ methodsTextServer <- function(id, provenance, section = "de") {
 
         # Advanced settings in Perseus LOD mode (normalization and cutoff; LOD has its own imputation)
         if (is_lod) {
-          .lod_adv <- advanced_methods_sentence({ .a <- de$advanced; .a$imputation <- NULL; .a$min_valid_frac <- NULL; .a })
+          .lod_adv <- advanced_methods_sentence({ .a <- de$advanced; .a$imputation <- NULL; .a$min_valid_frac <- NULL; .a$weights <- NULL; .a })
+          if (isTRUE(de$advanced$weights))
+            .lod_adv <- paste0(.lod_adv, " The advanced setting for per-condition sample weights does not apply to this two-group test and was not used.")
           if (nzchar(.lod_adv)) lod_impute_sent <- paste0(lod_impute_sent, .lod_adv)
         }
         nmar_sent <- if (!is_lod && as.integer(n_nmar %||% 0L) > 0L) {
@@ -3830,7 +3832,12 @@ hierarchical clustering distance only."))
             "the PTM.CollapseKey column; shared-peptide sites were expanded per protein group."
           ),
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
@@ -4192,7 +4199,12 @@ hierarchical clustering distance only."))
             )
           else NULL,
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
@@ -4571,7 +4583,12 @@ hierarchical clustering distance only."))
             "correction was applied across the three result tables or across comparisons."
           ),
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },

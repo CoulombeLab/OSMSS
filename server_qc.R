@@ -142,7 +142,7 @@ server_qc <- function(input, output, session, rv, logger) {
           tags$b(paste0("Condition", if (length(v$noisy) > 1L) "s " else " ",
                         paste(v$noisy, collapse = ", "), if (length(v$noisy) > 1L) " are" else " is",
                         " clearly noisier than the others")),
-          paste0(" (weight below ", QC_NOISY_WEIGHT, ", about twice the variance). Check those samples first. ",
+          paste0(" (weight below half that of the other conditions: about twice their variance or more). Check those samples first. ",
                  "If the extra noise is real, the upload wizard's Advanced settings offer “Sample weights in the test”, ",
                  "which lets a noisier condition count less in the shared variance. OSMSS's default test weights every sample equally.")),
       tags$p(class = "small text-muted fst-italic",

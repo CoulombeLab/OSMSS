@@ -389,6 +389,7 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_fit_samples           = res$n_fit_samples,
       array_weights_requested = isTRUE(res$array_weights_requested),
       array_weights           = res$array_weights,
+      pairing_fallback        = res$pairing_fallback,
       # Counts of the primary table: adjusted, or absolute PTM in PTM-only mode
       n_ptm_sites             = as.numeric(res[[paste0("n_tested_", .primary)]] %||% 0),
       n_ptm_sites_estimable   = as.numeric(res[[paste0("n_estimable_", .primary)]] %||% NA_real_),

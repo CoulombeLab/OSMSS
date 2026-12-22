@@ -10218,7 +10218,10 @@ qc_plot_correlation <- function(qc) {
 #    condition) gives on the complete proteins (>= 50 needed). A diagnostic: the
 #    OSMSS 4.0 test is unweighted by default (standard limma) and uses these
 #    weights only when the wizard's advanced setting asks for them. A condition
-#    with weight < 0.5 (about twice the variance of the others) is flagged.
+#    whose weight is below half the median weight of the OTHER conditions (its
+#    variance about twice theirs or more) is flagged. arrayWeights normalizes the
+#    weights to a geometric mean of 1, so an absolute cut would mean a different
+#    variance ratio for every number of conditions.
 #    The DE model may add batch, pairing or covariate terms; this one has condition only.
 QC_NOISY_WEIGHT <- 0.5
 qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt", "ptm_sites", "ptm_global")) {
@@ -10250,7 +10253,11 @@ qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt"
   list(sd = sds, weights = w,
        median_sd = vapply(sds, function(s) if (length(s)) stats::median(s) else NA_real_, numeric(1)),
        weights_requested = isTRUE(weights),
-       noisy = if (!is.null(w)) names(w)[!is.na(w) & w < QC_NOISY_WEIGHT] else character(0))
+       noisy = if (!is.null(w) && sum(!is.na(w)) >= 2L)
+                 names(w)[vapply(seq_along(w), function(i) {
+                   o <- w[-i]; o <- o[!is.na(o)]
+                   !is.na(w[i]) && length(o) > 0 && w[i] < QC_NOISY_WEIGHT * stats::median(o) }, logical(1))]
+               else character(0))
 }
 qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
   conds <- names(v$sd)[lengths(v$sd) > 0]
@@ -10272,8 +10279,9 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
 
 # === ADVANCED SETTINGS ========================================================
 # OSMSS 4.0 (reviewer points A6 / B2). A closed "Advanced settings" panel in the
-# summarize step of every upload wizard lets a person replace three defaults:
-# normalization, imputation before a limma test, and the missing-value cutoff.
+# summarize step of every upload wizard lets a person replace four defaults:
+# normalization, imputation before a limma test, the missing-value cutoff and
+# (limma routes) the unweighted fit, by per-condition sample weights.
 # The defaults stay as benchmarked; every override is kept with the summary as
 # cache$advanced and stated in the methods text as the person's choice.
 #
@@ -10524,10 +10532,10 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
                                       "no value in a whole condition was then tested against imputed values only, ",
                                       "drawn close together, so its significance may be overstated") else ""))
   if (isTRUE(adv$weights))
-    parts <- c(parts, paste0("the limma fit used per-condition sample weights (limma::arrayWeights, ",
-                             "var.group = condition, estimated on the features with a value in every sample), ",
-                             "so a noisier condition counted less in the shared variance, instead of the ",
-                             "unweighted standard fit"))
+    parts <- c(parts, paste0("per-condition sample weights (limma::arrayWeights, var.group = condition, ",
+                             "estimated on the features with a value in every sample) were requested in place ",
+                             "of the unweighted standard fit; the description of the model states where they ",
+                             "could be applied"))
   if (!length(parts)) return("")
   paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults ",
          "(these choices are not part of the benchmarked defaults): ",
@@ -14767,8 +14775,9 @@ compute_tmt_de <- function(
     # ---- Per-condition variance diagnostic ---------------------------------
     # fit_all_groups = TRUE pools residual variance across conditions. That is
     # the standard limma workflow and is what runs, but it assumes a common
-    # residual variance across groups. Measure the assumption and say so;
-    # arrayWeights (below) is what compensates when it is violated.
+    # residual variance across groups. Measure the assumption and say so; the
+    # advanced setting "Sample weights in the test" (arrayWeights) compensates
+    # when it is clearly violated.
     # Warn, never stop: nothing in the code branches on this value.
     residual_var_ratio <- NA_real_
     if (!is.null(pm_pre_impute)) {
@@ -19375,13 +19384,13 @@ ptm_model_scope_sentence <- function(pd) {
   nc <- suppressWarnings(as.integer(pd$n_fit_conditions %||% NA))
   if (!length(nc) || is.na(nc)) return("")
   ns <- suppressWarnings(as.integer(pd$n_fit_samples %||% NA))
-  w  <- Filter(Negate(is.null), pd$array_weights %||% list())
+  w  <- Filter(function(x) length(x) > 0, lapply(pd$array_weights %||% list(), function(x) x[!is.na(x)]))
   paste0(
     if (nc > 2L)
       paste0("Each model was fitted across all ", nc, " conditions",
              if (!is.na(ns)) paste0(" (", ns, " samples)") else "",
              " and the comparison was extracted as a contrast (standard limma), so every condition ",
-             "contributed to the residual variance; filtering and any imputation used only the two compared conditions. ")
+             "contributed to the residual variance; the missing-value filter used only the two compared conditions. ")
     else paste0("Each model was fitted to the two conditions",
                 if (!is.na(ns)) paste0(" (", ns, " samples)") else "", ". "),
     if (length(w))
@@ -19434,6 +19443,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               logger           = message) {
   .cov_info <- list()   # per model: what covariate_add_to_design() did
   .aw_info  <- list()   # per model: the weights used, or why none
+  .pair_fallback <- list()   # per model: TRUE when a paired design fell back to an unpaired fit
 
   if (is.null(cache) || is.null(cache$ptm_abs_matrix))
     return(list(error = "No DIA PTM cache found. Please run the upload wizard first."))
@@ -19789,10 +19799,13 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
       }
       if (is.null(aw)) {
         logger(paste0("[DIA PTM DE] ", mat_label, ": sample weights could not be estimated ",
-                      "(fewer than 50 sites with a value in every sample) - unweighted fit."))
+                      "(fewer than 50 sites with a value in every sample, or no usable estimate) - unweighted fit."))
         .aw_info[[mat_label]] <<- list(weights = NULL, requested = TRUE)
       } else {
         .w <- tapply(aw, fit_group, function(x) x[1])
+        # A condition with one sample has no residual: its weight means nothing (as on the protein routes)
+        .nw <- table(fit_group)[names(.w)]
+        .w[.nw < 2L] <- NA_real_
         logger(paste0("[DIA PTM DE] ", mat_label, ": per-condition weights ",
                       paste0(names(.w), " = ", round(.w, 2), collapse = ", ")))
         .aw_info[[mat_label]] <<- list(weights = .w, requested = TRUE)
@@ -19801,7 +19814,10 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
 
     # Fit model (with optional duplicateCorrelation for pairing)
     if (!is.null(subject_pairing)) {
-      block_vec <- subject_pairing[fit_samples]
+      block_vec <- as.character(subject_pairing[fit_samples])
+      # A sample without a subject (e.g. in a condition that is not paired) is its own block
+      .nob <- is.na(block_vec) | !nzchar(block_vec)
+      if (any(.nob)) block_vec[.nob] <- paste0(".unpaired_", fit_samples[.nob])
       corfit    <- tryCatch(
         limma::duplicateCorrelation(fit_mat, design_mat, block = block_vec, weights = aw),
         error = function(e) NULL
@@ -19812,9 +19828,9 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                             block = block_vec,
                             correlation = cc, weights = aw)
       } else {
-        if (!is.null(corfit))
-          logger(paste0("[DIA PTM] Unusable duplicateCorrelation consensus (", cc,
-                        ") - falling back to unpaired fit."))
+        logger(paste0("[DIA PTM] ", mat_label, ": no usable duplicateCorrelation consensus (", cc,
+                      ") - falling back to unpaired fit."))
+        .pair_fallback[[mat_label]] <<- TRUE
         fit <- limma::lmFit(fit_mat, design_mat, weights = aw)
       }
     } else {
@@ -20013,6 +20029,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_fit_samples      = unadj_res$n_fit_samples,
     array_weights_requested = isTRUE(use_array_weights),
     array_weights      = lapply(.aw_info, function(x) x$weights),
+    pairing_fallback   = if (length(.pair_fallback)) names(.pair_fallback) else NULL,
     knn_max_missing_per_cond   = knn_max_missing_per_cond,
     n_knn_rows_skipped_unadjusted = unadj_res$n_knn_rows_skipped,
     n_knn_rows_skipped_protein    = prot_res$n_knn_rows_skipped,

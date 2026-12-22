@@ -1370,6 +1370,7 @@ observeEvent(input$prerun_bait_confirm, {
       n_knn_rows               = result$n_knn_rows               %||% 0L,
       n_left_na                = result$n_left_na                %||% 0L,
       fit_all_groups           = isTRUE(result$fit_all_groups),
+      array_weights_requested  = isTRUE(result$array_weights_requested),
       array_weights_applied    = isTRUE(result$array_weights_applied),
       array_weights_by_condition = result$array_weights_by_condition,
       n_array_weights_failed   = result$n_array_weights_failed   %||% 0L,
