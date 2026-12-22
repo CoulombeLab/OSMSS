@@ -384,6 +384,11 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       advanced           = cache$advanced,
       n_minprob_unadjusted = res$n_minprob_values_unadjusted,
       n_minprob_protein    = res$n_minprob_values_protein,
+      # Model scope (OSMSS 4.0: one model over all conditions) and weights
+      n_fit_conditions        = res$n_fit_conditions,
+      n_fit_samples           = res$n_fit_samples,
+      array_weights_requested = isTRUE(res$array_weights_requested),
+      array_weights           = res$array_weights,
       # Counts of the primary table: adjusted, or absolute PTM in PTM-only mode
       n_ptm_sites             = as.numeric(res[[paste0("n_tested_", .primary)]] %||% 0),
       n_ptm_sites_estimable   = as.numeric(res[[paste0("n_estimable_", .primary)]] %||% NA_real_),

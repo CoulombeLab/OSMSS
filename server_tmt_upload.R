@@ -873,8 +873,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     .limma_step <- tags$li(paste0(
       "Limma DE: one model over all conditions",
       if (identical(dopt, 3L)) " plus a plex covariate" else "",
-      "; condition-level sample weights (arrayWeights by condition, estimated on ",
-      "proteins with no missing values, when at least 50 exist) \u2192 lmFit \u2192 ",
+      " (standard limma, every channel weighted equally unless the advanced setting asks ",
+      "for per-condition sample weights) \u2192 lmFit \u2192 ",
       "contrasts.fit \u2192 eBayes(trend = TRUE, robust = TRUE) \u2192 BH adjustment within ",
       "the selected contrast"))
     route_steps <- switch(route,

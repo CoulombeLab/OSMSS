@@ -37,9 +37,9 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 |---|---|
 | Label-free DDA, group comparison | proDA on protein intensities (global-median or invariant-protein-panel normalization) |
 | Affinity purification (AP-MS / IP) | SAINTexpress (intensity mode) against negative controls; proDA with the invariant-protein panel for fraction or cross-condition controls |
-| Label-free DIA, group comparison | limma (eBayes, intensity trend, robust) on the observed values, one model across all conditions with per-condition weights, plus a presence/absence (Fisher) test for hypothesis generation |
-| TMT, single plex or multi-plex | limma; IRS bridging or plex covariate for multi-plex designs |
-| Phosphoproteomics, DIA or TMT | limma on site-level data; absolute, protein-adjusted and parent-protein views |
+| Label-free DIA, group comparison | limma (eBayes, intensity trend, robust) on the observed values, one model across all conditions (standard limma, unweighted; per-condition weights as an advanced setting), plus a presence/absence (Fisher) test for hypothesis generation |
+| TMT, single plex or multi-plex | limma, one model across all conditions; IRS bridging or plex covariate for multi-plex designs |
+| Phosphoproteomics, DIA or TMT | limma on site-level data, one model across all conditions; absolute, protein-adjusted and parent-protein views |
 | No replicates (N=1) | Rank fold change and trend analysis |
 
 **New in 4.0** (after peer review):
@@ -378,7 +378,7 @@ OSMSS releases are numbered *major.minor.patch* (for example 4.0.0, written 4.0)
 
 Every release is archived on Zenodo with its own DOI, and the methods text names the version that produced it. Before a release, a self-test (kept with the OSMSS agent files, not in this repository) checks known answers on simulated data for every upload route and that the Script tab of the main routes reruns to the app's result; when the known answers change, the release is a major one.
 
-OSMSS 4.0 is a major release: it changed default analyses after peer review (no k-NN imputation by default; one weighted limma model across all conditions for DIA instead of the 1.5-fold rule; Proteome Discoverer proteins with High FDR confidence only). It also corrects 3.x errors that changed results: DIA batch groups were stored under the wrong names, so the DIA model left batch out while reporting it as used; with two or more TMT phospho plexes, clearing one plex could shift the later ones; the background Z-test could end the session. OSMSS 4.0 needs limma 3.62 or newer (the installer updates an older copy). Results from 3.x and 4.0 are therefore not directly comparable.
+OSMSS 4.0 is a major release: it changed default analyses after peer review (no k-NN imputation by default; standard limma, one model across all conditions, for DIA (instead of the 1.5-fold rule), TMT and phospho data; Proteome Discoverer proteins with High FDR confidence only). It also corrects 3.x errors that changed results: DIA batch groups were stored under the wrong names, so the DIA model left batch out while reporting it as used; with two or more TMT phospho plexes, clearing one plex could shift the later ones; the background Z-test could end the session. OSMSS 4.0 needs limma 3.62 or newer (the installer updates an older copy). Results from 3.x and 4.0 are therefore not directly comparable.
 
 ---
 

@@ -1234,11 +1234,13 @@ observeEvent(input$prerun_bait_confirm, {
             subject_pairing  = rv$dia_subject_pairing,
             factorial_design = rv$dia_factorial_design,
             perseus_lod      = isTRUE(de_rv$dia_use_lod),
-            # OSMSS 4.0: one limma model over all conditions with per-condition
-            # sample weights (arrayWeights, var.group). Perseus LOD mode is a
-            # two-group Welch test and keeps the two compared conditions.
+            # OSMSS 4.0: one limma model over all conditions (standard limma),
+            # unweighted unless the advanced settings ask for per-condition
+            # sample weights. Perseus LOD mode is a two-group Welch test and
+            # keeps the two compared conditions.
             fit_all_groups    = !isTRUE(de_rv$dia_use_lod),
-            use_array_weights = !isTRUE(de_rv$dia_use_lod)),
+            use_array_weights = !isTRUE(de_rv$dia_use_lod) &&
+                                isTRUE(rv$dia_master_cache$advanced$weights)),
           from = list(cache = osmss_ref(.dia_cache_step)),
           logger = logger),
         error = function(e) list(error = conditionMessage(e))

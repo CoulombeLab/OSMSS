@@ -54,7 +54,7 @@ saved_version_notice <- function(bundle_version) {
   paste0("This saved experiment was made with ",
          if (nzchar(v) && !is.na(v)) paste0("OSMSS ", v) else "an OSMSS version before 4.0",
          ". OSMSS ", OSMSS_VERSION, " changed default analyses after peer review (no k-NN imputation ",
-         "by default, one weighted limma model across all DIA conditions, Proteome Discoverer proteins ",
+         "by default; standard limma, one model across all conditions, for DIA, TMT and phospho data; Proteome Discoverer proteins ",
          "with High FDR confidence only; a 3.x error that left batch out of DIA models is corrected), so its ",
          "results can differ from what this version gives for ",
          "the same data. We strongly suggest uploading the data again and saving a new experiment.")
@@ -10215,9 +10215,13 @@ qc_plot_correlation <- function(qc) {
 
 # 5. Within-condition variability (per-protein SD of log2 values) and, for the
 #    limma routes, the per-condition weight limma::arrayWeights(var.group =
-#    condition) gives on the complete proteins (>= 50 needed), as in the DE test.
+#    condition) gives on the complete proteins (>= 50 needed). A diagnostic: the
+#    OSMSS 4.0 test is unweighted by default (standard limma) and uses these
+#    weights only when the wizard's advanced setting asks for them. A condition
+#    with weight < 0.5 (about twice the variance of the others) is flagged.
 #    The DE model may add batch, pairing or covariate terms; this one has condition only.
-qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt")) {
+QC_NOISY_WEIGHT <- 0.5
+qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt", "ptm_sites", "ptm_global")) {
   conds <- names(qc$colors)
   sds <- lapply(conds, function(cn) {
     x <- qc$after[, qc$cond == cn, drop = FALSE]
@@ -10245,7 +10249,8 @@ qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt"
   }
   list(sd = sds, weights = w,
        median_sd = vapply(sds, function(s) if (length(s)) stats::median(s) else NA_real_, numeric(1)),
-       weights_requested = isTRUE(weights))
+       weights_requested = isTRUE(weights),
+       noisy = if (!is.null(w)) names(w)[!is.na(w) & w < QC_NOISY_WEIGHT] else character(0))
 }
 qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
   conds <- names(v$sd)[lengths(v$sd) > 0]
@@ -10274,7 +10279,8 @@ qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
 #
 # cache$advanced = list(route, normalization = NULL | "none" | "median" |
 #   "quantile" | "loess", imputation = NULL | "knn" | "minprob",
-#   min_valid_frac = NULL | number, plus what advanced_apply() did:
+#   min_valid_frac = NULL | number, weights = NULL | TRUE (per-condition
+#   limma::arrayWeights in the DE fit; limma routes only), plus what advanced_apply() did:
 #   normalization_applied (TRUE/FALSE), normalization_note).
 # NULL fields mean "OSMSS default". Routes: "proda", "ip", "dia", "tmt",
 # "tmt_bridge", "dia_ptm", "tmt_ptm".
@@ -10324,8 +10330,12 @@ advanced_route_options <- function(route) {
     normalization = !route %in% c("ip", "tmt_bridge", "tmt_ptm_bridge", "none"),
     imputation    = switch(route, dia = c("knn", "minprob"), tmt = c("knn", "minprob"),
                            dia_ptm = c("knn", "minprob"), tmt_ptm = "minprob", character(0)),
-    cutoff        = !route %in% c("ip", "none"))
+    cutoff        = !route %in% c("ip", "none"),
+    # per-condition sample weights: the limma routes (not proDA, not pulldowns)
+    weights       = route %in% c("dia", "tmt", "tmt_bridge", "dia_ptm", "tmt_ptm", "tmt_ptm_bridge"))
 }
+
+ADVANCED_WEIGHTS_LABEL <- "Per condition (limma arrayWeights): a noisier condition counts less in the shared variance"
 
 # Store (strings from the panel) -> cache$advanced, or NULL when all default.
 advanced_from_store <- function(store, route) {
@@ -10339,8 +10349,9 @@ advanced_from_store <- function(store, route) {
   # Choosing the default share explicitly is not a change.
   if (!is.null(cut) && isTRUE(abs(cut - 0.5) < 1e-9) &&
       route %in% c("dia", "tmt", "tmt_bridge", "dia_ptm")) cut <- NULL
-  if (is.null(norm) && is.null(imp) && is.null(cut)) return(NULL)
-  list(route = route, normalization = norm, imputation = imp, min_valid_frac = cut)
+  wts  <- if (isTRUE(opt$weights) && identical(.val("weights"), "condition")) TRUE else NULL
+  if (is.null(norm) && is.null(imp) && is.null(cut) && is.null(wts)) return(NULL)
+  list(route = route, normalization = norm, imputation = imp, min_valid_frac = cut, weights = wts)
 }
 
 # Normalize a log2 matrix (proteins/sites x samples). Missing values stay missing.
@@ -10512,6 +10523,11 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
                                paste0(", which assumes that values are missing because they are low; a protein with ",
                                       "no value in a whole condition was then tested against imputed values only, ",
                                       "drawn close together, so its significance may be overstated") else ""))
+  if (isTRUE(adv$weights))
+    parts <- c(parts, paste0("the limma fit used per-condition sample weights (limma::arrayWeights, ",
+                             "var.group = condition, estimated on the features with a value in every sample), ",
+                             "so a noisier condition counted less in the shared variance, instead of the ",
+                             "unweighted standard fit"))
   if (!length(parts)) return("")
   paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults ",
          "(these choices are not part of the benchmarked defaults): ",
@@ -10523,13 +10539,14 @@ advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = 
 advanced_store_from <- function(adv) {
   if (is.null(adv)) return(list())
   Filter(Negate(is.null), list(normalization = adv$normalization, imputation = adv$imputation,
-                               cutoff = if (!is.null(adv$min_valid_frac)) as.character(adv$min_valid_frac)))
+                               cutoff = if (!is.null(adv$min_valid_frac)) as.character(adv$min_valid_frac),
+                               weights = if (isTRUE(adv$weights)) "condition"))
 }
 
 # TRUE when a summary was made with these advanced settings (the panel may have
 # been changed after summarizing).
 advanced_same <- function(cache_adv, adv) {
-  .k <- c("normalization", "imputation", "min_valid_frac")
+  .k <- c("normalization", "imputation", "min_valid_frac", "weights")
   identical(lapply(.k, function(k) cache_adv[[k]]), lapply(.k, function(k) adv[[k]]))
 }
 
@@ -10604,7 +10621,15 @@ advanced_settings_server <- function(input, output, prefix, route_fn) {
              if (identical(route, "proda")) "Minimum share of samples with a value, in each compared condition"
              else if (route %in% c("dia", "tmt_ptm")) "Minimum share of samples with a value, in both compared conditions"
              else "Minimum share of samples with a value, in at least one condition",
-             "A protein with fewer values is not tested."))
+             "A protein with fewer values is not tested."),
+      if (isTRUE(opt$weights))
+        .sel("weights", c("None (default: standard limma, every sample counts equally)" = "default",
+                          setNames("condition", ADVANCED_WEIGHTS_LABEL)),
+             "Sample weights in the test",
+             paste0("Use this only when one condition is clearly noisier than the others ",
+                    "(Explore Data > Quality Control shows the spread of each condition). ",
+                    "Weights make the test more sensitive for the cleaner conditions, ",
+                    "which also picks up more small shifts.")))
   })
   list(get = function() advanced_from_store(store(), route_fn() %||% "none"),
        set = function(x) store(x %||% list()))
@@ -14771,12 +14796,10 @@ compute_tmt_de <- function(
             if (residual_var_ratio < 2)
               paste0("Under 2x is unremarkable; pooling residual variance across ",
                      "conditions is well justified here.")
-            else if (residual_var_ratio <= 3)
-              paste0("Between 2x and 3x - worth a sentence in the methods ",
-                     "section; sample weights are absorbing the difference.")
             else
-              paste0("Above 3x - the array weights are doing substantial work ",
-                     "and that should be stated explicitly in the methods.")))
+              paste0("2x or more - one condition is clearly noisier; check it on the ",
+                     "Quality Control page (the advanced setting 'Sample weights in the ",
+                     "test' lets it count less).")))
         }
       }
     }
@@ -14876,7 +14899,9 @@ compute_tmt_de <- function(
       batch_groups             = batch_groups,
       batch_for_model          = batch_for_model,
       observed_mat             = pm_pre_impute,
-      use_array_weights        = TRUE,
+      # OSMSS 4.0: standard limma (unweighted); per-condition weights only
+      # when chosen in the wizard's advanced settings.
+      use_array_weights        = isTRUE(tmt_master_cache$advanced$weights),
       logger                   = logger_fn
     )
     if (!is.null(limma_res$error)) stop(limma_res$error)
@@ -15104,6 +15129,7 @@ compute_tmt_de <- function(
       route_imputation           = route_imputation,
       n_zero_origin_held         = n_zero_held,
       n_channels_over_colmax     = n_channels_over_colmax,
+      array_weights_requested    = isTRUE(limma_res$array_weights_requested),
       array_weights_applied      = isTRUE(limma_res$array_weights_applied),
       array_weights              = limma_res$array_weights %||% NA_real_,
       residual_var_ratio         = residual_var_ratio,
@@ -16262,7 +16288,9 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                           factorial_design = NULL,
                           perseus_lod      = FALSE,
                           observed_mat     = NULL,
-                          use_array_weights = FALSE,
+                          # OSMSS 4.0: unweighted (standard limma) unless the wizard's
+                          # advanced settings ask for per-condition sample weights
+                          use_array_weights = isTRUE(cache$advanced$weights),
                           # OSMSS 4.0 (reviewer point A3): sample covariates from the
                           # upload wizard, kept with the summary; list() turns them off
                           covariates       = cache$covariates,
@@ -16293,14 +16321,17 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   # and gives every comparison one consistent empirical Bayes prior.
   #
   # CURRENT STATE:
-  #   - TMT (compute_tmt_de) and the DIA DE screen (OSMSS 4.0+) pass TRUE together
-  #     with use_array_weights = TRUE: one model over every condition, with
-  #     per-condition sample weights (limma::arrayWeights, var.group = condition),
-  #     so a noisier condition contributes less to the pooled residual variance.
+  #   - TMT (compute_tmt_de), the DIA DE screen and the PTM routes (OSMSS 4.0+)
+  #     fit one model over every condition: standard limma, unweighted. Per-
+  #     condition sample weights (limma::arrayWeights, var.group = condition) are
+  #     an advanced setting (cache$advanced$weights), off by default.
   #     This replaced the DIA "auto" rule of OSMSS 3.1 (fit all conditions only when
   #     their typical within-condition SD differed by at most 1.5-fold, else only
   #     the two compared ones): choosing the model scope after looking at the data
-  #     is model selection on the outcome (reviewer point B4).
+  #     is model selection on the outcome (reviewer point B4). A first 4.0 draft
+  #     weighted by default; the benchmark reruns (2026-12-22) showed the weights
+  #     adding sensitivity mostly to tiny background shifts, and one standard rule
+  #     for every limma route was chosen instead.
   #   - The test filter (and therefore NMAR routing) is evaluated on the two
   #     compared conditions in either scope, and k-NN imputation (opt-in) fills
   #     only the compared conditions' columns.
@@ -16707,7 +16738,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                                         logger = function(m) logger(paste0("[DIA] ", m)))
   design_mat <- .cov_res$design
 
-  # 3b. Sample/group variance weights (opt-in; DIA leaves this FALSE)
+  # 3b. Sample/group variance weights (advanced setting; off by default)
   # eBayes with a single fit assumes a common residual variance across groups.
   # If one condition is genuinely noisier, the pooled prior is contaminated in
   # both directions. The field's answer is weighting (Ritchie et al. 2006), not
@@ -16898,6 +16929,7 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     max_missing_per_cond = .max_miss,
     min_valid_frac       = min_valid_frac,
     require_both         = require_both,
+    array_weights_requested = isTRUE(use_array_weights),
     array_weights_applied = !is.null(aw),
     array_weights         = if (!is.null(aw)) aw else NA_real_,
     n_array_weights_failed = n_array_weights_failed,
@@ -19336,6 +19368,33 @@ dia_ptm_impute_cache <- function(cache, k = 10L,
   )
 }
 
+# Methods sentence on the PTM model scope and weights (OSMSS 4.0). "" for results
+# made before 4.0, which fitted only the two compared conditions and carry no
+# n_fit_conditions.
+ptm_model_scope_sentence <- function(pd) {
+  nc <- suppressWarnings(as.integer(pd$n_fit_conditions %||% NA))
+  if (!length(nc) || is.na(nc)) return("")
+  ns <- suppressWarnings(as.integer(pd$n_fit_samples %||% NA))
+  w  <- Filter(Negate(is.null), pd$array_weights %||% list())
+  paste0(
+    if (nc > 2L)
+      paste0("Each model was fitted across all ", nc, " conditions",
+             if (!is.na(ns)) paste0(" (", ns, " samples)") else "",
+             " and the comparison was extracted as a contrast (standard limma), so every condition ",
+             "contributed to the residual variance; filtering and any imputation used only the two compared conditions. ")
+    else paste0("Each model was fitted to the two conditions",
+                if (!is.na(ns)) paste0(" (", ns, " samples)") else "", ". "),
+    if (length(w))
+      paste0("As an advanced setting, sample weights were estimated per condition with limma::arrayWeights ",
+             "(var.group = condition) and applied to the fit (",
+             paste(vapply(names(w), function(m) paste0(m, ": ",
+               paste0(names(w[[m]]), " ", formatC(as.numeric(w[[m]]), format = "f", digits = 2), collapse = ", ")), ""),
+               collapse = "; "), ").")
+    else if (isTRUE(pd$array_weights_requested))
+      "Per-condition sample weights were requested (advanced setting) but could not be estimated, so every sample was weighted equally."
+    else "Every sample was weighted equally (unweighted fit).")
+}
+
 # -----------------------------------------------------------------------------
 # dia_ptm_limma_de()
 # Run limma-trend DE on DIA PTM data (adjusted, absolute, and protein matrices).
@@ -19363,8 +19422,18 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               # OSMSS 4.0 (reviewer point A3): covariates from the
                               # upload wizard, keyed by design_df$sample_name
                               covariates       = cache$covariates,
+                              # OSMSS 4.0: standard limma - one model over every
+                              # condition, unweighted. Per-condition sample weights
+                              # (limma::arrayWeights, var.group) only when chosen in
+                              # the wizard's advanced settings.
+                              use_array_weights = isTRUE(cache$advanced$weights),
+                              # TRUE (OSMSS 4.0 default): one model over every
+                              # condition. FALSE fits only the two compared
+                              # conditions (the 3.x behaviour; kept for comparisons).
+                              fit_all_groups   = TRUE,
                               logger           = message) {
   .cov_info <- list()   # per model: what covariate_add_to_design() did
+  .aw_info  <- list()   # per model: the weights used, or why none
 
   if (is.null(cache) || is.null(cache$ptm_abs_matrix))
     return(list(error = "No DIA PTM cache found. Please run the upload wizard first."))
@@ -19672,46 +19741,84 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                     ") and kept their NAs."))
     }
 
+    # OSMSS 4.0: standard limma - ONE model over every condition of the design,
+    # the comparison taken as a contrast (limma User's Guide, "Several groups"),
+    # as on the DIA and TMT protein routes. The filter, the detection columns and
+    # any imputation above stay on the two compared conditions; the other
+    # conditions enter with their observed values and only add residual degrees
+    # of freedom to the variance estimate. A site absent from them is fitted on
+    # the compared conditions alone.
+    fit_samples <- if (isTRUE(fit_all_groups))
+                     design_df$sample_name[!is.na(design_df$condition) & nzchar(design_df$condition)]
+                   else use_samples
+    fit_samples <- fit_samples[fit_samples %in% colnames(mat)]
+    fit_mat     <- mat[rownames(sub_mat), fit_samples, drop = FALSE]
+    fit_mat[, colnames(sub_mat)] <- sub_mat
+    fit_group   <- design_df$condition[match(fit_samples, design_df$sample_name)]
+
     # Build design matrix
-    group_f    <- factor(group_vec)
+    group_f    <- factor(fit_group)
 
     if (!is.null(batch_groups) && isTRUE(batch_for_model)) {
       batch_map  <- setNames(
         rep(names(batch_groups), times = vapply(batch_groups, length, integer(1))),
         unlist(batch_groups)
       )
-      batch_vec  <- factor(batch_map[use_samples])
+      batch_vec  <- factor(batch_map[fit_samples])
       design_mat <- model.matrix(~ 0 + group_f + batch_vec)
       colnames(design_mat) <- make.names(sub("^group_f", "", colnames(design_mat)))
     } else {
       design_mat <- model.matrix(~ 0 + group_f)
       colnames(design_mat) <- make.names(levels(group_f))
     }
-    .cr <- covariate_add_to_design(design_mat, covariates, use_samples,
+    .cr <- covariate_add_to_design(design_mat, covariates, fit_samples,
                                    logger = function(m) logger(paste0("[DIA PTM DE] ", mat_label, ": ", m)))
     design_mat <- .cr$design
     .cov_info[[mat_label]] <<- .cr[c("used", "dropped")]
 
+    # Per-condition sample weights: advanced setting only (default unweighted).
+    # Estimated on the sites with a value in every sample, as on the protein routes.
+    aw <- NULL
+    if (isTRUE(use_array_weights)) {
+      .cc <- stats::complete.cases(fit_mat)
+      if (sum(.cc) >= 50L && length(unique(fit_group)) >= 2L) {
+        aw <- tryCatch(limma::arrayWeights(fit_mat[.cc, , drop = FALSE], design_mat,
+                                           var.group = fit_group),
+                       error = function(e) NULL)
+        if (!is.null(aw) && (!all(is.finite(aw)) || any(aw <= 0))) aw <- NULL
+      }
+      if (is.null(aw)) {
+        logger(paste0("[DIA PTM DE] ", mat_label, ": sample weights could not be estimated ",
+                      "(fewer than 50 sites with a value in every sample) - unweighted fit."))
+        .aw_info[[mat_label]] <<- list(weights = NULL, requested = TRUE)
+      } else {
+        .w <- tapply(aw, fit_group, function(x) x[1])
+        logger(paste0("[DIA PTM DE] ", mat_label, ": per-condition weights ",
+                      paste0(names(.w), " = ", round(.w, 2), collapse = ", ")))
+        .aw_info[[mat_label]] <<- list(weights = .w, requested = TRUE)
+      }
+    }
+
     # Fit model (with optional duplicateCorrelation for pairing)
     if (!is.null(subject_pairing)) {
-      block_vec <- subject_pairing[use_samples]
+      block_vec <- subject_pairing[fit_samples]
       corfit    <- tryCatch(
-        limma::duplicateCorrelation(sub_mat, design_mat, block = block_vec),
+        limma::duplicateCorrelation(fit_mat, design_mat, block = block_vec, weights = aw),
         error = function(e) NULL
       )
       cc <- if (!is.null(corfit)) corfit$consensus.correlation else NA_real_
       if (!is.null(corfit) && is.finite(cc) && abs(cc) < 0.99) {
-        fit <- limma::lmFit(sub_mat, design_mat,
+        fit <- limma::lmFit(fit_mat, design_mat,
                             block = block_vec,
-                            correlation = cc)
+                            correlation = cc, weights = aw)
       } else {
         if (!is.null(corfit))
           logger(paste0("[DIA PTM] Unusable duplicateCorrelation consensus (", cc,
                         ") - falling back to unpaired fit."))
-        fit <- limma::lmFit(sub_mat, design_mat)
+        fit <- limma::lmFit(fit_mat, design_mat, weights = aw)
       }
     } else {
-      fit <- limma::lmFit(sub_mat, design_mat)
+      fit <- limma::lmFit(fit_mat, design_mat, weights = aw)
     }
 
     # Contrasts
@@ -19759,7 +19866,9 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
          n_knn_values = n_knn_values,
          n_minprob_values = n_minprob_values,
          knn_scope = knn_scope,
-         de_min_valid_effective = de_min_valid_effective)
+         de_min_valid_effective = de_min_valid_effective,
+         n_fit_conditions = length(unique(fit_group)),
+         n_fit_samples = length(fit_samples))
   }
 
   # ── Tier C: sites that cannot be tested by limma ──────────────────────────
@@ -19899,6 +20008,11 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                            if (length(.u)) .u[[1]]$used else NULL },
     covariates_dropped = { .d <- Filter(function(x) !is.null(x$dropped), .cov_info)
                            if (length(.d)) paste0(.d[[1]]$dropped, " (", paste(names(.d), collapse = ", "), ")") else NULL },
+    # Model scope and weights (OSMSS 4.0: one model over all conditions)
+    n_fit_conditions   = unadj_res$n_fit_conditions,
+    n_fit_samples      = unadj_res$n_fit_samples,
+    array_weights_requested = isTRUE(use_array_weights),
+    array_weights      = lapply(.aw_info, function(x) x$weights),
     knn_max_missing_per_cond   = knn_max_missing_per_cond,
     n_knn_rows_skipped_unadjusted = unadj_res$n_knn_rows_skipped,
     n_knn_rows_skipped_protein    = prot_res$n_knn_rows_skipped,

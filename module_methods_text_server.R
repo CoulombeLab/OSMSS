@@ -610,8 +610,9 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "variance moderation (eBayes with trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE) and ",
             "Benjamini\u2013Hochberg p-value adjustment. The trend\u2009=\u2009TRUE option explicitly models the ",
             "mean-intensity variance relationship common in label-free mass spectrometry data.",
-            # Model scope. OSMSS 4.0+: always all conditions, with per-condition
-            # weights (array_weights_applied present). Results from 3.1 carry
+            # Model scope. OSMSS 4.0+: always all conditions, unweighted unless the
+            # advanced setting asks for per-condition weights (array_weights_applied
+            # present on every 4.0 result). Results from 3.1 carry
             # fit_scope_reason from the former 1.5-fold rule and keep that text.
             if (!is.null(de$array_weights_applied) && isTRUE(de$fit_all_groups)) {
               .aw <- de$array_weights_by_condition
@@ -630,10 +631,13 @@ methodsTextServer <- function(id, provenance, section = "de") {
                          if (length(.aw) > 0)
                            paste0(" (weights: ", paste0(names(.aw), " ", formatC(as.numeric(.aw), format = "f", digits = 2),
                                                         collapse = ", "), ")") else "",
-                         ".")
+                         " (advanced setting).")
+                else if (isTRUE(de$array_weights_requested))
+                  paste0("Per-condition sample weights were requested (advanced setting) but could not be ",
+                         "estimated (they need at least 50 proteins quantified in every sample and a usable ",
+                         "estimate), so the fit was unweighted.")
                 else
-                  paste0("Per-condition sample weights could not be estimated (they need at least 50 ",
-                         "proteins quantified in every sample and a usable estimate), so the fit was unweighted."))
+                  "Every sample was weighted equally (standard, unweighted limma fit).")
             } else if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
               .ratio <- if (.has(de$fit_scope_ratio) && !is.na(de$fit_scope_ratio))
                           formatC(as.numeric(de$fit_scope_ratio), format = "f", digits = 2) else NULL
@@ -2515,7 +2519,7 @@ hierarchical clustering distance only."))
           paste0(" (", as.integer(tv$df_residual), " residual df per protein)") else "",
         ", and assumes a common residual variance across conditions. ",
         if (isTRUE(tv$array_weights_applied))
-          paste0("That assumption was not left unchecked: sample weights were estimated ",
+          paste0("As an advanced setting, sample weights were estimated ",
                  "per condition with limma::arrayWeights (var.group = condition) and ",
                  "applied to the fit, so a condition with higher residual variance ",
                  "contributes proportionally less to the pooled estimate",
@@ -2528,7 +2532,10 @@ hierarchical clustering distance only."))
                           "median residual standard deviation was ",
                           signif(as.numeric(tv$residual_var_ratio), 3), ". ")
                  else ". ")
-        else "",
+        else if (isTRUE(tv$array_weights_requested))
+          paste0("Per-condition sample weights were requested (advanced setting) but could not be ",
+                 "estimated, so every sample was weighted equally. ")
+        else "Every sample was weighted equally (standard, unweighted limma fit). ",
         "Variance was moderated ",
         "by empirical Bayes with a mean-intensity trend and robust estimation (eBayes: ",
         "trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE), followed by Benjamini\u2013Hochberg FDR correction ",
@@ -3827,6 +3834,8 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
           { .advs <- advanced_methods_sentence(pd$advanced,
               n_imputed = if (identical(pd$advanced$imputation, "minprob"))
                 sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
@@ -4187,6 +4196,8 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
           { .advs <- advanced_methods_sentence(pd$advanced,
               n_imputed = if (identical(pd$advanced$imputation, "minprob"))
                 sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
@@ -4564,6 +4575,8 @@ hierarchical clustering distance only."))
           else NULL,
           { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
             if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
           { .advs <- advanced_methods_sentence(pd$advanced,
               n_imputed = if (identical(pd$advanced$imputation, "minprob"))
                 sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)

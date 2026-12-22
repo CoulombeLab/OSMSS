@@ -3,8 +3,8 @@
 # DIA or TMT proteins; phospho sites and the global proteome uploaded with them):
 # intensities before and after normalization, each sample
 # against the typical sample, missing values, sample correlation and
-# within-condition variability with the weights the limma test gives each
-# condition. Reads the cache of the active data source; changes nothing.
+# within-condition variability with the weight limma arrayWeights would give
+# each condition (the 4.0 test is unweighted unless the advanced setting is on). Reads the cache of the active data source; changes nothing.
 # Plot functions: qc_* in global.R.
 # Called from server.R as: server_qc(input, output, session, rv, logger)
 # ==============================================================================
@@ -136,14 +136,21 @@ server_qc <- function(input, output, session, rv, logger) {
   })
   output$qc_var_note <- renderUI({
     qc <- qc_data(); req(qc); v <- qc_var()
-    tags$p(class = "small text-muted fst-italic",
-      if (!is.null(v$weights))
-        "Weights from limma arrayWeights with one weight per condition (bridge channels left out), on the proteins quantified in every sample; the limma DE test estimates them the same way (its model can also hold batch, pairing or covariate terms, which can shift them slightly; Perseus LOD mode is unweighted)."
-      else if (isTRUE(v$weights_requested))
-        "No weights shown: they need at least 50 proteins quantified in every sample and two conditions with replicates. The DE test is then unweighted."
-      else if (startsWith(qc$source, "ptm"))
-        "The PTM test (limma) does not weight conditions, so no weights are shown."
-      else
-        "Label-free data are tested with proDA (or SAINTexpress / a background test for IP data), none of which weight conditions.")
+    tagList(
+      if (length(v$noisy))
+        tags$div(class = "alert alert-warning small py-2 mb-2",
+          tags$b(paste0("Condition", if (length(v$noisy) > 1L) "s " else " ",
+                        paste(v$noisy, collapse = ", "), if (length(v$noisy) > 1L) " are" else " is",
+                        " clearly noisier than the others")),
+          paste0(" (weight below ", QC_NOISY_WEIGHT, ", about twice the variance). Check those samples first. ",
+                 "If the extra noise is real, the upload wizard's Advanced settings offer “Sample weights in the test”, ",
+                 "which lets a noisier condition count less in the shared variance. OSMSS's default test weights every sample equally.")),
+      tags$p(class = "small text-muted fst-italic",
+        if (!is.null(v$weights))
+          "Weights: what limma arrayWeights (one weight per condition, bridge channels left out, on the features quantified in every sample) would give each condition. OSMSS's limma test is unweighted by default (standard limma) and uses such weights only when the Advanced setting “Sample weights in the test” is chosen in the upload wizard."
+        else if (isTRUE(v$weights_requested))
+          "No weights shown: they need at least 50 features quantified in every sample and two conditions with replicates."
+        else
+          "Label-free data are tested with proDA (or SAINTexpress / a background test for IP data), none of which weight conditions."))
   })
 }
