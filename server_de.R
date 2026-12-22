@@ -106,7 +106,7 @@ server_de <- function(input, output, session, rv, logger) {
   # SAINTexpress async task ----------------------------------------------------
   saint_de_task <- osmss_main_task(label = "Scoring interactions (SAINTexpress)\u2026", fun = function(
       cache, ctrl_label, cond_label, ctrl_cols, cond_cols,
-      bait_gene, cond_groups, saint_binary_path, logs_dir) {
+      bait_gene, cond_groups, saint_binary_path, logs_dir, prepared = NULL) {
     {
       compute_saint_de(
         cache             = cache,
@@ -117,12 +117,14 @@ server_de <- function(input, output, session, rv, logger) {
         bait_gene         = bait_gene,
         cond_groups       = cond_groups,
         saint_binary_path = saint_binary_path,
-        logs_dir          = logs_dir
+        logs_dir          = logs_dir,
+        prepared          = prepared
       )
     }
   })
 
   # SAINTexpress result observer -----------------------------------------------
+  .saint_pending_script <- NULL   # the step the running SAINTexpress came from
   observeEvent(saint_de_task$result(), {
     hide_async_overlay(session)
     result <- saint_de_task$result()
@@ -135,6 +137,8 @@ server_de <- function(input, output, session, rv, logger) {
       return()
     }
     de_rv$result_df     <- result$result_df
+    de_rv$script_target <- .saint_pending_script
+    de_rv$script_note   <- if (is.null(.saint_pending_script)) OSMSS_SCRIPT_NO_RECORD else NULL
     de_rv$gsea_from     <- NULL   # SAINTexpress is not in the step log
     de_rv$plot_data     <- result$plot_data
     de_rv$protein_df    <- result$result_df  # enables filtering by BFDR/SaintScore/Confidence
@@ -1653,41 +1657,32 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
-    # Subset + zero-variance filter (synchronous, fast)
-    protein_matrix <- cache$protein_matrix
-    all_cols  <- c(ctrl_cols, cond_cols)
-    avail     <- intersect(all_cols, colnames(protein_matrix))
-    if (length(avail) < length(all_cols)) {
-      missing <- setdiff(all_cols, colnames(protein_matrix))
-      showNotification(paste0("Columns not found in matrix: ",
-                               paste(missing, collapse = ", ")),
-                       type = "error")
-      return()
-    }
-    pm_sub   <- protein_matrix[, avail, drop = FALSE]
-    zero_var <- apply(pm_sub, 1, function(r) {
-      vals <- r[!is.na(r)]
-      length(vals) < 2
-    })
-    if (sum(!zero_var) < 5) {
-      showNotification("Too few variable proteins for SAINT analysis.", type = "error")
-      return()
-    }
-    # Build a trimmed cache with the filtered matrix for the worker
-    cache_sub <- cache
-    cache_sub$protein_matrix    <- pm_sub[!zero_var, , drop = FALSE]
-    cache_sub$pre_saint_input   <- nrow(pm_sub)
-    cache_sub$pre_saint_dropped <- sum(zero_var, na.rm = TRUE)
-
+    # SAINTexpress input (columns, proteins in >= 2 of them, bait removed,
+    # linear intensities): OSMSS 4.0 (A8) logs it as one step (saint_prepare_input,
+    # global.R), so the Script tab gives the data as they go to SAINTexpress
     if (identical(saint_de_task$status(), "running")) {
       showNotification("SAINTexpress is already running.", type = "warning")
       return()
     }
+    .saint_id <- paste0("saint input: ", cond_label, " vs ", ctrl_label)
+    st <- osmss_page_step(rv, "lf_dda", .saint_id, "saint_prepare_input",
+      args = list(cache = cache, ctrl_cols = ctrl_cols, cond_cols = cond_cols, bait_gene = bait_gene),
+      logger = logger)
+    prepared <- st$result
+    if (!is.null(prepared$error)) {
+      showNotification(prepared$error, type = "error")
+      return()
+    }
+    # Build a trimmed cache with the filtered matrix for the worker
+    cache_sub <- cache
+    cache_sub$protein_matrix    <- prepared$protein_matrix
+    cache_sub$pre_saint_input   <- prepared$n_input
+    cache_sub$pre_saint_dropped <- prepared$n_dropped
 
     logger(paste0("[SAINT] Running for bait=", bait_gene,
                   " ctrl=", ctrl_label, "(", length(ctrl_cols), " reps)",
                   " cond=", cond_label, "(", length(cond_cols), " reps)",
-                  " proteins=", sum(!zero_var)))
+                  " proteins=", nrow(prepared$protein_matrix)))
 
     # Resolve binary path and logs dir in main thread (absolute paths for worker)
     saint_bin  <- tryCatch(normalizePath(.saint_int_binary(), mustWork = FALSE),
@@ -1697,11 +1692,10 @@ observeEvent(input$prerun_bait_confirm, {
     if (!dir.exists(logs_dir)) logs_dir <- NULL
 
 
-    # OSMSS 4.0 (A8): the Script tab does not cover SAINTexpress (an outside
-    # program, installed separately) yet
-    de_rv$script_target <- NULL
-    de_rv$script_note   <- paste0("The Script tab does not cover SAINTexpress yet: it runs an outside program ",
-                                  "that OSMSS installs separately. The methods text names its version and settings.")
+    # OSMSS 4.0 (A8): the script stops at the SAINTexpress input (SAINTexpress
+    # itself is an outside program, installed separately); the Script tab
+    # switches to it when SAINTexpress has run (result observer)
+    .saint_pending_script <<- st$id
     saint_de_task$invoke(
       cache             = cache_sub,
       ctrl_label        = ctrl_label,
@@ -1711,7 +1705,8 @@ observeEvent(input$prerun_bait_confirm, {
       bait_gene         = bait_gene,
       cond_groups       = isolate(rv$lf_cond_groups),
       saint_binary_path = saint_bin,
-      logs_dir          = logs_dir
+      logs_dir          = logs_dir,
+      prepared          = prepared
     )
   }
 

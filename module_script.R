@@ -111,11 +111,41 @@ osmss_script_dependencies <- function(names, env = globalenv()) {
   paste0(nm, " <- ", .script_deparse(obj))
 }
 
+# Lines added after the run when the analysis continues outside R (by the
+# function of the last step): function(result variable, step) -> text lines.
+.SCRIPT_AFTER <- list(
+  ks_score = function(v, s) c("#",
+    "# ks_reference() reads the PhosR kinase motifs and substrates (the PhosR package must be installed); the",
+    "# first time, it saves them as 6 .rds files in data/KSEA under the current working folder."),
+  ks_full_activity = function(v, s) c("#",
+    "# ks_reference() reads the PhosR kinase motifs and substrates (the PhosR package must be installed); the",
+    "# first time, it saves them as 6 .rds files in data/KSEA under the current working folder."),
+  protein_coverage_compute = function(v, s) c("#",
+    "# The protein length and domains come from UniProt when the script runs (internet needed). A rerun can",
+    "# differ from OSMSS if UniProt has changed the entry since; without UniProt the length is the last",
+    "# covered residue and no domains are listed."),
+  saint_prepare_input = function(v, s) c(
+    "#",
+    "# OSMSS then scores these with SAINTexpress 3.6.3 (the SAINTexpress-int program, installed separately:",
+    "# https://sourceforge.net/projects/saint-apms/files/). To do the same, write the three input files",
+    "# (saint_write_input is in Part 1) and run SAINTexpress in that folder:",
+    paste0("#   saint_write_input(", v, ", \"saint_input\")   # writes bait.dat, prey.dat, interaction.dat"),
+    paste0("#   SAINTexpress-int -L ", length(s$args$ctrl_cols), " interaction.dat prey.dat bait.dat   # gives list.txt"),
+    "# OSMSS reads list.txt and adds fold changes and confidence tiers (compute_saint_de in global.R).")
+)
+# Functions a script needs besides its steps' own (used in the lines above).
+.SCRIPT_EXTRA_FNS <- list(saint_prepare_input = "saint_write_input")
+
 # What a page's Script tab says when the result shown has no step record.
 OSMSS_SCRIPT_NO_RECORD <- paste0("OSMSS has no step record for this result, so it cannot write its script. ",
   "This happens for an experiment saved before OSMSS 4.0, when the uploaded file could not be read again at ",
   "Summarize, or when the data were summarized again after this result was made. Upload and summarize the ",
   "data again, or run the analysis again, to get it.")
+# The same, for pages that start from their own upload (N=1, Kinase-Site, Cross-Experiment).
+OSMSS_SCRIPT_NO_RECORD_UPLOAD <- paste0("OSMSS has no step record for this result, so it cannot write its script. ",
+  "This happens when the uploaded file could not be read again as a recorded step, or when another file was ",
+  "uploaded since on a page that shares this record (Rank Fold Change and Trends Analysis share one). Upload ",
+  "the file again and run the analysis again to get it.")
 
 # The script behind step `target` of `log`. Returns list(functions, run) as
 # text, or list(error = "...") when the log cannot give a complete script.
@@ -138,6 +168,7 @@ osmss_script <- function(log, target, env = globalenv()) {
       "OSMSS 4.0, which has no record of how its summary was made: upload the data again to get the full script.")))
   vars <- stats::setNames(.script_var(sids), sids)
   fns  <- unique(vapply(steps, `[[`, "", "fn"))
+  fns  <- unique(c(fns, .SCRIPT_EXTRA_FNS[[steps[[length(steps)]]$fn]]))
   dep  <- osmss_script_dependencies(fns, env)
   objs <- dep$objects
   # Constants first (functions may refer to them when called, not when defined)
@@ -202,6 +233,7 @@ osmss_script <- function(log, target, env = globalenv()) {
   }
   run <- c(run, "",
     paste0("# The result: ", vars[[target]], " (the same object OSMSS used to show this analysis)."),
+    if (is.function(.SCRIPT_AFTER[[steps[[length(steps)]]$fn]])) .SCRIPT_AFTER[[steps[[length(steps)]]$fn]](vars[[target]], steps[[length(steps)]]),
     "# ==== End of part 2 ============================================================")
   list(functions = functions, run = paste(run, collapse = "\n"), target_var = vars[[target]],
        n_steps = length(steps), n_objects = length(objs))

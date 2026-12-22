@@ -940,6 +940,7 @@ server <- function(input, output, session) {
       # Store in shared rv
       rv$pd_protein_headers  <- protein_headers
       rv$pd_raw_lines        <- all_lines
+      rv$pd_raw_path         <- csv_path   # OSMSS 4.0 (A8): Protein Coverage's Script reads it again
       rv$pd_protein_line_idx <- protein_idx
       rv$pd_ratio_cols       <- ratio_cols
       rv$pd_pval_cols        <- pval_cols
@@ -1023,9 +1024,21 @@ server <- function(input, output, session) {
 
 
 
+  # OSMSS 4.0 (A8): the N=1 pages' file is read again as the first logged step
+  # (rv$ss_step_log), so Rank Fold Change and Trends Analysis get a Script tab.
+  .ss_read_logged <- function(fi) {
+    rv$ss_step_log <- NULL; rv$ss_read <- NULL
+    rd <- tryCatch(osmss_run_read(id = "read", fn = "lf_read_input", path = fi$datapath,
+                                  role = "Proteome Discoverer proteins (.csv)", args = list(program = "pd"),
+                                  logger = logger),
+                   error = function(e) { logger(paste0("[Step log] N=1 file not read again: ", conditionMessage(e))); NULL })
+    if (!is.null(rd)) { rv$ss_step_log <- rd$log; rv$ss_read <- rd$result }
+  }
+
   observeEvent(input$rfc_csv_file, {
     req(input$rfc_csv_file)
     parse_pd_csv(input$rfc_csv_file)
+    .ss_read_logged(input$rfc_csv_file)
     # Populate Single-Shot shared state from the freshly parsed rv$pd_* fields
     rv$ss_pd_protein_headers  <- rv$pd_protein_headers
     rv$ss_pd_raw_lines        <- rv$pd_raw_lines
@@ -1039,6 +1052,7 @@ server <- function(input, output, session) {
   observeEvent(input$trd_csv_file, {
     req(input$trd_csv_file)
     parse_pd_csv(input$trd_csv_file)
+    .ss_read_logged(input$trd_csv_file)
     # Populate Single-Shot shared state from the freshly parsed rv$pd_* fields
     rv$ss_pd_protein_headers  <- rv$pd_protein_headers
     rv$ss_pd_raw_lines        <- rv$pd_raw_lines
@@ -1805,6 +1819,7 @@ server <- function(input, output, session) {
       rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       rv$pd_levels_available   <- "protein"
       rv$pd_raw_lines          <- cv$lines
+      rv$pd_raw_path           <- NULL       # converted in memory: no file to read again
       rv$pd_protein_line_idx   <- cv$protein_idx
       rv$pd_protein_headers    <- cv$headers
       rv$pd_other_cols         <- cv$headers

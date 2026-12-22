@@ -98,45 +98,15 @@ server_ptm_trends <- function(input, output, session, rv, logger) {
                       else "ptm_trends"
                     })
 
+  scriptServer("ptm_trnd_script",
+    log_fn    = reactive({ t <- ptrnd$script; if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(ptrnd$script$id),
+    note_fn   = reactive(if (is.null(ptrnd$script) && !is.null(ptrnd$zscore_wide))
+                           ptrnd$script_note %||% OSMSS_SCRIPT_NO_RECORD else NULL))
+
   # ── Local helpers ──────────────────────────────────────────────────────────
 
-  # Schwaemmle-Jensen fuzzifier estimate: the published empirical formula of
-  # Schwaemmle and Jensen, Bioinformatics 26(22), 2841-2848, 2010, for a matrix
-  # of N rows and D columns:
-  #     m = 1 + (1418/N + 22.05) * D^(-2) + (12.33/N + 0.243) * D^(-0.0406*ln(N) - 0.1134)
-  # ln is the natural logarithm (R's log()). The estimate depends only on the
-  # SHAPE of the matrix, never on its values. It gives the same value as
-  # Mfuzz::mestimate(); the formula is written out here so that no package
-  # dependency is introduced.
-  .sj_fuzzifier <- function(mat) {
-    if (is.null(mat)) return(NA_real_)
-    N <- nrow(mat); D <- ncol(mat)
-    if (is.null(N) || is.null(D) || N < 2L || D < 2L) return(NA_real_)
-    1 + (1418/N + 22.05) * D^(-2) +
-        (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
-  }
-  .parse_ptm_id <- function(ptm_id) {
-    s <- as.character(ptm_id)
-    # Match _<Site>_<Modification> from the right (site = letter + digits)
-    m <- regmatches(s, regexpr("_[A-Za-z][0-9]+_[^_]+$", s))
-    if (length(m) == 1L && nchar(m) > 0L) {
-      acc <- sub(m, "", s, fixed = TRUE)
-      parts <- strsplit(substring(m, 2L), "_", fixed = TRUE)[[1]]
-      list(accession = acc, site = parts[1], modification = paste(parts[-1], collapse = "_"))
-    } else {
-      # Fallback for IDs without the expected pattern
-      parts <- strsplit(s, "_", fixed = TRUE)[[1]]
-      if (length(parts) >= 3) {
-        list(accession = parts[1],
-             site = parts[2],
-             modification = paste(parts[3:length(parts)], collapse = "_"))
-      } else if (length(parts) == 2) {
-        list(accession = parts[1], site = parts[2], modification = "")
-      } else {
-        list(accession = ptm_id, site = "", modification = "")
-      }
-    }
-  }
+  # Schwaemmle-Jensen fuzzifier estimate and site-ID parser: global.R
 
   # ===========================================================================
   # SYNC: Inherit from PTM DE (parsed files + design + built tables)
@@ -346,541 +316,39 @@ server_ptm_trends <- function(input, output, session, rv, logger) {
       ptrnd$highlight_ptm  <- NULL
 
       withProgress(message = "Running DIA PTM Trend Analysis...", value = 0.1, {
-        # Cluster the cache's primary layer: the stoichiometry-adjusted matrix, or the
-        # absolute PTM matrix for a PTM-only cache (ptm_primary_layer()).  In PTM-only
-        # mode the row keys are absolute site IDs, so adj_to_abs is the identity, and
-        # the separate Total PTM clustering below is skipped as it would repeat this one.
-        .primary   <- ptm_primary_layer(cache)
-        adj_mat    <- if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix
-        design_df  <- cache$design_df
-        site_gene  <- cache$site_to_gene
-        adj_to_abs <- cache$adj_to_abs_map %||% setNames(rownames(adj_mat), rownames(adj_mat))
-
-        # Keep only samples in cond_order
-        use_samples <- design_df$sample_name[design_df$condition %in% cond_order]
-        use_samples <- intersect(use_samples, colnames(adj_mat))
-        adj_mat     <- adj_mat[, use_samples, drop = FALSE]
-
-        # ── Site eligibility: per-replicate valid-value rule, NO imputation ──
-        # Clustering needs a complete condition profile, so the rule is applied to
-        # EVERY condition.  This is deliberately stricter than the DE filter, which
-        # requires only one of the two contrasted groups to pass, because limma can
-        # fit on available observations and cmeans cannot.
-        #   standard: min(max(2, ceiling(0.5 * n)), n) valid values per condition
-        #   strict  : n valid values per condition (complete cases)
-        # The inner min() is a degeneracy guard: at n = 1 the floor of 2 is
-        # unsatisfiable and would exclude every site.
-        .strict_mode <- identical(ptrnd$stringency, "strict")
-        .cond_samps_list <- lapply(cond_order, function(cond) {
-          intersect(design_df$sample_name[design_df$condition == cond], use_samples)
-        })
-        names(.cond_samps_list) <- cond_order
-        .min_valid_eff <- vapply(cond_order, function(cond) {
-          n_s <- length(.cond_samps_list[[cond]])
-          if (n_s == 0L) return(NA_integer_)
-          if (.strict_mode) as.integer(n_s)
-          else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
-        }, integer(1))
-        names(.min_valid_eff) <- cond_order
-
-        .degenerate <- cond_order[!is.na(.min_valid_eff) &
-                                    vapply(cond_order, function(cond)
-                                      length(.cond_samps_list[[cond]]) < 2L, logical(1))]
-        if (length(.degenerate) > 0)
-          logger(paste0("PTM Trends [DIA PTM]: WARNING: condition(s) ",
-                        paste(.degenerate, collapse = ", "),
-                        " have fewer than 2 samples, so the valid-value threshold ",
-                        "degenerates to 1 for them."))
-
-        .empty_conds <- cond_order[is.na(.min_valid_eff)]
-        if (length(.empty_conds) > 0) {
-          showNotification(paste0("Condition(s) with no samples in the cache: ",
-                                  paste(.empty_conds, collapse = ", "),
-                                  ". Adjust the condition order or re-run the wizard."),
-                           type = "error", duration = 10)
-          return()
+        # DE-significant sites (adj.p < 0.05 in the clustered table of any stored
+        # contrast), for the optional site gate
+        de_store <- rv$dia_ptm_de_results
+        .primary <- ptm_primary_layer(cache)
+        de_sig_ids <- if (identical(ptrnd$site_gate, "de_sig") && length(de_store))
+          unique(as.character(unlist(lapply(de_store, function(res) {
+            tb <- res[[.primary]]
+            if (is.null(tb) || !all(c("PTM_ID", "adj.pvalue") %in% colnames(tb))) return(character(0))
+            as.character(tb$PTM_ID[!is.na(tb$adj.pvalue) & tb$adj.pvalue < 0.05])
+          })))) else NULL
+        # OSMSS 4.0 (A8): one logged step (ptm_trends_compute, global.R)
+        st <- osmss_page_step(rv, if (identical(ptrnd$design_option, "tmt_ptm")) "tmt_ptm" else "dia_ptm",
+          "ptm trend clusters", "ptm_trends_compute",
+          args = list(cache = cache, cond_order = cond_order, k = k,
+                      stringency = if (identical(ptrnd$stringency, "strict")) "strict" else "standard",
+                      site_gate = ptrnd$site_gate %||% "none",
+                      de_sig_ids = de_sig_ids, de_n_contrasts = length(de_store),
+                      fuzz_auto = .m_auto, fuzziness = fuzziness_input),
+          logger = logger)
+        r <- st$result
+        for (w in r$warnings) showNotification(w, type = "warning", duration = 8)
+        ptrnd$total_zscore_df     <- NULL
+        ptrnd$total_cluster_means <- NULL
+        for (nm in setdiff(names(r), c("error", "warnings", "provenance", "n_clusters")))
+          ptrnd[[nm]] <- r[[nm]]
+        if (!is.null(r$error)) {
+          showNotification(r$error, type = "error", duration = 10)
+          return()   # the previous result and its Script stay
         }
-
-        .cond_valid <- vapply(cond_order, function(cond) {
-          samps <- .cond_samps_list[[cond]]
-          rowSums(!is.na(adj_mat[, samps, drop = FALSE])) >= .min_valid_eff[[cond]]
-        }, logical(nrow(adj_mat)))
-        keep_rows <- if (is.matrix(.cond_valid)) apply(.cond_valid, 1, all)
-                     else all(.cond_valid)
-        names(keep_rows) <- rownames(adj_mat)
-
-        # ── Excluded-site ledger: sparse sites leave the figure, not the app ──
-        .excl_ids <- rownames(adj_mat)[!keep_rows]
-        if (length(.excl_ids) > 0) {
-          .excl_detected <- vapply(cond_order, function(cond) {
-            rowSums(!is.na(adj_mat[.excl_ids, .cond_samps_list[[cond]], drop = FALSE]))
-          }, numeric(length(.excl_ids)))
-          if (!is.matrix(.excl_detected))
-            .excl_detected <- matrix(.excl_detected, nrow = length(.excl_ids),
-                                     dimnames = list(.excl_ids, cond_order))
-          .excl_df <- data.frame(PTM_ID = .excl_ids, stringsAsFactors = FALSE)
-          for (cond in cond_order)
-            .excl_df[[paste0("Detected_", cond)]] <-
-              paste0(.excl_detected[, cond], "/", length(.cond_samps_list[[cond]]))
-          .excl_df$Reason <- paste0(
-            "below ", if (.strict_mode) "strict" else "standard",
-            " valid-value threshold in >= 1 condition")
-          ptrnd$excluded_df <- .excl_df
-        } else {
-          ptrnd$excluded_df <- data.frame()
-        }
-        ptrnd$n_omitted   <- length(.excl_ids)
-        ptrnd$n_imputed   <- 0L
-        ptrnd$lod_value   <- NA_real_
-        ptrnd$stringency_effective <- .min_valid_eff
-        logger(paste0("PTM Trends [DIA PTM]: eligibility (",
-                      if (.strict_mode) "strict" else "standard", ") = ",
-                      paste0(names(.min_valid_eff), ":", as.integer(.min_valid_eff),
-                             collapse = ", "),
-                      "; ", sum(keep_rows), " of ", nrow(adj_mat),
-                      " sites retained, ", length(.excl_ids), " excluded."))
-
-        adj_mat <- adj_mat[keep_rows, , drop = FALSE]
-
-        # ── Optional gate: cluster only sites with a DE hit ────────────────
-        # Row z-scoring forces every profile to unit amplitude, so without a gate a
-        # site moving 0.05 log2 across the experiment is drawn with the same shape
-        # and weight as one moving 3.  Off by default; when on, a site qualifies if
-        # it reaches adj.p < 0.05 in the table being clustered (ADJUSTED, or ABSOLUTE
-        # PTM for a PTM-only cache) of any stored contrast.
-        # Applied AFTER the eligibility filter so the excluded-site ledger keeps
-        # meaning "failed the valid-value rule" and is not polluted with
-        # "not significant".
-        ptrnd$site_gate_applied <- NULL
-        if (identical(ptrnd$site_gate, "de_sig")) {
-          de_store <- rv$dia_ptm_de_results
-          if (is.null(de_store) || length(de_store) == 0L) {
-            showNotification(paste0("Site gate is set to 'DE-significant only' but no PTM DE ",
-                                    "result is stored. Clustering all eligible sites instead."),
-                             type = "warning", duration = 8)
-            ptrnd$site_gate_applied <- "requested de_sig; no DE result stored; gate not applied"
-            logger("PTM Trends [DIA PTM]: de_sig gate requested but no DE result stored - not applied.")
-          } else {
-            sig_ids <- unique(unlist(lapply(de_store, function(res) {
-              tb <- res[[.primary]]
-              if (is.null(tb) || !all(c("PTM_ID", "adj.pvalue") %in% colnames(tb)))
-                return(character(0))
-              as.character(tb$PTM_ID[!is.na(tb$adj.pvalue) & tb$adj.pvalue < 0.05])
-            })))
-            n_before <- nrow(adj_mat)
-            hit      <- rownames(adj_mat) %in% sig_ids
-            if (sum(hit) < k) {
-              showNotification(paste0("Only ", sum(hit), " DE-significant site(s) - fewer than ",
-                                      "k = ", k, ". Clustering all eligible sites instead."),
-                               type = "warning", duration = 8)
-              ptrnd$site_gate_applied <- paste0("requested de_sig; only ", sum(hit),
-                                                " hits (< k); gate not applied")
-              logger(paste0("PTM Trends [DIA PTM]: de_sig gate found ", sum(hit),
-                            " hits, fewer than k = ", k, " - not applied."))
-            } else {
-              adj_mat <- adj_mat[hit, , drop = FALSE]
-              ptrnd$site_gate_applied <- paste0("de_sig across ", length(de_store),
-                                                " contrast(s): ", n_before, " -> ", nrow(adj_mat),
-                                                " sites")
-              logger(paste0("PTM Trends [DIA PTM]: de_sig gate ", n_before, " -> ",
-                            nrow(adj_mat), " sites (adj.p < 0.05 in >= 1 stored contrast)."))
-            }
-          }
-        }
-
-        # Per-condition mean (for trend profile)
-        cond_means_list <- lapply(cond_order, function(cond) {
-          cond_samps <- .cond_samps_list[[cond]]
-          apply(adj_mat[, cond_samps, drop = FALSE], 1, mean, na.rm = TRUE)
-        })
-        mean_mat  <- do.call(cbind, cond_means_list)
-        colnames(mean_mat) <- cond_order
-        rownames(mean_mat) <- rownames(adj_mat)
-        # Drop rows with no between-condition variation, matching the total-PTM
-        # path below. Such a row z-scores to all zeros (the sd == 0 branch of the
-        # z-score step) and would otherwise sit at the origin and anchor a cluster
-        # centroid while carrying no trend information.
-        .adj_rv <- apply(mean_mat, 1, var)
-        .adj_rv[is.na(.adj_rv)] <- 0
-        n_zero_var_adj <- sum(.adj_rv <= 0)
-        if (n_zero_var_adj > 0L) {
-          mean_mat <- mean_mat[.adj_rv > 0, , drop = FALSE]
-          logger(paste0("PTM Trends [DIA PTM]: ", n_zero_var_adj,
-                        " site(s) had zero between-condition variance and were ",
-                        "excluded from clustering."))
-        }
-        n_sites_cl <- nrow(mean_mat)
-
-        if (n_sites_cl < k) {
-          showNotification(paste0("Too few sites (", n_sites_cl, ") for ", k, " clusters."),
-                           type = "error", duration = 10)
-          return()
-        }
-
-        # Z-score rows (always done for trend clustering).  Every retained row is
-        # complete by construction, so no NA can survive to the clustering step and
-        # nothing is filled in.
-        mean_mat_z <- t(apply(mean_mat, 1, function(r) {
-          s <- sd(r)
-          if (is.na(s) || s == 0) return(rep(0, length(r)))
-          (r - mean(r)) / s
-        }))
-        colnames(mean_mat_z) <- cond_order
-        rownames(mean_mat_z) <- rownames(mean_mat)
-
-        .m_est_adj  <- .sj_fuzzifier(mean_mat_z)
-        .m_manual   <- !.m_auto && !is.na(fuzziness_input)
-        fuzziness_m <- if (.m_manual) fuzziness_input
-                       else if (is.finite(.m_est_adj) && .m_est_adj > 1) .m_est_adj
-                       else 2.0
-        fuzzifier_source <- if (.m_manual) "user-specified"
-                            else if (is.finite(.m_est_adj) && .m_est_adj > 1)
-                              "estimated (Schwaemmle-Jensen)"
-                            else "fallback 2.0 (estimate unavailable)"
-        logger(paste0("PTM Trends [DIA PTM]: fuzzifier m = ", signif(fuzziness_m, 4),
-                      " (", fuzzifier_source, "; estimate = ",
-                      if (is.finite(.m_est_adj)) signif(.m_est_adj, 4) else "NA", ")."))
-
-        incProgress(0.4, detail = "Fuzzy c-means clustering...")
-        # cmeans initialises by sampling k rows at random.  Seeded so that a re-run
-        # on the same cache reproduces the same partition; matches the seed used by
-        # the DE route's impute.knn call.
-        set.seed(42L)
-        cm_res <- tryCatch(
-          e1071::cmeans(mean_mat_z, centers = k, m = fuzziness_m,
-                        iter.max = 200, method = "cmeans"),
-          error = function(e) NULL
-        )
-        if (is.null(cm_res)) {
-          showNotification("Fuzzy c-means failed.", type = "error"); return()
-        }
-
-        # Build gene annotation
-        gene_vec <- vapply(rownames(mean_mat_z), function(adj_id) {
-          abs_id <- adj_to_abs[adj_id]
-          if (!is.na(abs_id) && abs_id %in% names(site_gene)) site_gene[[abs_id]]
-          # Modification-agnostic fallback: the previous expression was anchored on
-          # "_Phospho" and returned the key unchanged for any other modification.
-          else .parse_ptm_id(adj_id)$accession
-        }, character(1))
-        # site_to_gene may carry every mapped protein, semicolon-joined. Display the
-        # primary gene, as the DE and Single modules do.
-        gene_vec <- vapply(strsplit(gene_vec, ";", fixed = TRUE),
-                           `[`, character(1), 1L)
-
-        cluster_assign <- cm_res$cluster
-        membership_mat <- cm_res$membership
-        membership_max <- apply(membership_mat, 1, max)
-
-        trend_result <- data.frame(
-          PTM_ID          = rownames(mean_mat_z),
-          Gene            = gene_vec,
-          Cluster         = cluster_assign,
-          Max_Membership  = membership_max,
-          stringsAsFactors = FALSE
-        )
-        trend_result <- cbind(trend_result, as.data.frame(mean_mat_z))
-
-        ptrnd$trend_result    <- trend_result
-        ptrnd$trend_mat_z     <- mean_mat_z
-        ptrnd$cluster_assign  <- cluster_assign
-        ptrnd$membership_mat  <- membership_mat
-        ptrnd$cond_order      <- cond_order
-        ptrnd$n_sites_clustered <- n_sites_cl
-
-        # ── Build long_df / cluster_means in the same format the renders expect ──
-        {
-          adj_ids    <- rownames(mean_mat_z)
-          n_sites_d  <- length(adj_ids)
-          n_conds_d  <- length(cond_order)
-
-          parsed_d    <- lapply(adj_ids, function(aid) {
-            abs_id <- adj_to_abs[aid]
-            if (!is.na(abs_id) && abs_id != "") .parse_ptm_id(abs_id)
-            else .parse_ptm_id(aid)
-          })
-          accessions_d <- vapply(parsed_d, function(x) x$accession,   character(1))
-          sites_d      <- vapply(parsed_d, function(x) x$site,        character(1))
-          mods_d       <- vapply(parsed_d, function(x) x$modification, character(1))
-          ptm_labels_d <- paste0(gene_vec, "_", sites_d)
-
-          long_df <- data.frame(
-            PTM_ID       = rep(adj_ids,      each  = n_conds_d),
-            PTM_Label    = rep(ptm_labels_d, each  = n_conds_d),
-            Gene         = rep(gene_vec,     each  = n_conds_d),
-            Accession    = rep(accessions_d, each  = n_conds_d),
-            Site         = rep(sites_d,      each  = n_conds_d),
-            Modification = rep(mods_d,       each  = n_conds_d),
-            Condition    = rep(cond_order,   times = n_sites_d),
-            CondIdx      = rep(seq_len(n_conds_d), times = n_sites_d),
-            ZScore       = as.vector(t(mean_mat_z)),
-            Cluster      = rep(cluster_assign, each = n_conds_d),
-            Membership   = rep(membership_max, each = n_conds_d),
-            stringsAsFactors = FALSE
-          )
-
-          cluster_means_d <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
-                                       data = long_df, FUN = mean)
-          colnames(cluster_means_d)[colnames(cluster_means_d) == "ZScore"] <- "MeanZ"
-
-          cluster_info_d <- as.data.frame(table(Cluster = cluster_assign))
-          colnames(cluster_info_d) <- c("Cluster", "n_sites")
-          cluster_info_d$Cluster <- as.integer(as.character(cluster_info_d$Cluster))
-
-          # Sort clusters by mean at last condition
-          last_row <- cluster_means_d[cluster_means_d$CondIdx == n_conds_d, ]
-          cl_order <- last_row$Cluster[order(-last_row$MeanZ)]
-          cl_map   <- setNames(seq_along(cl_order), cl_order)
-
-          long_df$Cluster         <- cl_map[as.character(long_df$Cluster)]
-          cluster_means_d$Cluster <- cl_map[as.character(cluster_means_d$Cluster)]
-          cluster_info_d$Cluster  <- cl_map[as.character(cluster_info_d$Cluster)]
-
-          cl_labels <- paste0(
-            "Cluster ", cluster_info_d$Cluster[order(cluster_info_d$Cluster)],
-            " (n=", cluster_info_d$n_sites[order(cluster_info_d$Cluster)], ")")
-          long_df$ClusterLabel <- factor(
-            paste0("Cluster ", long_df$Cluster,
-                   " (n=", cluster_info_d$n_sites[
-                     match(long_df$Cluster, cluster_info_d$Cluster)], ")"),
-            levels = cl_labels)
-          cluster_means_d$ClusterLabel <- factor(
-            paste0("Cluster ", cluster_means_d$Cluster,
-                   " (n=", cluster_info_d$n_sites[
-                     match(cluster_means_d$Cluster, cluster_info_d$Cluster)], ")"),
-            levels = cl_labels)
-
-          long_df$Condition         <- factor(long_df$Condition,         levels = cond_order)
-          cluster_means_d$Condition <- factor(cluster_means_d$Condition, levels = cond_order)
-
-          zscore_wide_d <- as.data.frame(mean_mat_z)
-          colnames(zscore_wide_d) <- paste0("ZScore_", cond_order)
-          zscore_wide_d$PTM_ID       <- adj_ids
-          zscore_wide_d$PTM_Label    <- ptm_labels_d
-          zscore_wide_d$Gene         <- gene_vec
-          zscore_wide_d$Accession    <- accessions_d
-          zscore_wide_d$Site         <- sites_d
-          zscore_wide_d$Modification <- mods_d
-          zscore_wide_d$Cluster      <- cl_map[as.character(cluster_assign)]
-          zscore_wide_d$MaxMembership <- membership_max
-
-          ptrnd$zscore_df           <- long_df
-          ptrnd$cluster_means       <- cluster_means_d
-          ptrnd$cluster_info        <- cluster_info_d
-          avg_wide_d <- as.data.frame(mean_mat)
-          colnames(avg_wide_d) <- paste0("MeanLog2_", cond_order)
-
-          ptrnd$zscore_wide         <- zscore_wide_d
-          ptrnd$avg_wide            <- avg_wide_d
-          ptrnd$memberships         <- membership_mat
-
-          # ── Total PTM trends: cluster on ptm_abs_matrix (unadjusted absolute abundance) ──
-          # Not in PTM-only mode, where the clustering above already used this matrix.
-          ptrnd$total_zscore_df     <- NULL
-          ptrnd$total_cluster_means <- NULL
-          tryCatch({
-            abs_mat <- cache$ptm_abs_matrix
-            if (.primary == "adjusted" && !is.null(abs_mat) && nrow(abs_mat) > 0) {
-              t_use_samps <- intersect(use_samples, colnames(abs_mat))
-              abs_mat_f   <- abs_mat[, t_use_samps, drop = FALSE]
-
-              # Per-condition means
-              t_means_list <- lapply(cond_order, function(cond) {
-                cs <- design_df$sample_name[design_df$condition == cond]
-                cs <- intersect(cs, t_use_samps)
-                if (length(cs) == 0) return(rep(NA_real_, nrow(abs_mat_f)))
-                apply(abs_mat_f[, cs, drop = FALSE], 1, mean, na.rm = TRUE)
-              })
-              t_mean_mat <- do.call(cbind, t_means_list)
-              colnames(t_mean_mat) <- cond_order
-              rownames(t_mean_mat) <- rownames(abs_mat_f)
-
-              # Same per-replicate eligibility rule as the adjusted path, evaluated
-              # on the absolute matrix.  No imputation.
-              t_cond_samps <- lapply(cond_order, function(cond)
-                intersect(design_df$sample_name[design_df$condition == cond], t_use_samps))
-              names(t_cond_samps) <- cond_order
-              t_min_valid <- vapply(cond_order, function(cond) {
-                n_s <- length(t_cond_samps[[cond]])
-                if (n_s == 0L) return(NA_integer_)
-                if (.strict_mode) as.integer(n_s)
-                else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
-              }, integer(1))
-              names(t_min_valid) <- cond_order
-              t_cv <- vapply(cond_order, function(cond) {
-                samps <- t_cond_samps[[cond]]
-                if (length(samps) == 0L) return(rep(FALSE, nrow(abs_mat_f)))
-                rowSums(!is.na(abs_mat_f[, samps, drop = FALSE])) >= t_min_valid[[cond]]
-              }, logical(nrow(abs_mat_f)))
-              t_keep <- if (is.matrix(t_cv)) apply(t_cv, 1, all) else all(t_cv)
-              t_mean_mat <- t_mean_mat[t_keep, , drop = FALSE]
-              logger(paste0("PTM Trends [DIA PTM Total]: ", sum(t_keep), " of ",
-                            length(t_keep), " absolute sites passed eligibility."))
-
-              if (nrow(t_mean_mat) >= k) {
-                # Variance filter: drop rows with no between-condition variation at
-                # all.  Retained because a zero-variance row z-scores to all zeros
-                # and would otherwise anchor a cluster centroid.
-                t_rv <- apply(t_mean_mat, 1, var)
-                t_rv[is.na(t_rv)] <- 0
-                t_mean_mat <- t_mean_mat[t_rv > 0, , drop = FALSE]
-
-                # Z-score.  Rows are complete by construction after the eligibility
-                # filter above; nothing is filled in.
-                t_zscore_mat <- t(apply(t_mean_mat, 1, function(r) {
-                  s <- sd(r)
-                  if (is.na(s) || s == 0) return(rep(0, length(r)))
-                  (r - mean(r)) / s
-                }))
-                colnames(t_zscore_mat) <- cond_order
-                rownames(t_zscore_mat) <- rownames(t_mean_mat)
-                t_abs_ids    <- rownames(t_zscore_mat)
-                t_n_sites    <- nrow(t_zscore_mat)
-                t_k          <- max(2L, min(k, t_n_sites - 1L))
-                if (!identical(as.integer(t_k), as.integer(k)))
-                  logger(paste0("PTM Trends [DIA PTM Total]: k reduced from ", k,
-                                " to ", t_k, " (", t_n_sites,
-                                " sites available after eligibility)."))
-
-                if (t_n_sites >= 2) {
-                  # Own estimate: the total matrix has a different row count, and
-                  # the estimate is a function of matrix shape.
-                  .m_est_tot <- .sj_fuzzifier(t_zscore_mat)
-                  t_fuzz     <- if (!.m_auto && !is.na(fuzziness_input)) fuzziness_input
-                                else if (is.finite(.m_est_tot) && .m_est_tot > 1) .m_est_tot
-                                else 2.0
-                  logger(paste0("PTM Trends [DIA PTM Total]: fuzzifier m = ",
-                                signif(t_fuzz, 4), "."))
-                  set.seed(42L)
-                  t_cl_res   <- e1071::cmeans(t_zscore_mat, centers = t_k, m = t_fuzz,
-                                              method = "cmeans", iter.max = 200)
-                  t_clusters <- t_cl_res$cluster
-                  t_mems     <- t_cl_res$membership
-                  t_mem_max  <- apply(t_mems, 1, max)
-
-                  # Gene annotation via site_gene (abs_ids are like P12345_S55_Phospho)
-                  t_parsed <- lapply(t_abs_ids, .parse_ptm_id)
-                  t_accs   <- vapply(t_parsed, function(x) x$accession,    character(1))
-                  t_sites  <- vapply(t_parsed, function(x) x$site,         character(1))
-                  t_mods   <- vapply(t_parsed, function(x) x$modification, character(1))
-                  t_genes  <- vapply(t_abs_ids, function(aid) {
-                    g <- site_gene[aid]
-                    if (!is.na(g) && nzchar(g)) g
-                    # Modification-agnostic fallback, as in the adjusted path above.
-                    else .parse_ptm_id(aid)$accession
-                  }, character(1))
-                  # site_to_gene may carry every mapped protein, semicolon-joined.
-                  # Display the primary gene, as the DE and Single modules do.
-                  t_genes  <- vapply(strsplit(t_genes, ";", fixed = TRUE),
-                                     `[`, character(1), 1L)
-                  t_lbls   <- paste0(t_genes, "_", t_sites)
-                  t_n_conds <- length(cond_order)
-
-                  t_long_df <- data.frame(
-                    PTM_ID       = rep(t_abs_ids,  each  = t_n_conds),
-                    PTM_Label    = rep(t_lbls,     each  = t_n_conds),
-                    Gene         = rep(t_genes,    each  = t_n_conds),
-                    Accession    = rep(t_accs,     each  = t_n_conds),
-                    Site         = rep(t_sites,    each  = t_n_conds),
-                    Modification = rep(t_mods,     each  = t_n_conds),
-                    Condition    = rep(cond_order, times = t_n_sites),
-                    CondIdx      = rep(seq_len(t_n_conds), times = t_n_sites),
-                    ZScore       = as.vector(t(t_zscore_mat)),
-                    Cluster      = rep(t_clusters, each  = t_n_conds),
-                    Membership   = rep(t_mem_max,  each  = t_n_conds),
-                    stringsAsFactors = FALSE
-                  )
-
-                  t_cmeans <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
-                                        data = t_long_df, FUN = mean)
-                  colnames(t_cmeans)[colnames(t_cmeans) == "ZScore"] <- "MeanZ"
-
-                  t_cinfo <- as.data.frame(table(Cluster = t_clusters))
-                  colnames(t_cinfo) <- c("Cluster", "n_sites")
-                  t_cinfo$Cluster   <- as.integer(as.character(t_cinfo$Cluster))
-
-                  # Sort clusters by mean at last condition
-                  t_last  <- t_cmeans[t_cmeans$CondIdx == t_n_conds, ]
-                  t_ord   <- t_last$Cluster[order(-t_last$MeanZ)]
-                  t_cmap  <- setNames(seq_along(t_ord), t_ord)
-
-                  t_long_df$Cluster <- t_cmap[as.character(t_long_df$Cluster)]
-                  t_cmeans$Cluster  <- t_cmap[as.character(t_cmeans$Cluster)]
-                  t_cinfo$Cluster   <- t_cmap[as.character(t_cinfo$Cluster)]
-
-                  t_cl_lbls <- paste0(
-                    "Cluster ", t_cinfo$Cluster[order(t_cinfo$Cluster)],
-                    " (n=",    t_cinfo$n_sites[order(t_cinfo$Cluster)], ")")
-                  t_long_df$ClusterLabel <- factor(
-                    paste0("Cluster ", t_long_df$Cluster,
-                           " (n=", t_cinfo$n_sites[match(t_long_df$Cluster, t_cinfo$Cluster)], ")"),
-                    levels = t_cl_lbls)
-                  t_cmeans$ClusterLabel <- factor(
-                    paste0("Cluster ", t_cmeans$Cluster,
-                           " (n=", t_cinfo$n_sites[match(t_cmeans$Cluster, t_cinfo$Cluster)], ")"),
-                    levels = t_cl_lbls)
-
-                  t_long_df$Condition  <- factor(t_long_df$Condition,  levels = cond_order)
-                  t_cmeans$Condition   <- factor(t_cmeans$Condition,   levels = cond_order)
-
-                  t_zscore_wide_d <- as.data.frame(t_zscore_mat)
-                  colnames(t_zscore_wide_d) <- paste0("ZScore_", cond_order)
-                  t_zscore_wide_d$PTM_ID        <- t_abs_ids
-                  t_zscore_wide_d$PTM_Label     <- t_lbls
-                  t_zscore_wide_d$Gene          <- t_genes
-                  t_zscore_wide_d$Accession     <- t_accs
-                  t_zscore_wide_d$Site          <- t_sites
-                  t_zscore_wide_d$Modification  <- t_mods
-                  t_zscore_wide_d$Cluster       <- t_cmap[as.character(t_clusters)]
-                  t_zscore_wide_d$MaxMembership <- t_mem_max
-
-                  t_avg_wide_d <- as.data.frame(t_mean_mat[t_abs_ids, , drop = FALSE])
-                  colnames(t_avg_wide_d) <- paste0("MeanLog2_", cond_order)
-
-                  ptrnd$total_zscore_df     <- t_long_df
-                  ptrnd$total_cluster_means <- t_cmeans
-                  ptrnd$total_cluster_info  <- t_cinfo
-                  ptrnd$total_zscore_wide   <- t_zscore_wide_d
-                  ptrnd$total_avg_wide      <- t_avg_wide_d
-                  ptrnd$total_memberships   <- t_mems
-                  logger(paste0("PTM Trends [DIA PTM Total]: Done — ",
-                                t_n_sites, " abs sites, ", t_k, " clusters"))
-                }
-              } else {
-                logger(paste0("PTM Trends [DIA PTM Total]: Only ", nrow(t_mean_mat),
-                              " sites — fewer than k=", k, ", skipping."))
-              }
-            }
-          }, error = function(e) {
-            logger(paste0("PTM Trends [DIA PTM Total]: failed — ", conditionMessage(e)))
-            ptrnd$total_zscore_df <- NULL
-          })
-        }
-
-        rv$provenance$dia_ptm_trends_run <- list(
-          ptm_mode          = cache$ptm_mode %||% "with_global",
-          matrix_clustered  = if (.primary == "adjusted") "stoichiometry-adjusted" else "absolute PTM",
-          stringency        = if (identical(ptrnd$stringency, "strict")) "strict" else "standard",
-          min_valid_per_cond = .min_valid_eff,
-          n_sites_input     = nrow(if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix),
-          n_sites_clustered = n_sites_cl,
-          n_sites_excluded  = ptrnd$n_omitted,
-          n_imputed         = 0L,
-          n_clusters        = k,
-          k_selection       = "user-specified; not determined by a cluster-validity criterion",
-          fuzzifier         = fuzziness_m,
-          fuzzifier_source  = fuzzifier_source,
-          fuzzifier_estimate = .m_est_adj,
-          n_sites_zero_variance = n_zero_var_adj,
-          seed              = 42L,
-          membership_thresh = ptrnd$membership_thresh,
-          condition_names   = cond_order,
-          cluster_order_rule = "descending mean z-score at the last condition",
-          site_gate          = ptrnd$site_gate,
-          site_gate_applied  = ptrnd$site_gate_applied
-        )
-        ptrnd$status <- paste0("DIA PTM Trends: ", n_sites_cl, " sites, ", k, " clusters.")
-        logger(paste0("PTM Trends [DIA PTM]: Done — ", n_sites_cl, " sites, ", k, " clusters."))
+        ptrnd$script <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
+        ptrnd$script_note <- NULL
+        # the membership threshold only filters the plot (not part of the step)
+        rv$provenance$dia_ptm_trends_run <- c(r$provenance, list(membership_thresh = ptrnd$membership_thresh))
         incProgress(0.5, detail = "Done.")
       })
       return()
@@ -1475,6 +943,11 @@ server_ptm_trends <- function(input, output, session, rv, logger) {
 
     tryCatch({
       loaded <- readRDS(input$ptm_trends_load_rds$datapath)
+      # A saved trends file holds the clusters, not the steps that made them
+      ptrnd$script      <- NULL
+      ptrnd$script_note <- paste0("These clusters were loaded from a saved trends file (.rds), which holds the ",
+        "result but not the steps that made it, so OSMSS cannot write its script. Run the trend analysis ",
+        "again in OSMSS to get the script.")
 
       ptrnd$zscore_df       <- loaded$zscore_df
       ptrnd$cluster_means   <- loaded$cluster_means

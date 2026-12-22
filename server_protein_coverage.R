@@ -99,9 +99,7 @@ server_protein_coverage <- function(input, output, session, rv, logger) {
   # Generate coverage plot
   # ===========================================================================
   observeEvent(input$cov_generate_btn, {
-    has_cache_pt <- !is.null(rv$lf_master_cache$peptide_table)
-    has_raw      <- !is.null(rv$pd_raw_lines)
-    if (!has_cache_pt && !has_raw) {
+    if (is.null(rv$pd_raw_lines)) {
       showNotification(
         "No peptide data available. Upload CSV or run summarization with peptide data first.",
         type = "error", duration = 8)
@@ -124,289 +122,75 @@ server_protein_coverage <- function(input, output, session, rv, logger) {
                   " using column '", pos_col, "'"))
 
     withProgress(message = "Building protein coverage...", value = 0, {
-
-      # ------- 1. Resolve peptide data frame -------
       incProgress(0.1, detail = "Parsing peptide data...")
+      pd <- pd_coverage_tables(rv$pd_raw_lines, rv$pd_protein_line_idx)
 
-      if (has_cache_pt) {
-        pep_df <- rv$lf_master_cache$peptide_table
-        logger(paste0("Protein Coverage: Using cached peptide_table (",
-                      nrow(pep_df), " rows)"))
-      } else {
-        all_lines     <- rv$pd_raw_lines
-        pep_hdr_idx   <- grep("^,.*Annotated Sequence", all_lines)
-        all_nested_idx <- grep("^,", all_lines)
-        pep_data_idx   <- setdiff(all_nested_idx, pep_hdr_idx)
-
-        if (length(pep_data_idx) < 1) {
-          showNotification("No peptide-level data found in this CSV.", type = "error")
-          return()
+      # OSMSS 4.0 (A8): this page keeps its own record (rv$cov_step_log), from
+      # reading the uploaded export again (pd_coverage_read). It is kept only when
+      # that read gives exactly the tables used here.
+      # Proteins of the same file add to the record; another file starts a new one.
+      src <- rv$pd_raw_path
+      rd  <- NULL
+      if (!is.null(src) && file.exists(src)) {
+        if (!identical(.cov_read_cache$path, src)) {
+          rd0 <- tryCatch(osmss_run_read(NULL, "read", "pd_coverage_read", src,
+                                         "Proteome Discoverer proteins with peptides (.csv)", logger = logger),
+                          error = function(e) NULL)
+          .cov_read_cache <<- list(path = src, rd = rd0)
         }
-
-        pep_block <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]),
-                           collapse = "\n")
-        pep_df <- tryCatch(
-          read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
-                   check.names = FALSE, na.strings = c("", "NA")),
-          error = function(e) {
-            logger(paste0("!!! [Coverage] Peptide CSV parse error: ", e$message))
-            NULL
-          }
-        )
-
-        if (is.null(pep_df) || nrow(pep_df) == 0) {
-          showNotification("Failed to parse peptide data.", type = "error")
-          return()
-        }
+        rd <- .cov_read_cache$rd
+        if (!is.null(rd) && !identical(.osmss_hash(rd$result), .osmss_hash(pd))) rd <- NULL
+      }
+      if (is.null(rd)) { rv$cov_step_log <- NULL; cov_rv$script <- NULL }
+      else if (is.null(rv$cov_step_log) || !identical(rv$cov_step_log$files, rd$log$files)) {
+        rv$cov_step_log <- rd$log; cov_rv$script <- NULL
       }
 
-      # ------- 2. Find the positions column -------
-      if (!(pos_col %in% colnames(pep_df))) {
-        showNotification(paste0("Column '", pos_col, "' not found in peptide data."),
-                         type = "error")
+      incProgress(0.4, detail = "Mapping peptides, fetching UniProt length and domains...")
+      res <- osmss_step(rv, "cov_step_log", paste0("coverage: ", accession), "protein_coverage_compute",
+                        args = list(pd = pd, accession = accession, pos_col = pos_col,
+                                    cond_groups = rv$lf_cond_groups),
+                        from = list(pd = osmss_ref("read")), logger = logger)
+      if (!is.null(res$error)) {
+        showNotification(res$error, type = "error", duration = 8)
         return()
       }
-
-      incProgress(0.3, detail = "Extracting peptide positions...")
-
-      # Also find the Annotated Sequence column
-      seq_col <- grep("Annotated Sequence", colnames(pep_df), value = TRUE)[1]
-      master_col <- grep("Master Protein Accessions", colnames(pep_df),
-                          value = TRUE)[1]
-      psm_col <- grep("^#\\s*PSMs$|^X\\.\\.PSMs$", colnames(pep_df), value = TRUE)[1]
-
-      # ------- 3. Filter for target accession and extract position ranges -------
-      pos_data <- pep_df[[pos_col]]
-      pos_data[is.na(pos_data)] <- ""
-
-      # Each entry can be like "P60709 [40-50]; Q562R1 [41-51]; P63261 [40-50]"
-      # Unique peptides may omit the accession prefix: "[40-50]"
-      # Search the positions column first; fall back to Master Protein Accessions.
-      has_target_pos <- grepl(accession, pos_data, fixed = TRUE)
-      has_target_master <- logical(nrow(pep_df))
-      if (!is.na(master_col) && master_col %in% colnames(pep_df)) {
-        master_data <- pep_df[[master_col]]
-        master_data[is.na(master_data)] <- ""
-        has_target_master <- grepl(accession, master_data, fixed = TRUE)
-      }
-      has_target <- has_target_pos | has_target_master
-      target_pep <- pep_df[has_target, , drop = FALSE]
-
-      if (nrow(target_pep) == 0) {
-        showNotification(paste0("No peptides found for accession '", accession, "'."),
-                         type = "error")
-        return()
-      }
-
-      logger(paste0("Protein Coverage: Found ", nrow(target_pep),
-                    " peptide rows for ", accession))
-
-      # ------- 3b. Identify peptide abundance columns per condition -------
-      pep_abund_cols <- grep("^Abundance", colnames(pep_df), value = TRUE)
-      pep_abund_cols <- pep_abund_cols[!grepl(
-        "Ratio|P-Value|Variability|Normalized|Normalised|Count|Grouped",
-        pep_abund_cols, ignore.case = TRUE)]
-
-      pep_cond_map <- list()
-      cond_groups  <- rv$lf_cond_groups
-      if (length(cond_groups) > 0 && length(pep_abund_cols) > 0) {
-        for (gname in names(cond_groups)) {
-          matched <- intersect(cond_groups[[gname]], pep_abund_cols)
-          if (length(matched) > 0) pep_cond_map[[gname]] <- matched
-        }
-      }
-      # If no condition groups matched, fall back to raw abundance columns
-      if (length(pep_cond_map) == 0 && length(pep_abund_cols) > 0) {
-        short_names <- gsub("^Abundance:\\s*", "", pep_abund_cols)
-        pep_cond_map <- setNames(as.list(pep_abund_cols), short_names)
-      }
-
-      # Parse each peptide's position for the target accession
-      records <- list()
-      for (i in seq_len(nrow(target_pep))) {
-        pos_str <- as.character(target_pep[[pos_col]][i])
-        seq_str <- if (!is.na(seq_col)) as.character(target_pep[[seq_col]][i]) else ""
-        master_str <- if (!is.na(master_col)) as.character(target_pep[[master_col]][i]) else ""
-        psm_val <- if (!is.na(psm_col)) suppressWarnings(as.integer(target_pep[[psm_col]][i])) else NA_integer_
-        if (is.na(psm_val)) psm_val <- 0L
-
-        # Clean annotated sequence (remove flanking residues)
-        clean_seq <- gsub("^\\[.*?\\]\\.", "", seq_str)
-        clean_seq <- gsub("\\.\\[.*?\\]$", "", clean_seq)
-
-        # Skip if pos_str is NA or empty
-        if (is.na(pos_str) || nchar(pos_str) == 0) next
-
-        # Normalize en-dash / em-dash → ASCII hyphen (PD Windows export artefact)
-        pos_str <- chartr("\u2013\u2014", "--", pos_str)
-
-        # Split position entries by semicolon
-        entries <- strsplit(pos_str, ";")[[1]]
-        entries <- trimws(entries)
-        entries <- entries[!is.na(entries) & nchar(entries) > 0]
-
-        # Find the entry for our target accession.
-        # Unique PD peptides may store only "[N-M]" without an accession prefix;
-        # in that case use all entries (row was already confirmed via master_col).
-        target_entry <- grep(paste0("\\b", accession, "\\b"), entries, value = TRUE)
-        if (length(target_entry) == 0) {
-          # Fallback: unique-peptide format "[N-M]" with no accession prefix
-          target_entry <- entries[grepl("^\\s*\\[\\s*\\d+", entries)]
-        }
-        all_accessions <- gsub("\\s*\\[.*\\]", "", entries)
-        all_accessions <- trimws(all_accessions)
-        all_accessions <- all_accessions[nchar(all_accessions) > 0]
-
-        # Determine uniqueness: is this peptide mapped to only one protein?
-        is_unique <- length(all_accessions) == 1
-
-        # Compute abundance text for this peptide row
-        abund_text <- ""
-        if (length(pep_cond_map) > 0) {
-          abund_parts <- vapply(names(pep_cond_map), function(gname) {
-            cols <- pep_cond_map[[gname]]
-            vals <- suppressWarnings(as.numeric(target_pep[i, cols, drop = TRUE]))
-            if (all(is.na(vals))) {
-              paste0(gname, ": N/A")
-            } else {
-              mean_val <- mean(vals, na.rm = TRUE)
-              paste0(gname, ": ", format(round(mean_val, 1), big.mark = ","))
-            }
-          }, character(1))
-          abund_text <- paste(abund_parts, collapse = "<br>")
-        }
-
-        for (te in target_entry) {
-          # Extract [start-end]: accept optional spaces around hyphen, e.g. [40-50] or [40 - 50]
-          range_match <- regmatches(te, regexpr("\\[(\\d+)\\s*-\\s*(\\d+)\\]", te))
-          if (length(range_match) == 1) {
-            nums <- as.integer(regmatches(range_match, gregexpr("\\d+", range_match))[[1]])
-            start_pos <- nums[1]
-            end_pos   <- nums[2]
-
-            records[[length(records) + 1]] <- data.frame(
-              Start         = start_pos,
-              End           = end_pos,
-              Sequence      = clean_seq,
-              IsUnique      = is_unique,
-              AllProteins   = paste(all_accessions, collapse = ", "),
-              PSMs          = psm_val,
-              AbundanceText = abund_text,
-              stringsAsFactors = FALSE
-            )
-          }
-        }
-      }
-
-      if (length(records) == 0) {
-        showNotification(paste0("Could not parse positions for '", accession, "'."),
-                         type = "error")
-        return()
-      }
-
-      plot_df <- do.call(rbind, records)
-      # De-duplicate identical ranges
-      plot_df <- unique(plot_df)
-
-      incProgress(0.5, detail = "Fetching protein length from UniProt...")
-
-      # ------- 4. Get protein length -------
-      protein_len <- tryCatch({
-        get_uniprot_length(accession)
-      }, error = function(e) { logger(paste0("!!! [Coverage] UniProt length fetch error: ", e$message)); NA_integer_ })
-
-      if (is.na(protein_len) || protein_len < 1) {
-        # Fall back to max end position from data
-        fallback <- suppressWarnings(max(plot_df$End, na.rm = TRUE))
-        if (is.finite(fallback) && fallback >= 1) {
-          protein_len <- as.integer(fallback)
-          logger(paste0("Protein Coverage: UniProt length unavailable, using max peptide end = ",
-                        protein_len))
-        } else {
-          showNotification(
-            "Could not determine protein length from UniProt or peptide data.",
-            type = "error", duration = 8)
-          logger("Protein Coverage: No valid protein length from API or peptide data")
-          return()
-        }
-      } else {
-        logger(paste0("Protein Coverage: Protein length = ", protein_len, " aa"))
-      }
-
-      # ------- 5. Calculate coverage % -------
-      incProgress(0.6, detail = "Computing coverage...")
-
-      # Try to get coverage from the CSV first
-      csv_coverage <- NA_real_
-      if (!is.null(rv$pd_protein_headers) && !is.null(rv$pd_raw_lines)) {
-        header_line   <- rv$pd_raw_lines[1]
-        protein_lines <- rv$pd_raw_lines[rv$pd_protein_line_idx]
-        text_block    <- paste(c(header_line, protein_lines), collapse = "\n")
-        protein_df <- tryCatch(
-          read.csv(text = text_block, header = TRUE, stringsAsFactors = FALSE,
-                   check.names = FALSE, na.strings = c("", "NA")),
-          error = function(e) { logger(paste0("!!! [Coverage] Protein CSV re-parse error: ", e$message)); NULL }
-        )
-        if (!is.null(protein_df)) {
-          cov_col <- grep("Coverage \\[%\\]", colnames(protein_df), value = TRUE)[1]
-          acc_col <- grep("^Accession$", colnames(protein_df), value = TRUE)[1]
-          if (!is.na(cov_col) && !is.na(acc_col)) {
-            match_row <- which(protein_df[[acc_col]] == accession)
-            if (length(match_row) > 0) {
-              csv_coverage <- suppressWarnings(
-                as.numeric(protein_df[[cov_col]][match_row[1]])
-              )
-            }
-          }
-        }
-      }
-
-      if (!is.na(csv_coverage)) {
-        coverage_pct <- csv_coverage
-      } else {
-        # Calculate from peptide positions
-        covered <- rep(FALSE, protein_len)
-        for (r in seq_len(nrow(plot_df))) {
-          s <- max(1, plot_df$Start[r])
-          e <- min(protein_len, plot_df$End[r])
-          if (s <= e) covered[s:e] <- TRUE
-        }
-        coverage_pct <- round(sum(covered) / protein_len * 100, 1)
-      }
-
-      incProgress(0.7, detail = "Fetching domain annotations...")
-
-      # ------- 6. Get domain annotations -------
-      domains_df <- tryCatch({
-        fetch_uniprot_domains(accession)
-      }, error = function(e) {
-        logger(paste0("!!! [Coverage] Domain fetch error: ", e$message))
-        data.frame(type = character(0), begin = integer(0), end = integer(0),
-                   description = character(0), label = character(0))
-      })
 
       # Store results
-      cov_rv$plot_data   <- plot_df
-      cov_rv$protein_len <- protein_len
-      cov_rv$coverage_pct <- coverage_pct
-      cov_rv$accession   <- accession
-      cov_rv$domains_df  <- domains_df
+      cov_rv$plot_data    <- res$plot_data
+      cov_rv$protein_len  <- res$protein_len
+      cov_rv$coverage_pct <- res$coverage_pct
+      cov_rv$accession    <- res$accession
+      cov_rv$domains_df   <- res$domains_df
+      cov_rv$script       <- if (!is.null(rv$cov_step_log)) paste0("coverage: ", accession) else NULL
 
       incProgress(1, detail = "Done!")
 
+      plot_df  <- res$plot_data
       n_unique <- sum(plot_df$IsUnique == TRUE, na.rm = TRUE)
       n_shared <- sum(plot_df$IsUnique != TRUE, na.rm = TRUE)
       logger(paste0("Protein Coverage: ", nrow(plot_df), " peptide ranges (",
                     n_unique, " unique, ", n_shared, " shared), ",
-                    coverage_pct, "% coverage"))
+                    res$coverage_pct, "% coverage"))
 
       showNotification(
-        paste0("Coverage: ", coverage_pct, "% | ",
+        paste0("Coverage: ", res$coverage_pct, "% | ",
                nrow(plot_df), " peptides (", n_unique, " unique, ",
                n_shared, " shared)"),
         type = "message", duration = 6)
     })
   })
+
+  # The read of the export, kept for the next protein of the same file
+  .cov_read_cache <- list(path = NULL, rd = NULL)
+
+  scriptServer("cov_script",
+    log_fn    = reactive(rv$cov_step_log),
+    target_fn = reactive(cov_rv$script),
+    note_fn   = reactive(if (!is.null(cov_rv$plot_data) && is.null(cov_rv$script))
+      paste0("OSMSS has no step record for this map, so it cannot write its script: the peptides come from data ",
+             "it cannot read again from an uploaded file (for example an experiment reopened from a saved file, or ",
+             "a FragPipe table converted on upload). Upload the Proteome Discoverer export again to get it.") else NULL))
 
   # ===========================================================================
   # Render coverage plot (plotly)

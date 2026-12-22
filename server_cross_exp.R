@@ -15,9 +15,7 @@
 
 server_cross_exp <- function(input, output, session, rv, logger) {
 
-  CE_FC_UP    <-  1
-  CE_FC_DOWN  <- -1
-  CE_P_THRESH <- 0.05
+  # Thresholds: CE_FC_UP / CE_FC_DOWN / CE_P_THRESH (global.R)
 
   # ---------------------------------------------------------------------------
   # Reactive storage
@@ -28,76 +26,8 @@ server_cross_exp <- function(input, output, session, rv, logger) {
     n_files       = 0L
   )
 
-  # ---------------------------------------------------------------------------
-  # Column detection helpers
-  # ---------------------------------------------------------------------------
-
-  #' Detect the gene-name, Log2FC, and significance columns in an OSMSS DE CSV.
-  #' Priority lists are ordered from most-specific to most-generic to avoid
-  #' false positives across MSstats / SAINT / DIA-limma / ProDA output formats.
-  detect_de_cols <- function(df) {
-    nms <- names(df)
-
-    # Gene name column
-    gene_col <- NA_character_
-    for (cn in c("GeneName", "Gene", "Prey", "Protein")) {
-      if (cn %in% nms) { gene_col <- cn; break }
-    }
-
-    # Log2 fold-change column
-    fc_col <- NA_character_
-    for (cn in c("Log2FC", "log2FC", "log2fc")) {
-      if (cn %in% nms) { fc_col <- cn; break }
-    }
-
-    # Significance column
-    # Covers: MSstats (Adj.Pvalue), DIA limma (AdjP_BH), ProDA/plot_data
-    # (AdjPValue), generic (AdjPvalue), SAINT (BFDR), DIA LOD (PermFDR)
-    sig_col   <- NA_character_
-    sig_label <- NA_character_
-    for (cn in c("Adj.Pvalue", "AdjP_BH", "AdjPValue", "AdjPvalue",
-                 "BFDR", "PermFDR")) {
-      if (cn %in% nms) {
-        sig_col   <- cn
-        sig_label <- switch(cn,
-          "Adj.Pvalue" = "Adj. P-value (BH)",
-          "AdjP_BH"    = "Adj. P-value (BH)",
-          "AdjPValue"  = "Adj. P-value",
-          "AdjPvalue"  = "Adj. P-value",
-          "BFDR"       = "BFDR (SAINTexpress)",
-          "PermFDR"    = "Permutation FDR",
-          cn
-        )
-        break
-      }
-    }
-
-    list(gene_col  = gene_col,
-         fc_col    = fc_col,
-         sig_col   = sig_col,
-         sig_label = sig_label)
-  }
-
-  #' Classify genes in a parsed data.frame into up/down/non-significant sets.
-  classify_genes <- function(df, gene_col, fc_col, sig_col) {
-    fc   <- suppressWarnings(as.numeric(df[[fc_col]]))
-    sig  <- suppressWarnings(as.numeric(df[[sig_col]]))
-    gene <- trimws(as.character(df[[gene_col]]))
-
-    sig[is.na(sig)]                   <- 1          # treat missing p as ns
-    gene[gene == "" | gene == "NA"]   <- NA_character_
-
-    valid     <- !is.na(gene) & !is.na(fc) & is.finite(fc)
-    up_mask   <- valid & fc >  CE_FC_UP   & sig < CE_P_THRESH
-    down_mask <- valid & fc <  CE_FC_DOWN & sig < CE_P_THRESH
-
-    list(
-      up      = unique(gene[up_mask]),
-      down    = unique(gene[down_mask]),
-      nonsig  = unique(gene[valid & !up_mask & !down_mask]),
-      n_total = sum(valid)
-    )
-  }
+  # Column detection and classification: ce_detect_de_cols(), ce_classify_genes()
+  # and ce_read_de_files() in global.R (OSMSS 4.0, A8).
 
   # ---------------------------------------------------------------------------
   # File parsing
@@ -107,60 +37,27 @@ server_cross_exp <- function(input, output, session, rv, logger) {
     finfo <- input$ce_files
     n     <- nrow(finfo)
 
+    # ce_read_de_files (global.R), recorded as the first step of this page's own
+    # record (rv$ce_step_log); file names stay out of the record
+    rv$ce_step_log <- NULL; ce_rv$script <- NULL; ce_rv$cmp <- NULL
+    rd <- tryCatch(osmss_run_read(NULL, "read", "ce_read_de_files", finfo$datapath,
+                                  "OSMSS DE result table (.csv)", logger = logger),
+                   error = function(e) NULL)
+    files  <- if (is.null(rd)) vector("list", n) else rd$result$files
+    errors <- if (is.null(rd)) paste0(finfo$name, ": Failed to read or empty CSV.")
+              else paste0(finfo$name[as.integer(names(rd$result$problems))], ": ", rd$result$problems)
+    ce_rv$read <- if (is.null(rd)) NULL else rd$result
+    if (!is.null(rd)) rv$ce_step_log <- rd$log
+
     parsed <- vector("list", n)
-    errors <- character(0)
-
     for (i in seq_len(n)) {
+      if (is.null(files[[i]])) next
       fname <- finfo$name[i]
-      fpath <- finfo$datapath[i]
-
-      df <- tryCatch(
-        read.csv(fpath, check.names = FALSE, stringsAsFactors = FALSE),
-        error = function(e) NULL
-      )
-
-      if (is.null(df) || nrow(df) == 0) {
-        errors <- c(errors, paste0(fname, ": Failed to read or empty CSV."))
-        next
-      }
-
-      cols <- detect_de_cols(df)
-
-      if (is.na(cols$gene_col)) {
-        errors <- c(errors, paste0(fname, ": Could not find gene name column ",
-                                   "(expected GeneName, Gene, Prey, or Protein)."))
-        next
-      }
-      if (is.na(cols$fc_col)) {
-        errors <- c(errors, paste0(fname, ": Could not find Log2FC column."))
-        next
-      }
-      if (is.na(cols$sig_col)) {
-        errors <- c(errors,
-          paste0(fname, ": Could not find a significance column. ",
-                 "Expected one of: Adj.Pvalue, AdjP_BH, AdjPValue, AdjPvalue, BFDR, PermFDR."))
-        next
-      }
-
-      classified <- classify_genes(df, cols$gene_col, cols$fc_col, cols$sig_col)
-
       # Auto-name: strip OSMSS default prefix and extension
       exp_name <- tools::file_path_sans_ext(basename(fname))
       exp_name <- sub("^DE_Table_\\d{8}_\\d{6}$", "DE Table", exp_name)
       exp_name <- sub("^DE_Table_", "", exp_name)
-
-      parsed[[i]] <- list(
-        fname     = fname,
-        exp_name  = exp_name,
-        gene_col  = cols$gene_col,
-        fc_col    = cols$fc_col,
-        sig_col   = cols$sig_col,
-        sig_label = cols$sig_label,
-        up        = classified$up,
-        down      = classified$down,
-        nonsig    = classified$nonsig,
-        n_total   = classified$n_total
-      )
+      parsed[[i]] <- c(list(fname = fname, exp_name = exp_name), files[[i]])
     }
 
     valid_parsed <- Filter(Negate(is.null), parsed)
@@ -223,6 +120,26 @@ server_cross_exp <- function(input, output, session, rv, logger) {
   # (per-keystroke re-renders raced the DataTables requests and raised
   # "column name ... is not found in data" alerts).
   get_exp_names <- debounce(get_exp_names_now, 700)
+
+  # ---------------------------------------------------------------------------
+  # The comparison (ce_compare, global.R), recorded as a step; the tables below
+  # show its result. Rerun when the files or the experiment labels change.
+  # ---------------------------------------------------------------------------
+  observe({
+    req(ce_rv$n_files >= 2, !is.null(ce_rv$read))
+    fp <- ce_rv$files_parsed
+    nm <- get_exp_names()
+    req(length(nm) == length(fp))
+    ce_rv$cmp <- osmss_step(rv, "ce_step_log", "compare experiments", "ce_compare",
+                            args = list(files = isolate(ce_rv$read$files), exp_names = nm),
+                            from = list(files = osmss_ref("read", "files")), logger = logger)
+    ce_rv$script <- if (!is.null(isolate(rv$ce_step_log))) "compare experiments" else NULL
+  })
+
+  scriptServer("ce_script",
+    log_fn    = reactive(rv$ce_step_log),
+    target_fn = reactive(ce_rv$script),
+    note_fn   = reactive(if (!is.null(ce_rv$cmp) && is.null(ce_rv$script)) OSMSS_SCRIPT_NO_RECORD_UPLOAD else NULL))
 
   # ---------------------------------------------------------------------------
   # Ready flag (used by conditionalPanel in ui.R)
@@ -416,31 +333,9 @@ server_cross_exp <- function(input, output, session, rv, logger) {
     exp_names <- get_exp_names()
     fps       <- ce_rv$files_parsed
 
-    rows <- lapply(seq_along(fps), function(i) {
-      fp <- fps[[i]]
-
-      # Genes exclusive to this experiment (not found in any other experiment)
-      other_up   <- unique(unlist(lapply(fps[-i], `[[`, "up")))
-      other_down <- unique(unlist(lapply(fps[-i], `[[`, "down")))
-
-      n_up_excl   <- sum(!fp$up   %in% other_up)
-      n_down_excl <- sum(!fp$down %in% other_down)
-
-      data.frame(
-        Experiment       = exp_names[i],
-        Source_File      = fp$fname,
-        Total_Detected   = fp$n_total,
-        Upregulated      = length(fp$up),
-        Up_Unique        = n_up_excl,
-        Downregulated    = length(fp$down),
-        Down_Unique      = n_down_excl,
-        Non_Significant  = length(fp$nonsig),
-        Sig_Column       = fp$sig_label,
-        stringsAsFactors = FALSE
-      )
-    })
-
-    df <- do.call(rbind, rows)
+    req(ce_rv$cmp)
+    df <- ce_rv$cmp$summary
+    df <- cbind(df[1], Source_File = vapply(fps, `[[`, "", "fname"), df[-1], stringsAsFactors = FALSE)
 
     DT::datatable(
       df,
@@ -476,51 +371,8 @@ server_cross_exp <- function(input, output, session, rv, logger) {
   # Gene-level overlap data reactive (shared by DT render and download handler)
   # ---------------------------------------------------------------------------
   ce_overlap_data <- reactive({
-    req(ce_rv$n_files >= 2)
-    exp_names   <- get_exp_names()
-    fps         <- ce_rv$files_parsed
-    exp_letters <- LETTERS[seq_along(exp_names)]
-
-    all_up  <- unique(unlist(lapply(fps, `[[`, "up")))
-    all_dn  <- unique(unlist(lapply(fps, `[[`, "down")))
-    all_reg <- union(all_up, all_dn)
-    if (length(all_reg) == 0) return(data.frame())
-
-    mat <- data.frame(
-      Gene      = all_reg,
-      Consensus = ifelse(
-        all_reg %in% all_up & all_reg %in% all_dn, "Discordant",
-        ifelse(all_reg %in% all_up, "Up", "Down")
-      ),
-      stringsAsFactors = FALSE
-    )
-
-    # Per-experiment direction columns
-    for (i in seq_along(fps)) {
-      mat[[exp_names[i]]] <- ifelse(
-        all_reg %in% fps[[i]]$up,   "Up",
-        ifelse(all_reg %in% fps[[i]]$down, "Down", "")
-      )
-    }
-
-    # Venn group: which experiments contain this gene per direction
-    mat$Up_Group <- vapply(all_reg, function(g) {
-      present <- which(vapply(fps, function(fp) g %in% fp$up, logical(1)))
-      if (length(present) == 0) "\u2014"
-      else paste(exp_letters[present], collapse = "\u2229")
-    }, character(1))
-
-    mat$Down_Group <- vapply(all_reg, function(g) {
-      present <- which(vapply(fps, function(fp) g %in% fp$down, logical(1)))
-      if (length(present) == 0) "\u2014"
-      else paste(exp_letters[present], collapse = "\u2229")
-    }, character(1))
-
-    mat$N_Exp_Regulated <- rowSums(
-      mat[, exp_names, drop = FALSE] != "", na.rm = TRUE
-    )
-    mat <- mat[order(-mat$N_Exp_Regulated, mat$Consensus, mat$Gene), ]
-    mat
+    req(ce_rv$n_files >= 2, ce_rv$cmp)
+    ce_rv$cmp$overlap
   })
 
   # ---------------------------------------------------------------------------

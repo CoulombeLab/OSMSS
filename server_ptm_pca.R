@@ -60,32 +60,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
     NULL
   }
 
-  # -- Filter rows by % valid, then row-median impute remaining NAs -----------
-  # mat : rows = features (sites / proteins), cols = samples
-  .filter_impute_mat <- function(mat, valid_pct) {
-    pct_valid <- rowMeans(!is.na(mat) & is.finite(mat))
-    keep      <- pct_valid >= (valid_pct / 100)
-    mat       <- mat[keep, , drop = FALSE]
-    if (nrow(mat) == 0) return(NULL)
-
-    # Row-median imputation of remaining NAs
-    mat <- t(apply(mat, 1, function(r) {
-      if (!any(is.na(r))) return(r)
-      med <- median(r, na.rm = TRUE)
-      r[is.na(r) | !is.finite(r)] <- if (is.finite(med)) med else 0
-      r
-    }))
-    mat
-  }
-
-  # -- Run prcomp, return list(pca, mat_t [rows=samples], var_pct) ------------
-  .run_prcomp <- function(mat) {
-    mat_t <- t(mat)   # rows = samples, cols = features
-    pca   <- prcomp(mat_t, center = TRUE, scale. = FALSE)
-    sdev  <- pca$sdev
-    var_p <- (sdev^2) / sum(sdev^2) * 100
-    list(pca = pca, mat_t = mat_t, var_pct = var_p)
-  }
+  # Filtering, fill and prcomp: ptm_pca_compute() in global.R
 
   # -- Render a plotly PCA scatter (PC1 vs PC2) -------------------------------
   .render_scatter <- function(pca_out, scores_df, title_str, n_features) {
@@ -236,6 +211,7 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
     ptm_pca_rv$ptm_result  <- NULL
     ptm_pca_rv$prot_result <- NULL
     ptm_pca_rv$cv_groups   <- NULL
+    ptm_pca_rv$script      <- NULL
 
     .run_ptm_pca_dia(valid_pct)
     ptm_pca_rv$data_source <- src
@@ -250,147 +226,31 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
       showNotification("DIA PTM summarization cache not found.", type = "error")
       return()
     }
-
-    ptm_mat    <- cache$ptm_abs_matrix   # sites × samples, already log2
-    global_mat <- cache$global_matrix    # proteins × samples, already log2
-    design_df  <- cache$design_df        # sample_name, condition
-    cond_groups <- cache$cond_groups     # named list: cond -> c(sample_names)
-
-    if (is.null(ptm_mat) || ncol(ptm_mat) == 0) {
-      showNotification("PTM intensity matrix is empty.", type = "error")
-      return()
-    }
-
-    # Build run-to-condition map
-    if (!is.null(design_df) &&
-        all(c("sample_name", "condition") %in% colnames(design_df))) {
-      run_cond_map <- setNames(as.character(design_df$condition),
-                               as.character(design_df$sample_name))
-    } else if (!is.null(cond_groups)) {
-      run_cond_map <- setNames(
-        rep(names(cond_groups), vapply(cond_groups, length, integer(1))),
-        unlist(cond_groups)
-      )
-    } else {
-      run_cond_map <- setNames(colnames(ptm_mat), colnames(ptm_mat))
-    }
-
-    # ── Restrict matrices to assigned samples only ────────────────────────────
-    # ptm_abs_matrix is built from ALL matched samples in the input file, but
-    # design_df / cond_groups only contains samples the user actually assigned
-    # to a condition. Unassigned samples must be excluded BEFORE PCA so they
-    # neither contribute to PC calculation nor appear as spurious "Unknown" points.
-    assigned_samples <- names(run_cond_map)
-    keep_ptm <- intersect(assigned_samples, colnames(ptm_mat))
-    if (length(keep_ptm) < ncol(ptm_mat)) {
-      n_dropped <- ncol(ptm_mat) - length(keep_ptm)
-      logger(paste0("PTM PCA: Excluding ", n_dropped,
-                    " unassigned sample(s) from PTM matrix before PCA."))
-      ptm_mat <- ptm_mat[, keep_ptm, drop = FALSE]
-    }
-    if (!is.null(global_mat) && ncol(global_mat) > 0) {
-      keep_glob <- intersect(assigned_samples, colnames(global_mat))
-      if (length(keep_glob) < ncol(global_mat)) {
-        global_mat <- global_mat[, keep_glob, drop = FALSE]
-      }
-    }
-
-    withProgress(message = "PTM PCA (DIA) \u2014 Computing...", value = 0, {
-
-      incProgress(0.20, detail = "Filtering PTM sites...")
-      ptm_mat_f <- .filter_impute_mat(ptm_mat, valid_pct)
-
-      if (is.null(ptm_mat_f) || nrow(ptm_mat_f) == 0) {
-        showNotification(
-          paste0("No PTM sites survived the ", valid_pct,
-                 "% valid-values filter. Try lowering the threshold."),
-          type = "error")
+    is_tmt_ptm <- isTRUE(isolate(rv$ptm_data$source) == "tmt_ptm_upload")
+    withProgress(message = "PTM PCA \u2014 Computing...", value = 0.2, {
+      # OSMSS 4.0 (A8): one logged step (ptm_pca_compute, global.R)
+      st <- osmss_page_step(rv, if (is_tmt_ptm) "tmt_ptm" else "dia_ptm", "ptm pca", "ptm_pca_compute",
+        args = list(cache = cache, valid_pct = valid_pct, is_tmt_ptm = is_tmt_ptm), logger = logger)
+      r <- st$result
+      ptm_pca_rv$script <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
+      if (!is.null(r$error)) {
+        showNotification(r$error, type = "error")
         return()
       }
-
-      n_sites <- nrow(ptm_mat_f)
-      n_samps <- ncol(ptm_mat_f)
-
-      if (n_samps < 3) {
-        showNotification("Need at least 3 samples to run PCA.", type = "error")
-        return()
-      }
-
-      # ── Multi-plex batch correction (TMT PTM with ≥2 plexes) ───────────────
-      # removeBatchEffect removes the plex mean shift while preserving condition
-      # effects, matching the behaviour of the TMT protein PCA (server_pca.R).
-      is_tmt_ptm  <- isTRUE(isolate(rv$ptm_data$source) == "tmt_ptm_upload")
-      .covs <- cache$covariates
-      # Plex (multi-plex TMT PTM) and covariate correction, display only;
-      # conditions kept in the design (as in the protein PCA, server_pca.R)
-      .ptm_bc <- function(m, label) {
-        bt <- NULL
-        if (is_tmt_ptm && "mixture" %in% colnames(design_df)) {
-          mm <- setNames(as.character(design_df$mixture), as.character(design_df$sample_name))[colnames(m)]
-          if (!anyNA(mm) && length(unique(mm)) >= 2) bt <- mm
-        }
-        cnd <- run_cond_map[colnames(m)]; cnd[is.na(cnd)] <- "Unknown"
-        cc <- pca_display_correct(t(m), cnd, bt, .covs,
-                                  logger = function(x) logger(paste0("PTM PCA [", label, "]: ", x)))
-        cc$mat <- t(cc$mat); cc
-      }
-      .cc_s      <- .ptm_bc(ptm_mat_f, "sites")
-      ptm_mat_f  <- .cc_s$mat
-      did_bc_ptm <- isTRUE(.cc_s$batch_removed)
+      ptm_pca_rv$ptm_result         <- r$ptm_result
+      ptm_pca_rv$ptm_scores         <- r$ptm_scores
+      ptm_pca_rv$ptm_mat            <- r$ptm_mat
+      ptm_pca_rv$n_sites_used       <- r$n_sites_used
+      ptm_pca_rv$cv_groups          <- r$cv_groups
+      ptm_pca_rv$batch_corrected    <- r$batch_corrected
+      ptm_pca_rv$covariates_removed <- r$covariates_removed
+      ptm_pca_rv$prot_result        <- r$prot_result
+      ptm_pca_rv$prot_scores        <- r$prot_scores
+      ptm_pca_rv$prot_mat           <- r$prot_mat
+      ptm_pca_rv$n_prots_used       <- r$n_prots_used
+      did_bc_ptm <- r$batch_corrected
       if (did_bc_ptm) logger("PTM PCA [TMT]: plex batch correction applied.")
-
-      incProgress(0.45, detail = paste0("Running PTM PCA (", n_sites, " sites)..."))
-      ptm_pca_res <- .run_prcomp(ptm_mat_f)
-
-      cond_vec <- run_cond_map[colnames(ptm_mat_f)]
-      cond_vec[is.na(cond_vec)] <- "Unknown"
-
-      scores_df <- as.data.frame(ptm_pca_res$pca$x)
-      scores_df$Sample <- colnames(ptm_mat_f)
-      scores_df$Group  <- cond_vec
-      scores_df <- pca_add_covariate_cols(scores_df, .covs, colnames(ptm_mat_f))
-
-      ptm_pca_rv$ptm_result    <- ptm_pca_res$pca
-      ptm_pca_rv$ptm_scores    <- scores_df
-      ptm_pca_rv$ptm_mat       <- ptm_pca_res$mat_t
-      ptm_pca_rv$n_sites_used  <- n_sites
-      ptm_pca_rv$cv_groups     <- split(colnames(ptm_mat_f), cond_vec)
-      ptm_pca_rv$batch_corrected <- did_bc_ptm
-      ptm_pca_rv$covariates_removed <- isTRUE(.cc_s$covariates_removed)
-
-      # ── Global protein PCA ─────────────────────────────────────────────────
-      incProgress(0.65, detail = "Running global protein PCA...")
-
-      if (!is.null(global_mat) && ncol(global_mat) > 0) {
-        global_mat_f <- .filter_impute_mat(global_mat, valid_pct)
-
-        if (!is.null(global_mat_f) &&
-            nrow(global_mat_f) >= 2 && ncol(global_mat_f) >= 3) {
-
-          # Same plex and covariate correction for the global protein matrix
-          global_mat_f <- .ptm_bc(global_mat_f, "global")$mat
-
-          prt_pca_res  <- .run_prcomp(global_mat_f)
-          prt_cond_vec <- run_cond_map[colnames(global_mat_f)]
-          prt_cond_vec[is.na(prt_cond_vec)] <- "Unknown"
-
-          prot_scores <- as.data.frame(prt_pca_res$pca$x)
-          prot_scores$Sample <- colnames(global_mat_f)
-          prot_scores$Group  <- prt_cond_vec
-          prot_scores <- pca_add_covariate_cols(prot_scores, .covs, colnames(global_mat_f))
-
-          ptm_pca_rv$prot_result  <- prt_pca_res$pca
-          ptm_pca_rv$prot_scores  <- prot_scores
-          ptm_pca_rv$prot_mat     <- prt_pca_res$mat_t
-          ptm_pca_rv$n_prots_used <- nrow(global_mat_f)
-
-        } else {
-          logger("PTM PCA: Global protein data insufficient after filter — skipping.")
-          ptm_pca_rv$prot_result <- NULL
-        }
-      }
-
-      incProgress(1, detail = "Done!")
+      incProgress(0.8, detail = "Done!")
       pipeline_lbl <- if (is_tmt_ptm)
         paste0("TMT PTM", if (did_bc_ptm) " (plex batch-corrected)" else "")
       else {
@@ -402,21 +262,25 @@ server_ptm_pca <- function(input, output, session, rv, logger) {
       }
       ptm_pca_rv$status <- paste0(
         "PTM PCA complete (", pipeline_lbl, ").\n",
-        "Samples: ", n_samps, "\n",
-        "PTM sites used: ", format(n_sites, big.mark = ","),
+        "Samples: ", r$n_samples, "\n",
+        "PTM sites used: ", format(r$n_sites_used, big.mark = ","),
         " (after \u2265", valid_pct, "% valid-values filter)\n",
-        "PC1: ", round(ptm_pca_res$var_pct[1], 1),
+        "PC1: ", round(r$ptm_var_pct[1], 1),
         "% | PC2: ",
-        round(ptm_pca_res$var_pct[min(2, length(ptm_pca_res$var_pct))], 1), "%\n",
-        if (!is.null(ptm_pca_rv$prot_result))
-          paste0("Global proteins used: ",
-                 format(ptm_pca_rv$n_prots_used, big.mark = ","), "\n")
+        round(r$ptm_var_pct[min(2, length(r$ptm_var_pct))], 1), "%\n",
+        if (!is.null(r$prot_result))
+          paste0("Global proteins used: ", format(r$n_prots_used, big.mark = ","), "\n")
         else "Global protein PCA: insufficient data after filter.\n"
       )
       logger(paste0("PTM PCA [", pipeline_lbl, "]: Complete. ",
-                    n_samps, " samples, ", n_sites, " PTM sites."))
+                    r$n_samples, " samples, ", r$n_sites_used, " PTM sites."))
     })
   }
+
+  scriptServer("ptm_pca_script",
+    log_fn    = reactive({ t <- ptm_pca_rv$script; if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(ptm_pca_rv$script$id),
+    note_fn   = reactive(if (!is.null(ptm_pca_rv$ptm_result) && is.null(ptm_pca_rv$script)) OSMSS_SCRIPT_NO_RECORD else NULL))
 
   # ============================================================================
   # Outputs — PTM PCA scatter

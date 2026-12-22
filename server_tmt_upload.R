@@ -204,6 +204,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       f1 <- parsed_files[[1]]
       rv$pd_protein_headers  <- f1$headers
       rv$pd_raw_lines        <- f1$all_lines
+      rv$pd_raw_path         <- NULL   # set by the PD upload below (flat files have none)
       rv$pd_protein_line_idx <- f1$protein_idx
       rv$pd_ratio_cols       <- f1$ratio_cols
       rv$pd_pval_cols        <- f1$pval_cols
@@ -324,6 +325,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     })
 
     .do_finalize_upload(parsed_files)
+    # Protein Coverage reads the first file again for its Script (OSMSS 4.0, A8)
+    if (length(parsed_files) > 0 && !is.null(parsed_files[[1]])) rv$pd_raw_path <- file_info$datapath[1]
     # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
     tmt_upl_rv$input_src <- if (length(parsed_files) == n && !any(vapply(parsed_files, is.null, TRUE)))
       list(format = "pd", paths = file_info$datapath) else NULL

@@ -7223,6 +7223,128 @@ lf_read_input <- function(file_path, program = c("pd", "fragpipe", "maxquant"),
        pd_gene_col = if (identical(gd$source, "column")) gd$column else NULL)
 }
 
+# N=1 pages (Rank Fold Change, Trends Analysis): the protein table of a
+# Proteome Discoverer export as read by lf_read_input(), with gene names from
+# the GN= tags in Description or from gene_col.
+ss_protein_table <- function(input, has_gn = TRUE, gene_col = NULL) {
+  lines <- input$pd_raw_lines
+  df <- utils::read.csv(text = paste(c(lines[1], lines[input$pd_protein_line_idx]), collapse = "\n"),
+                        header = TRUE, stringsAsFactors = FALSE, check.names = FALSE, na.strings = c("", "NA"))
+  if (!isTRUE(has_gn) && !is.null(gene_col) && gene_col %in% colnames(df)) {
+    g <- as.character(df[[gene_col]])
+  } else {
+    g <- stringr::str_replace(stringr::str_extract(df[["Description"]], "GN=([^ ]+)"), "^GN=", "")
+  }
+  g[is.na(g)] <- ""
+  list(protein_df = df, gene_names = g)
+}
+
+# N=1 Rank Fold Change: two abundance columns (A, B), zero or negative values
+# missing, log2, optional Perseus-style fill of missing values (seed 42: mean
+# minus downshift x SD, width x SD), log2(B/A), M-A average, z-scores of the
+# two values, rank by |log2 FC|. Proteins without both values are left out.
+rank_fc_compute <- function(input, col_a, col_b, has_gn = TRUE, gene_col = NULL,
+                            impute = FALSE, downshift = 1.8, width = 0.3, logger = message) {
+  pt <- tryCatch(ss_protein_table(input, has_gn, gene_col), error = function(e) e)
+  if (inherits(pt, "error")) return(list(error = paste("CSV parse error:", conditionMessage(pt))))
+  protein_df <- pt$protein_df; gene_names <- pt$gene_names
+  accessions <- protein_df[["Accession"]]
+  abund_a <- suppressWarnings(as.numeric(as.character(protein_df[[col_a]])))
+  abund_b <- suppressWarnings(as.numeric(as.character(protein_df[[col_b]])))
+  abund_a[!is.na(abund_a) & abund_a <= 0] <- NA
+  abund_b[!is.na(abund_b) & abund_b <= 0] <- NA
+  log2_a <- log2(abund_a); log2_b <- log2(abund_b)
+  was_imputed <- rep(FALSE, length(log2_a))
+  n_na <- c(A = 0L, B = 0L)
+  if (isTRUE(impute)) {
+    set.seed(42)
+    fill <- function(v, lbl) {
+      na <- is.na(v); obs <- v[!na]
+      if (sum(na) > 0) {
+        if (length(obs) >= 3) {
+          mu <- mean(obs); sdv <- sd(obs)
+          if (is.na(sdv) || sdv < 0.1) sdv <- 0.5
+          v[na] <- rnorm(sum(na), mean = mu - downshift * sdv, sd = width * sdv)
+          was_imputed[na] <<- TRUE
+        } else logger(paste0("RankFC: Skipping imputation for column ", lbl, " (fewer than 3 observed values)"))
+      }
+      v
+    }
+    n_na <- c(A = sum(is.na(log2_a)), B = sum(is.na(log2_b)))
+    log2_a <- fill(log2_a, "A")
+    log2_b <- fill(log2_b, "B")
+    logger(paste0("RankFC: Imputed ", sum(was_imputed), " proteins (", n_na[["A"]], " in A, ", n_na[["B"]],
+                  " in B) \u2014 downshift=", downshift, " width=", width))
+  }
+  log2_fc  <- log2_b - log2_a
+  row_mean <- (log2_a + log2_b) / 2
+  row_sd   <- abs(log2_a - log2_b) / sqrt(2)
+  row_sd[row_sd == 0] <- NA
+  plot_df <- data.frame(Accession = accessions, GeneName = gene_names, Abundance_A = abund_a, Abundance_B = abund_b,
+                        Log2_A = log2_a, Log2_B = log2_b, Log2FC = log2_fc, AvgIntensity = (log2_a + log2_b) / 2,
+                        ZScore_A = (log2_a - row_mean) / row_sd, ZScore_B = (log2_b - row_mean) / row_sd,
+                        AbsLog2FC = abs(log2_fc), IsImputed = was_imputed, stringsAsFactors = FALSE)
+  valid <- !is.na(plot_df$Log2_A) & is.finite(plot_df$Log2_A) & !is.na(plot_df$Log2_B) & is.finite(plot_df$Log2_B) &
+           !is.na(plot_df$Log2FC) & is.finite(plot_df$Log2FC)
+  plot_df <- plot_df[valid, ]
+  plot_df$FC_Rank <- rank(-plot_df$AbsLog2FC, ties.method = "min")
+  list(plot_df = plot_df, protein_df = protein_df, n_proteins_input = nrow(protein_df),
+       n_imputed = sum(was_imputed, na.rm = TRUE))
+}
+
+# N=1 Trends Analysis: chosen abundance columns, log2, proteins with every
+# value finite, row z-scores (zero-variance rows dropped), fuzzy c-means
+# (euclidean; fuzzifier Schwaemmle-Jensen estimate; seed 42), k reduced when
+# there are too few proteins.
+ss_trends_compute <- function(input, sel_cols, k = 6L, has_gn = TRUE, gene_col = NULL, logger = message) {
+  if (!requireNamespace("e1071", quietly = TRUE))
+    return(list(error = "Package 'e1071' is required for fuzzy c-means clustering but is not installed."))
+  pt <- tryCatch(ss_protein_table(input, has_gn, gene_col), error = function(e) e)
+  if (inherits(pt, "error")) return(list(error = paste("CSV parse error:", conditionMessage(pt))))
+  protein_df <- pt$protein_df; gene_names <- pt$gene_names; accessions <- protein_df[["Accession"]]
+  warnings <- character(0)
+  abund_mat <- as.data.frame(lapply(sel_cols, function(col) as.numeric(protein_df[[col]])))
+  colnames(abund_mat) <- sel_cols
+  log2_mat <- log2(abund_mat)
+  valid_rows <- apply(log2_mat, 1, function(r) all(is.finite(r)))
+  log2_mat <- log2_mat[valid_rows, ]; accessions <- accessions[valid_rows]; gene_names <- gene_names[valid_rows]
+  protein_df_valid <- protein_df[valid_rows, ]
+  if (nrow(log2_mat) < 2) return(list(error = "Fewer than 2 proteins \u2014 cannot cluster."))
+  if (nrow(log2_mat) <= k) {
+    k <- max(2L, nrow(log2_mat) - 1L)
+    warnings <- c(warnings, paste0("Too few proteins for requested k. Auto-reduced to k=", k, "."))
+  }
+  zs <- rowwise_zscore(log2_mat, sel_cols)
+  zscore_mat <- zs$z; kept <- zs$kept_idx
+  accessions <- accessions[kept]; gene_names <- gene_names[kept]; protein_df_valid <- protein_df_valid[kept, ]
+  if (nrow(zscore_mat) < 2) return(list(error = "Fewer than 2 proteins with non-zero variance \u2014 cannot cluster."))
+  if (nrow(zscore_mat) <= k) {
+    k <- max(2L, nrow(zscore_mat) - 1L)
+    warnings <- c(warnings, paste0("Too few proteins after variance filter. Auto-reduced to k=", k, "."))
+  }
+  N <- nrow(zscore_mat); D <- ncol(zscore_mat)
+  m_est <- 1 + (1418/N + 22.05) * D^(-2) + (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+  # cmeans starts from random centres: seeded so a rerun gives the same clusters
+  set.seed(42L)
+  cl <- tryCatch(e1071::cmeans(zscore_mat, centers = k, m = m_est, method = "cmeans", dist = "euclidean"),
+                 error = function(e) e)
+  if (inherits(cl, "error")) {
+    logger(paste0("Trends: cmeans failed: ", conditionMessage(cl)))
+    return(list(error = paste0("Fuzzy c-means clustering failed: ", conditionMessage(cl))))
+  }
+  logger(paste0("Trends: Fuzzy c-means complete (m=", round(m_est, 2), ", k=", k, ")"))
+  col_labels <- trimws(sub("^Abundance:\\s*", "", sub("^Abundance:\\s*F\\d+:\\s*Sample,\\s*n/a,\\s*", "", sel_cols)))
+  if (any(nchar(col_labels) > 30)) col_labels <- substr(col_labels, 1, 30)
+  res <- build_cluster_long_df(zscore_mat, accessions, gene_names, col_labels, cl$cluster, cl$membership)
+  zw <- as.data.frame(zscore_mat)
+  colnames(zw) <- paste0("ZScore_", col_labels)
+  zw$Accession <- accessions; zw$GeneName <- gene_names
+  zw$Cluster <- res$cluster_map[as.character(cl$cluster)]
+  list(zscore_df = res$long_df, cluster_means = res$cluster_means, cluster_info = res$cluster_info,
+       protein_df = protein_df_valid, col_labels = col_labels, zscore_wide = zw, k = k, fuzzifier = m_est,
+       n_proteins_input = nrow(protein_df), n_proteins_clustered = nrow(zscore_mat), warnings = warnings)
+}
+
 # The wizard's answers that change how the input is read: PD protein or
 # peptide level, the gene-name column, MaxQuant contaminants, and the route
 # (engine, normalization) that decides whether peptides are normalized.
@@ -10687,6 +10809,821 @@ pca_uncorrected <- function(mat_ps, groups, batch, covs, cc, labels = rownames(m
   list(result = pr, scores = sc)
 }
 
+# Schwaemmle-Jensen fuzzifier estimate (Bioinformatics 26(22), 2841-2848, 2010)
+# for a matrix of N rows and D columns; depends only on the matrix's shape and
+# equals Mfuzz::mestimate().
+sj_fuzzifier <- function(mat) {
+  if (is.null(mat)) return(NA_real_)
+  N <- nrow(mat); D <- ncol(mat)
+  if (is.null(N) || is.null(D) || N < 2L || D < 2L) return(NA_real_)
+  1 + (1418/N + 22.05) * D^(-2) +
+      (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+}
+# Accession, site and modification of a site ID like P12345_S55_Phospho
+# (the Trend Clusters version; the Single PTM page has its own).
+ptm_parse_id_trends <- function(ptm_id) {
+  s <- as.character(ptm_id)
+  m <- regmatches(s, regexpr("_[A-Za-z][0-9]+_[^_]+$", s))
+  if (length(m) == 1L && nchar(m) > 0L) {
+    acc <- sub(m, "", s, fixed = TRUE)
+    parts <- strsplit(substring(m, 2L), "_", fixed = TRUE)[[1]]
+    list(accession = acc, site = parts[1], modification = paste(parts[-1], collapse = "_"))
+  } else {
+    parts <- strsplit(s, "_", fixed = TRUE)[[1]]
+    if (length(parts) >= 3) {
+      list(accession = parts[1], site = parts[2],
+           modification = paste(parts[3:length(parts)], collapse = "_"))
+    } else if (length(parts) == 2) {
+      list(accession = parts[1], site = parts[2], modification = "")
+    } else {
+      list(accession = ptm_id, site = "", modification = "")
+    }
+  }
+}
+
+# Plex label for the measured values of one site (TMT with >= 2 plexes): adds
+# Plex and prefixes BioReplicate with it; DIA and single-plex data unchanged.
+ptm_add_plex <- function(pld, design_df) {
+  if (is.null(pld) || nrow(pld) == 0L) return(pld)
+  if (is.null(design_df) || is.null(design_df$mixture) || is.null(pld$originalRUN)) return(pld)
+  mx <- as.character(design_df$mixture)[match(pld$originalRUN, design_df$sample_name)]
+  if (all(is.na(mx))) return(pld)
+  pld$Plex <- mx
+  if (length(unique(mx[!is.na(mx)])) < 2L) return(pld)
+  pfx <- ifelse(grepl("^(plex|mix)", mx, ignore.case = TRUE), mx, paste0("plex", mx))
+  pld$BioReplicate <- ifelse(is.na(mx), as.character(pld$BioReplicate),
+                             paste0(pfx, "_", as.character(pld$BioReplicate)))
+  pld
+}
+# Accession, site and modification of a site ID (the Single PTM page's version)
+ptm_parse_id_single <- function(ptm_id) {
+  s <- as.character(ptm_id)
+  m <- regmatches(s, regexpr("_[A-Za-z][0-9]+_[^_]+$", s))
+  if (length(m) == 1L && nchar(m) > 0L) {
+    acc <- sub(m, "", s, fixed = TRUE)
+    parts <- strsplit(substring(m, 2L), "_", fixed = TRUE)[[1]]
+    list(accession = acc, site = parts[1], modification = paste(parts[-1], collapse = "_"))
+  } else {
+    parts <- strsplit(s, "_", fixed = TRUE)[[1]]
+    if (length(parts) >= 3) {
+      list(accession = parts[1], site = parts[2], modification = paste(parts[3:length(parts)], collapse = "_"))
+    } else if (length(parts) == 2) {
+      list(accession = parts[1], site = parts[2], modification = "PTM")
+    } else {
+      list(accession = s, site = "", modification = "")
+    }
+  }
+}
+
+# One phospho site (Single PTM page): its measured values (site, parent protein,
+# adjusted layer), per-condition means and counts, and the limma statistics of
+# every contrast against ref_cond, from dia_ptm_limma_de() as in PTM DE (a site
+# failing the valid-value filter gets its presence/absence result instead).
+# store: contrasts already fitted (the app's PTM DE results; not needed: each
+# missing contrast is fitted here, with the PTM DE settings).
+ptm_single_site <- function(cache, ptm_id, ref_cond, cond_order, design_option,
+                            subject_pairing = NULL, store = NULL, logger = message) {
+  if (is.null(cache) || is.null(ptm_id) || !nzchar(ptm_id)) return(list(error = "Select a PTM site first."))
+  abs_id <- if (!is.null(cache$adj_to_abs_map)) unname(cache$adj_to_abs_map[ptm_id]) else NA_character_
+  if (length(abs_id) != 1L || is.na(abs_id)) abs_id <- ptm_id
+  ptm_pld <- build_pld_from_matrix(cache$ptm_abs_matrix[abs_id, , drop = FALSE], cache$design_df)
+  primary_abs <- strsplit(abs_id, ";", fixed = TRUE)[[1]][1]
+  parent_acc  <- ptm_parent_acc_of(primary_abs, cache$software)
+  parsed_abs  <- ptm_parse_id_single(primary_abs)
+  site_id_part <- ptm_site_part_of(primary_abs)
+  if (!nzchar(site_id_part)) site_id_part <- parsed_abs$site
+  mod_lbl <- sub("_SharedInference$", "", parsed_abs$modification)
+  if (is.null(mod_lbl) || is.na(mod_lbl) || !nzchar(mod_lbl)) mod_lbl <- "Phospho"
+  prot_pld <- if (!is.null(cache$global_matrix) && parent_acc %in% rownames(cache$global_matrix))
+    build_pld_from_matrix(cache$global_matrix[parent_acc, , drop = FALSE], cache$design_df) else NULL
+  ptm_pld  <- ptm_add_plex(ptm_pld,  cache$design_df)
+  prot_pld <- ptm_add_plex(prot_pld, cache$design_df)
+  warnings <- character(0)
+  if (is.null(prot_pld) && ptm_has_global(cache)) {
+    warnings <- c(warnings, paste0("Parent protein '", parent_acc, "' was not quantified in the global matrix - ",
+                                   "protein and adjusted layers are unavailable for this site."))
+    logger(paste0("PTM Single [DIA PTM]: parent protein not found for ", primary_abs, " (parsed as '", parent_acc, "')"))
+  }
+  gene_lbl <- ""
+  abs_gene <- cache$site_to_gene[abs_id]
+  if (!is.na(abs_gene) && nzchar(abs_gene)) gene_lbl <- strsplit(abs_gene, ";", fixed = TRUE)[[1]][1]
+  else if (!is.null(cache$acc_to_gene) && parent_acc %in% names(cache$acc_to_gene)) gene_lbl <- cache$acc_to_gene[[parent_acc]]
+  if (is.na(gene_lbl) || !nzchar(gene_lbl)) gene_lbl <- parent_acc
+  ptm_label <- paste0(gene_lbl, "_", site_id_part, "_", mod_lbl)
+  ref_final <- if (!is.null(ref_cond) && nzchar(ref_cond)) ref_cond else cond_order[1]
+  non_ref   <- setdiff(cond_order, ref_final)
+  present   <- unique(as.character(ptm_pld$Condition[!is.na(ptm_pld$Abundance)]))
+  missing_conds <- setdiff(cond_order, present)
+  adj_pld <- if (!is.null(cache$ptm_adj_matrix) && ptm_id %in% rownames(cache$ptm_adj_matrix))
+    build_pld_from_matrix(cache$ptm_adj_matrix[ptm_id, , drop = FALSE], cache$design_df) else NULL
+  cmean <- function(pld) {
+    if (is.null(pld) || nrow(pld) == 0) return(NULL)
+    v <- pld[!is.na(pld$Abundance), , drop = FALSE]
+    if (nrow(v) == 0) return(NULL)
+    a <- aggregate(Abundance ~ Condition, data = v, FUN = mean)
+    setNames(a$Abundance, as.character(a$Condition))
+  }
+  cn <- function(pld) {
+    if (is.null(pld) || nrow(pld) == 0) return(setNames(integer(0), character(0)))
+    v <- pld[!is.na(pld$Abundance), , drop = FALSE]
+    if (nrow(v) == 0) return(setNames(integer(0), character(0)))
+    tb <- table(as.character(v$Condition)); setNames(as.integer(tb), names(tb))
+  }
+  m_ptm <- cmean(ptm_pld); m_prot <- cmean(prot_pld); m_adj <- cmean(adj_pld)
+  n_ptm <- cn(ptm_pld);    n_prot <- cn(prot_pld);    n_adj <- cn(adj_pld)
+  stoich <- NULL
+  if (!is.null(m_ptm)) {
+    stoich <- data.frame(
+      Condition      = cond_order,
+      Mean_Adjusted  = if (is.null(m_adj))  NA_real_ else unname(m_adj[cond_order]),
+      Mean_Protein   = if (is.null(m_prot)) NA_real_ else unname(m_prot[cond_order]),
+      Mean_Total_PTM = unname(m_ptm[cond_order]),
+      N_PTM          = unname(ifelse(is.na(n_ptm[cond_order]),  0L, n_ptm[cond_order])),
+      N_Protein      = unname(ifelse(is.na(n_prot[cond_order]), 0L, n_prot[cond_order])),
+      N_Adjusted     = unname(ifelse(is.na(n_adj[cond_order]),  0L, n_adj[cond_order])),
+      stringsAsFactors = FALSE)
+    stoich$Condition <- factor(stoich$Condition, levels = cond_order)
+    stoich <- stoich[order(stoich$Condition), , drop = FALSE]
+    stoich <- stoich[!is.na(stoich$Mean_Total_PTM), , drop = FALSE]
+  }
+  # limma results for every contrast against the reference: the ones in store,
+  # the others fitted now (as the PTM DE page would)
+  bf <- ptm_de_backfill_contrasts(cache = cache, ref_cond = ref_final, test_conds = non_ref,
+                                  store = store %||% list(), design_option = design_option,
+                                  subject_pairing = subject_pairing, logger = logger)
+  st <- bf$store
+  if (length(bf$failed)) warnings <- c(warnings, paste0("Some contrasts could not be fitted: ",
+    paste(bf$failed, collapse = "; "), ". Their fold changes will be blank."))
+  entry <- function(tc) { e <- st[[paste0(tc, " vs ", ref_final)]]; e }
+  pull <- function(tbl, key) {
+    if (is.null(tbl) || is.null(key) || length(key) != 1L || is.na(key)) return(NULL)
+    kcol <- if ("PTM_ID" %in% colnames(tbl)) "PTM_ID" else if ("Protein" %in% colnames(tbl)) "Protein" else return(NULL)
+    i <- which(tbl[[kcol]] == key)
+    if (length(i) == 0L) return(NULL)
+    tbl[i[1], , drop = FALSE]
+  }
+  fc_tab <- function(layer) {
+    if (length(non_ref) == 0) return(NULL)
+    rows <- lapply(non_ref, function(tc) {
+      e <- entry(tc)
+      r <- if (is.null(e)) NULL else switch(layer, adjusted = pull(e$adjusted, ptm_id),
+                                            unadjusted = pull(e$unadjusted, abs_id), protein = pull(e$protein, parent_acc))
+      data.frame(Label = paste0(tc, " vs ", ref_final),
+                 log2FC = if (is.null(r)) NA_real_ else r$log2FC[1], SE = if (is.null(r)) NA_real_ else r$SE[1],
+                 pvalue = if (is.null(r)) NA_real_ else r$pvalue[1], adj.pvalue = if (is.null(r)) NA_real_ else r$adj.pvalue[1],
+                 Status = if (is.null(e)) "not run" else if (is.null(r)) "no estimate" else "ok",
+                 stringsAsFactors = FALSE)
+    })
+    out <- do.call(rbind, rows)
+    if (all(is.na(out$log2FC))) NULL else out
+  }
+  fc_un <- fc_tab("unadjusted"); fc_pr <- fc_tab("protein"); fc_ad <- fc_tab("adjusted")
+  de_available <- !is.null(fc_ad) || !is.null(fc_un)
+  nmar <- list()
+  if (!de_available && length(non_ref) > 0L) {
+    nmar <- lapply(non_ref, function(tc) {
+      e <- entry(tc)
+      if (is.null(e) || is.null(e$nmar) || is.null(e$nmar$table)) return(NULL)
+      tb <- e$nmar$table
+      if (!("Protein" %in% colnames(tb)) || nrow(tb) == 0L) return(NULL)
+      i <- which(as.character(tb$Protein) == as.character(abs_id))
+      if (length(i) == 0L) return(NULL)
+      row <- tb[i[1], , drop = FALSE]
+      fnd <- function(cond) { c2 <- paste0("Found_", cond); if (c2 %in% colnames(row)) as.character(row[[c2]][1]) else NA_character_ }
+      list(comparison = paste0(tc, " vs ", ref_final), detection_diff = row$Detection_diff[1],
+           pvalue = if ("pvalue" %in% colnames(row)) row$pvalue[1] else NA_real_,
+           adj_pvalue = if ("adj.pvalue" %in% colnames(row)) row$adj.pvalue[1] else NA_real_,
+           found_test = fnd(tc), found_ref = fnd(ref_final),
+           has_power = isTRUE(e$nmar$has_power), min_achievable_p = as.numeric(e$nmar$min_achievable_p %||% NA_real_))
+    })
+    names(nmar) <- non_ref
+    nmar <- nmar[!vapply(nmar, is.null, logical(1))]
+  }
+  list(
+    plot_data = list(ptm_label = ptm_label, ptm_id = ptm_id, abs_id = abs_id, accession = parent_acc,
+                     site = site_id_part, modification = mod_lbl, gene = gene_lbl, ref_cond = ref_final,
+                     cond_order = cond_order, ptm_pld = ptm_pld, prot_pld = prot_pld, stoich_df = stoich,
+                     fc_adjusted = fc_ad, fc_unadjusted = fc_un, fc_protein = fc_pr, non_ref_conds = non_ref,
+                     has_protein = !is.null(prot_pld) && nrow(prot_pld) > 0, has_global = ptm_has_global(cache),
+                     missing_conds = missing_conds, de_available = de_available, nmar = nmar,
+                     nmar_available = length(nmar) > 0L, source = "dia_ptm"),
+    warnings = warnings)
+}
+
+# Phospho Trend Clusters (DIA, MaxQuant or TMT PTM cache): per-condition means
+# of the primary layer (stoichiometry-adjusted, or absolute for a PTM-only
+# cache) for the sites passing the per-condition valid-value rule (no
+# imputation), optional gate to DE-significant sites (de_sig_ids: the sites
+# with adj.p < 0.05 in any stored contrast), row z-scores, fuzzy c-means
+# (seed 42; fuzzifier estimated as Schwaemmle-Jensen unless fuzz_auto = FALSE).
+# Also clusters the absolute matrix (Total PTM trends) when the primary layer
+# is the adjusted one. Returns the tables the page shows and the provenance.
+ptm_trends_compute <- function(cache, cond_order, k = 6L, stringency = "standard",
+                               site_gate = "none", de_sig_ids = NULL, de_n_contrasts = 0L,
+                               fuzz_auto = TRUE, fuzziness = NA_real_, logger = message) {
+  if (!requireNamespace("e1071", quietly = TRUE)) return(list(error = "e1071 package is required."))
+  fuzziness_input <- fuzziness
+  .m_auto <- isTRUE(fuzz_auto)
+  out <- list(warnings = character(0))
+  # Cluster the cache's primary layer: the stoichiometry-adjusted matrix, or the
+  # absolute PTM matrix for a PTM-only cache (ptm_primary_layer()).  In PTM-only
+  # mode the row keys are absolute site IDs, so adj_to_abs is the identity, and
+  # the separate Total PTM clustering below is skipped as it would repeat this one.
+  .primary   <- ptm_primary_layer(cache)
+  adj_mat    <- if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix
+  design_df  <- cache$design_df
+  site_gene  <- cache$site_to_gene
+  adj_to_abs <- cache$adj_to_abs_map %||% setNames(rownames(adj_mat), rownames(adj_mat))
+
+  # Keep only samples in cond_order
+  use_samples <- design_df$sample_name[design_df$condition %in% cond_order]
+  use_samples <- intersect(use_samples, colnames(adj_mat))
+  adj_mat     <- adj_mat[, use_samples, drop = FALSE]
+
+  # ── Site eligibility: per-replicate valid-value rule, NO imputation ──
+  # Clustering needs a complete condition profile, so the rule is applied to
+  # EVERY condition.  This is deliberately stricter than the DE filter, which
+  # requires only one of the two contrasted groups to pass, because limma can
+  # fit on available observations and cmeans cannot.
+  #   standard: min(max(2, ceiling(0.5 * n)), n) valid values per condition
+  #   strict  : n valid values per condition (complete cases)
+  # The inner min() is a degeneracy guard: at n = 1 the floor of 2 is
+  # unsatisfiable and would exclude every site.
+  .strict_mode <- identical(stringency, "strict")
+  .cond_samps_list <- lapply(cond_order, function(cond) {
+    intersect(design_df$sample_name[design_df$condition == cond], use_samples)
+  })
+  names(.cond_samps_list) <- cond_order
+  .min_valid_eff <- vapply(cond_order, function(cond) {
+    n_s <- length(.cond_samps_list[[cond]])
+    if (n_s == 0L) return(NA_integer_)
+    if (.strict_mode) as.integer(n_s)
+    else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
+  }, integer(1))
+  names(.min_valid_eff) <- cond_order
+
+  .degenerate <- cond_order[!is.na(.min_valid_eff) &
+                              vapply(cond_order, function(cond)
+                                length(.cond_samps_list[[cond]]) < 2L, logical(1))]
+  if (length(.degenerate) > 0)
+    logger(paste0("PTM Trends [DIA PTM]: WARNING: condition(s) ",
+                  paste(.degenerate, collapse = ", "),
+                  " have fewer than 2 samples, so the valid-value threshold ",
+                  "degenerates to 1 for them."))
+
+  .empty_conds <- cond_order[is.na(.min_valid_eff)]
+  if (length(.empty_conds) > 0)
+    return(list(error = paste0("Condition(s) with no samples in the cache: ",
+                               paste(.empty_conds, collapse = ", "),
+                               ". Adjust the condition order or re-run the wizard.")))
+
+  .cond_valid <- vapply(cond_order, function(cond) {
+    samps <- .cond_samps_list[[cond]]
+    rowSums(!is.na(adj_mat[, samps, drop = FALSE])) >= .min_valid_eff[[cond]]
+  }, logical(nrow(adj_mat)))
+  keep_rows <- if (is.matrix(.cond_valid)) apply(.cond_valid, 1, all)
+               else all(.cond_valid)
+  names(keep_rows) <- rownames(adj_mat)
+
+  # ── Excluded-site ledger: sparse sites leave the figure, not the app ──
+  .excl_ids <- rownames(adj_mat)[!keep_rows]
+  if (length(.excl_ids) > 0) {
+    .excl_detected <- vapply(cond_order, function(cond) {
+      rowSums(!is.na(adj_mat[.excl_ids, .cond_samps_list[[cond]], drop = FALSE]))
+    }, numeric(length(.excl_ids)))
+    if (!is.matrix(.excl_detected))
+      .excl_detected <- matrix(.excl_detected, nrow = length(.excl_ids),
+                               dimnames = list(.excl_ids, cond_order))
+    .excl_df <- data.frame(PTM_ID = .excl_ids, stringsAsFactors = FALSE)
+    for (cond in cond_order)
+      .excl_df[[paste0("Detected_", cond)]] <-
+        paste0(.excl_detected[, cond], "/", length(.cond_samps_list[[cond]]))
+    .excl_df$Reason <- paste0(
+      "below ", if (.strict_mode) "strict" else "standard",
+      " valid-value threshold in >= 1 condition")
+    out$excluded_df <- .excl_df
+  } else {
+    out$excluded_df <- data.frame()
+  }
+  out$n_omitted   <- length(.excl_ids)
+  out$n_imputed   <- 0L
+  out$lod_value   <- NA_real_
+  out$stringency_effective <- .min_valid_eff
+  logger(paste0("PTM Trends [DIA PTM]: eligibility (",
+                if (.strict_mode) "strict" else "standard", ") = ",
+                paste0(names(.min_valid_eff), ":", as.integer(.min_valid_eff),
+                       collapse = ", "),
+                "; ", sum(keep_rows), " of ", nrow(adj_mat),
+                " sites retained, ", length(.excl_ids), " excluded."))
+
+  adj_mat <- adj_mat[keep_rows, , drop = FALSE]
+
+  # ── Optional gate: cluster only sites with a DE hit ────────────────
+  # Row z-scoring forces every profile to unit amplitude, so without a gate a
+  # site moving 0.05 log2 across the experiment is drawn with the same shape
+  # and weight as one moving 3.  Off by default; when on, a site qualifies if
+  # it reaches adj.p < 0.05 in the table being clustered (ADJUSTED, or ABSOLUTE
+  # PTM for a PTM-only cache) of any stored contrast.
+  # Applied AFTER the eligibility filter so the excluded-site ledger keeps
+  # meaning "failed the valid-value rule" and is not polluted with
+  # "not significant".
+  out$site_gate_applied <- NULL
+  if (identical(site_gate, "de_sig")) {
+    if (is.null(de_sig_ids)) {
+      out$warnings <- c(out$warnings, paste0("Site gate is set to 'DE-significant only' but no PTM DE ",
+                                             "result is stored. Clustering all eligible sites instead."))
+      out$site_gate_applied <- "requested de_sig; no DE result stored; gate not applied"
+      logger("PTM Trends [DIA PTM]: de_sig gate requested but no DE result stored - not applied.")
+    } else {
+      n_before <- nrow(adj_mat)
+      hit      <- rownames(adj_mat) %in% de_sig_ids
+      if (sum(hit) < k) {
+        out$warnings <- c(out$warnings, paste0("Only ", sum(hit), " DE-significant site(s) - fewer than ",
+                                               "k = ", k, ". Clustering all eligible sites instead."))
+        out$site_gate_applied <- paste0("requested de_sig; only ", sum(hit), " hits (< k); gate not applied")
+        logger(paste0("PTM Trends [DIA PTM]: de_sig gate found ", sum(hit),
+                      " hits, fewer than k = ", k, " - not applied."))
+      } else {
+        adj_mat <- adj_mat[hit, , drop = FALSE]
+        out$site_gate_applied <- paste0("de_sig across ", de_n_contrasts,
+                                        " contrast(s): ", n_before, " -> ", nrow(adj_mat), " sites")
+        logger(paste0("PTM Trends [DIA PTM]: de_sig gate ", n_before, " -> ",
+                      nrow(adj_mat), " sites (adj.p < 0.05 in >= 1 stored contrast)."))
+      }
+    }
+  }
+
+  # Per-condition mean (for trend profile)
+  cond_means_list <- lapply(cond_order, function(cond) {
+    cond_samps <- .cond_samps_list[[cond]]
+    apply(adj_mat[, cond_samps, drop = FALSE], 1, mean, na.rm = TRUE)
+  })
+  mean_mat  <- do.call(cbind, cond_means_list)
+  colnames(mean_mat) <- cond_order
+  rownames(mean_mat) <- rownames(adj_mat)
+  # Drop rows with no between-condition variation, matching the total-PTM
+  # path below. Such a row z-scores to all zeros (the sd == 0 branch of the
+  # z-score step) and would otherwise sit at the origin and anchor a cluster
+  # centroid while carrying no trend information.
+  .adj_rv <- apply(mean_mat, 1, var)
+  .adj_rv[is.na(.adj_rv)] <- 0
+  n_zero_var_adj <- sum(.adj_rv <= 0)
+  if (n_zero_var_adj > 0L) {
+    mean_mat <- mean_mat[.adj_rv > 0, , drop = FALSE]
+    logger(paste0("PTM Trends [DIA PTM]: ", n_zero_var_adj,
+                  " site(s) had zero between-condition variance and were ",
+                  "excluded from clustering."))
+  }
+  n_sites_cl <- nrow(mean_mat)
+
+  if (n_sites_cl < k)
+    return(c(list(error = paste0("Too few sites (", n_sites_cl, ") for ", k, " clusters.")), out))
+
+  # Z-score rows (always done for trend clustering).  Every retained row is
+  # complete by construction, so no NA can survive to the clustering step and
+  # nothing is filled in.
+  mean_mat_z <- t(apply(mean_mat, 1, function(r) {
+    s <- sd(r)
+    if (is.na(s) || s == 0) return(rep(0, length(r)))
+    (r - mean(r)) / s
+  }))
+  colnames(mean_mat_z) <- cond_order
+  rownames(mean_mat_z) <- rownames(mean_mat)
+
+  .m_est_adj  <- sj_fuzzifier(mean_mat_z)
+  .m_manual   <- !.m_auto && !is.na(fuzziness_input)
+  fuzziness_m <- if (.m_manual) fuzziness_input
+                 else if (is.finite(.m_est_adj) && .m_est_adj > 1) .m_est_adj
+                 else 2.0
+  fuzzifier_source <- if (.m_manual) "user-specified"
+                      else if (is.finite(.m_est_adj) && .m_est_adj > 1)
+                        "estimated (Schwaemmle-Jensen)"
+                      else "fallback 2.0 (estimate unavailable)"
+  logger(paste0("PTM Trends [DIA PTM]: fuzzifier m = ", signif(fuzziness_m, 4),
+                " (", fuzzifier_source, "; estimate = ",
+                if (is.finite(.m_est_adj)) signif(.m_est_adj, 4) else "NA", ")."))
+
+  # cmeans initialises by sampling k rows at random.  Seeded so that a re-run
+  # on the same cache reproduces the same partition; matches the seed used by
+  # the DE route's impute.knn call.
+  set.seed(42L)
+  cm_res <- tryCatch(
+    e1071::cmeans(mean_mat_z, centers = k, m = fuzziness_m,
+                  iter.max = 200, method = "cmeans"),
+    error = function(e) NULL
+  )
+  if (is.null(cm_res)) return(c(list(error = "Fuzzy c-means failed."), out))
+
+  # Build gene annotation
+  gene_vec <- vapply(rownames(mean_mat_z), function(adj_id) {
+    abs_id <- adj_to_abs[adj_id]
+    if (!is.na(abs_id) && abs_id %in% names(site_gene)) site_gene[[abs_id]]
+    # Modification-agnostic fallback: the previous expression was anchored on
+    # "_Phospho" and returned the key unchanged for any other modification.
+    else ptm_parse_id_trends(adj_id)$accession
+  }, character(1))
+  # site_to_gene may carry every mapped protein, semicolon-joined. Display the
+  # primary gene, as the DE and Single modules do.
+  gene_vec <- vapply(strsplit(gene_vec, ";", fixed = TRUE),
+                     `[`, character(1), 1L)
+
+  cluster_assign <- cm_res$cluster
+  membership_mat <- cm_res$membership
+  membership_max <- apply(membership_mat, 1, max)
+
+  trend_result <- data.frame(
+    PTM_ID          = rownames(mean_mat_z),
+    Gene            = gene_vec,
+    Cluster         = cluster_assign,
+    Max_Membership  = membership_max,
+    stringsAsFactors = FALSE
+  )
+  trend_result <- cbind(trend_result, as.data.frame(mean_mat_z))
+
+  out$trend_result    <- trend_result
+  out$trend_mat_z     <- mean_mat_z
+  out$cluster_assign  <- cluster_assign
+  out$membership_mat  <- membership_mat
+  out$cond_order      <- cond_order
+  out$n_sites_clustered <- n_sites_cl
+
+  # ── Build long_df / cluster_means in the same format the renders expect ──
+  {
+    adj_ids    <- rownames(mean_mat_z)
+    n_sites_d  <- length(adj_ids)
+    n_conds_d  <- length(cond_order)
+
+    parsed_d    <- lapply(adj_ids, function(aid) {
+      abs_id <- adj_to_abs[aid]
+      if (!is.na(abs_id) && abs_id != "") ptm_parse_id_trends(abs_id)
+      else ptm_parse_id_trends(aid)
+    })
+    accessions_d <- vapply(parsed_d, function(x) x$accession,   character(1))
+    sites_d      <- vapply(parsed_d, function(x) x$site,        character(1))
+    mods_d       <- vapply(parsed_d, function(x) x$modification, character(1))
+    ptm_labels_d <- paste0(gene_vec, "_", sites_d)
+
+    long_df <- data.frame(
+      PTM_ID       = rep(adj_ids,      each  = n_conds_d),
+      PTM_Label    = rep(ptm_labels_d, each  = n_conds_d),
+      Gene         = rep(gene_vec,     each  = n_conds_d),
+      Accession    = rep(accessions_d, each  = n_conds_d),
+      Site         = rep(sites_d,      each  = n_conds_d),
+      Modification = rep(mods_d,       each  = n_conds_d),
+      Condition    = rep(cond_order,   times = n_sites_d),
+      CondIdx      = rep(seq_len(n_conds_d), times = n_sites_d),
+      ZScore       = as.vector(t(mean_mat_z)),
+      Cluster      = rep(cluster_assign, each = n_conds_d),
+      Membership   = rep(membership_max, each = n_conds_d),
+      stringsAsFactors = FALSE
+    )
+
+    cluster_means_d <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
+                                 data = long_df, FUN = mean)
+    colnames(cluster_means_d)[colnames(cluster_means_d) == "ZScore"] <- "MeanZ"
+
+    cluster_info_d <- as.data.frame(table(Cluster = cluster_assign))
+    colnames(cluster_info_d) <- c("Cluster", "n_sites")
+    cluster_info_d$Cluster <- as.integer(as.character(cluster_info_d$Cluster))
+
+    # Sort clusters by mean at last condition
+    last_row <- cluster_means_d[cluster_means_d$CondIdx == n_conds_d, ]
+    cl_order <- last_row$Cluster[order(-last_row$MeanZ)]
+    cl_map   <- setNames(seq_along(cl_order), cl_order)
+
+    long_df$Cluster         <- cl_map[as.character(long_df$Cluster)]
+    cluster_means_d$Cluster <- cl_map[as.character(cluster_means_d$Cluster)]
+    cluster_info_d$Cluster  <- cl_map[as.character(cluster_info_d$Cluster)]
+
+    cl_labels <- paste0(
+      "Cluster ", cluster_info_d$Cluster[order(cluster_info_d$Cluster)],
+      " (n=", cluster_info_d$n_sites[order(cluster_info_d$Cluster)], ")")
+    long_df$ClusterLabel <- factor(
+      paste0("Cluster ", long_df$Cluster,
+             " (n=", cluster_info_d$n_sites[
+               match(long_df$Cluster, cluster_info_d$Cluster)], ")"),
+      levels = cl_labels)
+    cluster_means_d$ClusterLabel <- factor(
+      paste0("Cluster ", cluster_means_d$Cluster,
+             " (n=", cluster_info_d$n_sites[
+               match(cluster_means_d$Cluster, cluster_info_d$Cluster)], ")"),
+      levels = cl_labels)
+
+    long_df$Condition         <- factor(long_df$Condition,         levels = cond_order)
+    cluster_means_d$Condition <- factor(cluster_means_d$Condition, levels = cond_order)
+
+    zscore_wide_d <- as.data.frame(mean_mat_z)
+    colnames(zscore_wide_d) <- paste0("ZScore_", cond_order)
+    zscore_wide_d$PTM_ID       <- adj_ids
+    zscore_wide_d$PTM_Label    <- ptm_labels_d
+    zscore_wide_d$Gene         <- gene_vec
+    zscore_wide_d$Accession    <- accessions_d
+    zscore_wide_d$Site         <- sites_d
+    zscore_wide_d$Modification <- mods_d
+    zscore_wide_d$Cluster      <- cl_map[as.character(cluster_assign)]
+    zscore_wide_d$MaxMembership <- membership_max
+
+    out$zscore_df           <- long_df
+    out$cluster_means       <- cluster_means_d
+    out$cluster_info        <- cluster_info_d
+    avg_wide_d <- as.data.frame(mean_mat)
+    colnames(avg_wide_d) <- paste0("MeanLog2_", cond_order)
+
+    out$zscore_wide         <- zscore_wide_d
+    out$avg_wide            <- avg_wide_d
+    out$memberships         <- membership_mat
+
+    # ── Total PTM trends: cluster on ptm_abs_matrix (unadjusted absolute abundance) ──
+    # Not in PTM-only mode, where the clustering above already used this matrix.
+    out$total_zscore_df     <- NULL
+    out$total_cluster_means <- NULL
+    tryCatch({
+      abs_mat <- cache$ptm_abs_matrix
+      if (.primary == "adjusted" && !is.null(abs_mat) && nrow(abs_mat) > 0) {
+        t_use_samps <- intersect(use_samples, colnames(abs_mat))
+        abs_mat_f   <- abs_mat[, t_use_samps, drop = FALSE]
+
+        # Per-condition means
+        t_means_list <- lapply(cond_order, function(cond) {
+          cs <- design_df$sample_name[design_df$condition == cond]
+          cs <- intersect(cs, t_use_samps)
+          if (length(cs) == 0) return(rep(NA_real_, nrow(abs_mat_f)))
+          apply(abs_mat_f[, cs, drop = FALSE], 1, mean, na.rm = TRUE)
+        })
+        t_mean_mat <- do.call(cbind, t_means_list)
+        colnames(t_mean_mat) <- cond_order
+        rownames(t_mean_mat) <- rownames(abs_mat_f)
+
+        # Same per-replicate eligibility rule as the adjusted path, evaluated
+        # on the absolute matrix.  No imputation.
+        t_cond_samps <- lapply(cond_order, function(cond)
+          intersect(design_df$sample_name[design_df$condition == cond], t_use_samps))
+        names(t_cond_samps) <- cond_order
+        t_min_valid <- vapply(cond_order, function(cond) {
+          n_s <- length(t_cond_samps[[cond]])
+          if (n_s == 0L) return(NA_integer_)
+          if (.strict_mode) as.integer(n_s)
+          else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
+        }, integer(1))
+        names(t_min_valid) <- cond_order
+        t_cv <- vapply(cond_order, function(cond) {
+          samps <- t_cond_samps[[cond]]
+          if (length(samps) == 0L) return(rep(FALSE, nrow(abs_mat_f)))
+          rowSums(!is.na(abs_mat_f[, samps, drop = FALSE])) >= t_min_valid[[cond]]
+        }, logical(nrow(abs_mat_f)))
+        t_keep <- if (is.matrix(t_cv)) apply(t_cv, 1, all) else all(t_cv)
+        t_mean_mat <- t_mean_mat[t_keep, , drop = FALSE]
+        logger(paste0("PTM Trends [DIA PTM Total]: ", sum(t_keep), " of ",
+                      length(t_keep), " absolute sites passed eligibility."))
+
+        if (nrow(t_mean_mat) >= k) {
+          # Variance filter: drop rows with no between-condition variation at
+          # all.  Retained because a zero-variance row z-scores to all zeros
+          # and would otherwise anchor a cluster centroid.
+          t_rv <- apply(t_mean_mat, 1, var)
+          t_rv[is.na(t_rv)] <- 0
+          t_mean_mat <- t_mean_mat[t_rv > 0, , drop = FALSE]
+
+          # Z-score.  Rows are complete by construction after the eligibility
+          # filter above; nothing is filled in.
+          t_zscore_mat <- t(apply(t_mean_mat, 1, function(r) {
+            s <- sd(r)
+            if (is.na(s) || s == 0) return(rep(0, length(r)))
+            (r - mean(r)) / s
+          }))
+          colnames(t_zscore_mat) <- cond_order
+          rownames(t_zscore_mat) <- rownames(t_mean_mat)
+          t_abs_ids    <- rownames(t_zscore_mat)
+          t_n_sites    <- nrow(t_zscore_mat)
+          t_k          <- max(2L, min(k, t_n_sites - 1L))
+          if (!identical(as.integer(t_k), as.integer(k)))
+            logger(paste0("PTM Trends [DIA PTM Total]: k reduced from ", k,
+                          " to ", t_k, " (", t_n_sites,
+                          " sites available after eligibility)."))
+
+          if (t_n_sites >= 2) {
+            # Own estimate: the total matrix has a different row count, and
+            # the estimate is a function of matrix shape.
+            .m_est_tot <- sj_fuzzifier(t_zscore_mat)
+            t_fuzz     <- if (!.m_auto && !is.na(fuzziness_input)) fuzziness_input
+                          else if (is.finite(.m_est_tot) && .m_est_tot > 1) .m_est_tot
+                          else 2.0
+            logger(paste0("PTM Trends [DIA PTM Total]: fuzzifier m = ",
+                          signif(t_fuzz, 4), "."))
+            set.seed(42L)
+            t_cl_res   <- e1071::cmeans(t_zscore_mat, centers = t_k, m = t_fuzz,
+                                        method = "cmeans", iter.max = 200)
+            t_clusters <- t_cl_res$cluster
+            t_mems     <- t_cl_res$membership
+            t_mem_max  <- apply(t_mems, 1, max)
+
+            # Gene annotation via site_gene (abs_ids are like P12345_S55_Phospho)
+            t_parsed <- lapply(t_abs_ids, ptm_parse_id_trends)
+            t_accs   <- vapply(t_parsed, function(x) x$accession,    character(1))
+            t_sites  <- vapply(t_parsed, function(x) x$site,         character(1))
+            t_mods   <- vapply(t_parsed, function(x) x$modification, character(1))
+            t_genes  <- vapply(t_abs_ids, function(aid) {
+              g <- site_gene[aid]
+              if (!is.na(g) && nzchar(g)) g
+              # Modification-agnostic fallback, as in the adjusted path above.
+              else ptm_parse_id_trends(aid)$accession
+            }, character(1))
+            # site_to_gene may carry every mapped protein, semicolon-joined.
+            # Display the primary gene, as the DE and Single modules do.
+            t_genes  <- vapply(strsplit(t_genes, ";", fixed = TRUE),
+                               `[`, character(1), 1L)
+            t_lbls   <- paste0(t_genes, "_", t_sites)
+            t_n_conds <- length(cond_order)
+
+            t_long_df <- data.frame(
+              PTM_ID       = rep(t_abs_ids,  each  = t_n_conds),
+              PTM_Label    = rep(t_lbls,     each  = t_n_conds),
+              Gene         = rep(t_genes,    each  = t_n_conds),
+              Accession    = rep(t_accs,     each  = t_n_conds),
+              Site         = rep(t_sites,    each  = t_n_conds),
+              Modification = rep(t_mods,     each  = t_n_conds),
+              Condition    = rep(cond_order, times = t_n_sites),
+              CondIdx      = rep(seq_len(t_n_conds), times = t_n_sites),
+              ZScore       = as.vector(t(t_zscore_mat)),
+              Cluster      = rep(t_clusters, each  = t_n_conds),
+              Membership   = rep(t_mem_max,  each  = t_n_conds),
+              stringsAsFactors = FALSE
+            )
+
+            t_cmeans <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
+                                  data = t_long_df, FUN = mean)
+            colnames(t_cmeans)[colnames(t_cmeans) == "ZScore"] <- "MeanZ"
+
+            t_cinfo <- as.data.frame(table(Cluster = t_clusters))
+            colnames(t_cinfo) <- c("Cluster", "n_sites")
+            t_cinfo$Cluster   <- as.integer(as.character(t_cinfo$Cluster))
+
+            # Sort clusters by mean at last condition
+            t_last  <- t_cmeans[t_cmeans$CondIdx == t_n_conds, ]
+            t_ord   <- t_last$Cluster[order(-t_last$MeanZ)]
+            t_cmap  <- setNames(seq_along(t_ord), t_ord)
+
+            t_long_df$Cluster <- t_cmap[as.character(t_long_df$Cluster)]
+            t_cmeans$Cluster  <- t_cmap[as.character(t_cmeans$Cluster)]
+            t_cinfo$Cluster   <- t_cmap[as.character(t_cinfo$Cluster)]
+
+            t_cl_lbls <- paste0(
+              "Cluster ", t_cinfo$Cluster[order(t_cinfo$Cluster)],
+              " (n=",    t_cinfo$n_sites[order(t_cinfo$Cluster)], ")")
+            t_long_df$ClusterLabel <- factor(
+              paste0("Cluster ", t_long_df$Cluster,
+                     " (n=", t_cinfo$n_sites[match(t_long_df$Cluster, t_cinfo$Cluster)], ")"),
+              levels = t_cl_lbls)
+            t_cmeans$ClusterLabel <- factor(
+              paste0("Cluster ", t_cmeans$Cluster,
+                     " (n=", t_cinfo$n_sites[match(t_cmeans$Cluster, t_cinfo$Cluster)], ")"),
+              levels = t_cl_lbls)
+
+            t_long_df$Condition  <- factor(t_long_df$Condition,  levels = cond_order)
+            t_cmeans$Condition   <- factor(t_cmeans$Condition,   levels = cond_order)
+
+            t_zscore_wide_d <- as.data.frame(t_zscore_mat)
+            colnames(t_zscore_wide_d) <- paste0("ZScore_", cond_order)
+            t_zscore_wide_d$PTM_ID        <- t_abs_ids
+            t_zscore_wide_d$PTM_Label     <- t_lbls
+            t_zscore_wide_d$Gene          <- t_genes
+            t_zscore_wide_d$Accession     <- t_accs
+            t_zscore_wide_d$Site          <- t_sites
+            t_zscore_wide_d$Modification  <- t_mods
+            t_zscore_wide_d$Cluster       <- t_cmap[as.character(t_clusters)]
+            t_zscore_wide_d$MaxMembership <- t_mem_max
+
+            t_avg_wide_d <- as.data.frame(t_mean_mat[t_abs_ids, , drop = FALSE])
+            colnames(t_avg_wide_d) <- paste0("MeanLog2_", cond_order)
+
+            out$total_zscore_df     <- t_long_df
+            out$total_cluster_means <- t_cmeans
+            out$total_cluster_info  <- t_cinfo
+            out$total_zscore_wide   <- t_zscore_wide_d
+            out$total_avg_wide      <- t_avg_wide_d
+            out$total_memberships   <- t_mems
+            logger(paste0("PTM Trends [DIA PTM Total]: Done — ",
+                          t_n_sites, " abs sites, ", t_k, " clusters"))
+          }
+        } else {
+          logger(paste0("PTM Trends [DIA PTM Total]: Only ", nrow(t_mean_mat),
+                        " sites — fewer than k=", k, ", skipping."))
+        }
+      }
+    }, error = function(e) {
+      logger(paste0("PTM Trends [DIA PTM Total]: failed — ", conditionMessage(e)))
+      out$total_zscore_df <<- NULL
+    })
+  }
+
+  out$provenance <- list(
+    ptm_mode          = cache$ptm_mode %||% "with_global",
+    matrix_clustered  = if (.primary == "adjusted") "stoichiometry-adjusted" else "absolute PTM",
+    stringency        = if (identical(stringency, "strict")) "strict" else "standard",
+    min_valid_per_cond = .min_valid_eff,
+    n_sites_input     = nrow(if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix),
+    n_sites_clustered = n_sites_cl,
+    n_sites_excluded  = out$n_omitted,
+    n_imputed         = 0L,
+    n_clusters        = k,
+    k_selection       = "user-specified; not determined by a cluster-validity criterion",
+    fuzzifier         = fuzziness_m,
+    fuzzifier_source  = fuzzifier_source,
+    fuzzifier_estimate = .m_est_adj,
+    n_sites_zero_variance = n_zero_var_adj,
+    seed              = 42L,
+    condition_names   = cond_order,
+    cluster_order_rule = "descending mean z-score at the last condition",
+    site_gate          = site_gate,
+    site_gate_applied  = out$site_gate_applied
+  )
+  out$cond_order <- cond_order
+  out$n_clusters <- k
+  out$status <- paste0("DIA PTM Trends: ", n_sites_cl, " sites, ", k, " clusters.")
+  logger(paste0("PTM Trends [DIA PTM]: Done \u2014 ", n_sites_cl, " sites, ", k, " clusters."))
+  out
+}
+
+# Phospho (DIA, MaxQuant or TMT PTM) PCA: sites and, when present, global
+# proteins. Keeps features with >= valid_pct % values, fills the rest with the
+# row median, corrects (display only) for plex (TMT PTM with >= 2 plexes) and
+# covariates, prcomp (centred, not scaled). Samples without a condition are left out.
+ptm_pca_compute <- function(cache, valid_pct = 50, is_tmt_ptm = FALSE, logger = message) {
+  ptm_mat     <- cache$ptm_abs_matrix
+  global_mat  <- cache$global_matrix
+  design_df   <- cache$design_df
+  cond_groups <- cache$cond_groups
+  if (is.null(ptm_mat) || ncol(ptm_mat) == 0) return(list(error = "PTM intensity matrix is empty."))
+  run_cond_map <- if (!is.null(design_df) && all(c("sample_name", "condition") %in% colnames(design_df)))
+    setNames(as.character(design_df$condition), as.character(design_df$sample_name))
+  else if (!is.null(cond_groups))
+    setNames(rep(names(cond_groups), vapply(cond_groups, length, integer(1))), unlist(cond_groups))
+  else setNames(colnames(ptm_mat), colnames(ptm_mat))
+  keep_ptm <- intersect(names(run_cond_map), colnames(ptm_mat))
+  if (length(keep_ptm) < ncol(ptm_mat)) {
+    logger(paste0("PTM PCA: Excluding ", ncol(ptm_mat) - length(keep_ptm),
+                  " unassigned sample(s) from PTM matrix before PCA."))
+    ptm_mat <- ptm_mat[, keep_ptm, drop = FALSE]
+  }
+  if (!is.null(global_mat) && ncol(global_mat) > 0)
+    global_mat <- global_mat[, intersect(names(run_cond_map), colnames(global_mat)), drop = FALSE]
+  filt <- function(mat) {
+    keep <- rowMeans(!is.na(mat) & is.finite(mat)) >= (valid_pct / 100)
+    mat  <- mat[keep, , drop = FALSE]
+    if (nrow(mat) == 0) return(NULL)
+    t(apply(mat, 1, function(r) {
+      if (!any(is.na(r))) return(r)
+      med <- median(r, na.rm = TRUE)
+      r[is.na(r) | !is.finite(r)] <- if (is.finite(med)) med else 0
+      r
+    }))
+  }
+  run_pc <- function(mat) {
+    mat_t <- t(mat)
+    pca   <- prcomp(mat_t, center = TRUE, scale. = FALSE)
+    list(pca = pca, mat_t = mat_t, var_pct = (pca$sdev^2) / sum(pca$sdev^2) * 100)
+  }
+  covs <- cache$covariates
+  bc <- function(m, label) {
+    bt <- NULL
+    if (isTRUE(is_tmt_ptm) && "mixture" %in% colnames(design_df)) {
+      mm <- setNames(as.character(design_df$mixture), as.character(design_df$sample_name))[colnames(m)]
+      if (!anyNA(mm) && length(unique(mm)) >= 2) bt <- mm
+    }
+    cnd <- run_cond_map[colnames(m)]; cnd[is.na(cnd)] <- "Unknown"
+    cc <- pca_display_correct(t(m), cnd, bt, covs,
+                              logger = function(x) logger(paste0("PTM PCA [", label, "]: ", x)))
+    cc$mat <- t(cc$mat); cc
+  }
+  ptm_f <- filt(ptm_mat)
+  if (is.null(ptm_f) || nrow(ptm_f) == 0)
+    return(list(error = paste0("No PTM sites survived the ", valid_pct,
+                               "% valid-values filter. Try lowering the threshold.")))
+  n_sites <- nrow(ptm_f); n_samps <- ncol(ptm_f)
+  if (n_samps < 3) return(list(error = "Need at least 3 samples to run PCA."))
+  cc_s  <- bc(ptm_f, "sites"); ptm_f <- cc_s$mat
+  pr    <- run_pc(ptm_f)
+  cond_vec <- run_cond_map[colnames(ptm_f)]; cond_vec[is.na(cond_vec)] <- "Unknown"
+  sc <- as.data.frame(pr$pca$x); sc$Sample <- colnames(ptm_f); sc$Group <- cond_vec
+  sc <- pca_add_covariate_cols(sc, covs, colnames(ptm_f))
+  out <- list(ptm_result = pr$pca, ptm_scores = sc, ptm_mat = pr$mat_t, ptm_var_pct = pr$var_pct,
+              n_sites_used = n_sites, n_samples = n_samps, cv_groups = split(colnames(ptm_f), cond_vec),
+              batch_corrected = isTRUE(cc_s$batch_removed), covariates_removed = isTRUE(cc_s$covariates_removed),
+              prot_result = NULL, prot_scores = NULL, prot_mat = NULL, n_prots_used = NULL)
+  if (!is.null(global_mat) && ncol(global_mat) > 0) {
+    gf <- filt(global_mat)
+    if (!is.null(gf) && nrow(gf) >= 2 && ncol(gf) >= 3) {
+      gf <- bc(gf, "global")$mat
+      gp <- run_pc(gf)
+      pc <- run_cond_map[colnames(gf)]; pc[is.na(pc)] <- "Unknown"
+      ps <- as.data.frame(gp$pca$x); ps$Sample <- colnames(gf); ps$Group <- pc
+      ps <- pca_add_covariate_cols(ps, covs, colnames(gf))
+      out$prot_result <- gp$pca; out$prot_scores <- ps; out$prot_mat <- gp$mat_t; out$n_prots_used <- nrow(gf)
+    } else logger("PTM PCA: Global protein data insufficient after filter \u2014 skipping.")
+  }
+  out
+}
+
 # DIA proteins: row-median fill, display correction for batch (batch_groups,
 # NULL when batch is not used) and covariates, prcomp (centred, not scaled).
 pca_compute_dia <- function(cache, cond_groups, batch_groups = NULL, logger = message) {
@@ -11352,9 +12289,12 @@ osmss_file_fingerprint <- function(path, role) {
 # the earlier one and removes the steps that used it, unless nothing changed.
 # Without a log in rv[[key]] (no file was read in this dataset, e.g. a saved
 # experiment from before 4.0) the step runs but is not recorded.
-osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = NULL) {
+# memo: arguments passed to fn but not recorded, because they only save work
+# (results computed earlier that fn would otherwise compute itself); the result
+# must not depend on them. The script runs without them.
+osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = NULL, memo = list()) {
   f <- get(fn, mode = "function")
-  run_args <- args
+  run_args <- c(args, memo)
   if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
   if (!is.null(logger) && "logger_fn" %in% names(formals(f)) && is.null(run_args$logger_fn))
     run_args$logger_fn <- logger
@@ -11549,17 +12489,17 @@ osmss_source_step <- function(log, candidates, value) {
 # (args[[cache_arg]] must be that summary). Returns list(result, key, id): key
 # and id name the step for the Script tab, NULL when the summary has no log
 # (then the analysis runs as before, unrecorded).
-osmss_page_step <- function(rv, route, id, fn, args, cache_arg = "cache", logger = NULL) {
+osmss_page_step <- function(rv, route, id, fn, args, cache_arg = "cache", logger = NULL, memo = list()) {
   key <- if (!is.null(route) && route %in% names(OSMSS_ROUTE_LOG)) OSMSS_ROUTE_LOG[[route]] else NULL
   src <- if (!is.null(key) && !is.null(osmss_summary_step(shiny::isolate(rv[[key]]), route)))
     osmss_source_step(shiny::isolate(rv[[key]]), .osmss_summary_candidates(route), args[[cache_arg]]) else NULL
   if (is.null(src)) {
     f <- get(fn, mode = "function")
     if (!is.null(logger) && "logger" %in% names(formals(f))) args$logger <- logger
-    return(list(result = do.call(f, args), key = NULL, id = NULL))
+    return(list(result = do.call(f, c(args, memo)), key = NULL, id = NULL))
   }
   res <- osmss_step(rv, key, id, fn, args = args,
-                    from = stats::setNames(list(osmss_ref(src)), cache_arg), logger = logger)
+                    from = stats::setNames(list(osmss_ref(src)), cache_arg), logger = logger, memo = memo)
   ok <- !(is.list(res) && (!is.null(res[["error"]]) || identical(res[["success"]], FALSE)))
   list(result = res, key = if (ok) key else NULL, id = if (ok) id else NULL)
 }
@@ -12712,6 +13652,60 @@ compute_lf_summarization <- function(
 # All file I/O uses temp dirs (no reactive state needed).
 # Returns list(success, error, result_df, plot_data, acc_to_gene,
 #              provenance, messages).
+# SAINTexpress input (pulldown experiments): the bait and control columns,
+# proteins measured in fewer than 2 of them left out, the bait's own protein
+# left out of the preys, intensities back on the linear scale (scaled so the
+# largest is at most 1e8; detected values below 1 set to 1; undetected left
+# out). Returns the three SAINTexpress tables (bait, prey, interaction) and the
+# filtered protein matrix. saint_write_input() writes them as SAINTexpress reads them.
+saint_prepare_input <- function(cache, ctrl_cols, cond_cols, bait_gene) {
+  protein_matrix <- cache$protein_matrix
+  all_cols <- c(ctrl_cols, cond_cols)
+  miss <- setdiff(all_cols, colnames(protein_matrix))
+  if (length(miss)) return(list(error = paste0("Columns not found in matrix: ", paste(miss, collapse = ", "))))
+  pm_sub   <- protein_matrix[, all_cols, drop = FALSE]
+  zero_var <- apply(pm_sub, 1, function(r) length(r[!is.na(r)]) < 2)
+  if (sum(!zero_var) < 5) return(list(error = "Too few variable proteins for SAINT analysis."))
+  pm  <- pm_sub[!zero_var, , drop = FALSE]
+  out_matrix <- pm
+  a2g <- cache$acc_to_gene
+  preys      <- rownames(pm)
+  gene_names <- a2g[preys]
+  gene_names[is.na(gene_names) | gene_names == ""] <- preys[is.na(gene_names) | gene_names == ""]
+  bait_prey_idx <- which(gene_names == bait_gene)
+  if (length(bait_prey_idx) > 0) {
+    pm <- pm[-bait_prey_idx, , drop = FALSE]; preys <- preys[-bait_prey_idx]; gene_names <- gene_names[-bait_prey_idx]
+  }
+  bait <- data.frame(IP = c(cond_cols, ctrl_cols), Bait = bait_gene,
+                     Type = c(rep("T", length(cond_cols)), rep("C", length(ctrl_cols))), stringsAsFactors = FALSE)
+  prey <- data.frame(Accession = preys, Length = 1000L, GeneName = unname(gene_names), stringsAsFactors = FALSE)
+  ord_cols     <- c(cond_cols, ctrl_cols)
+  mat_sub      <- pm[, ord_cols, drop = FALSE]
+  was_detected <- is.finite(mat_sub)
+  mat_lin      <- 2^mat_sub
+  mat_lin[!was_detected] <- NA
+  global_max <- max(mat_lin, na.rm = TRUE)
+  if (is.finite(global_max) && global_max > 1e8) mat_lin <- mat_lin / global_max * 1e8
+  mat_lin[was_detected & !is.na(mat_lin) & mat_lin < 1] <- 1
+  interaction <- do.call(rbind, lapply(ord_cols, function(col) {
+    vals <- mat_lin[, col]; keep <- !is.na(vals)
+    data.frame(IP = col, Bait = bait_gene, Prey = preys[keep], Intensity = unname(vals[keep]), stringsAsFactors = FALSE)
+  }))
+  list(bait = bait, prey = prey, interaction = interaction, protein_matrix = out_matrix,
+       n_input = nrow(pm_sub), n_dropped = sum(zero_var, na.rm = TRUE), n_controls = length(ctrl_cols))
+}
+
+# Writes saint_prepare_input()'s tables as bait.dat, prey.dat and
+# interaction.dat in `dir`, ready for: SAINTexpress-int -L <n controls>
+# interaction.dat prey.dat bait.dat
+saint_write_input <- function(input, dir) {
+  dir.create(dir, showWarnings = FALSE, recursive = TRUE)
+  w <- function(df, f) utils::write.table(df, file.path(dir, f), sep = "\t", quote = FALSE,
+                                          row.names = FALSE, col.names = FALSE)
+  w(input$bait, "bait.dat"); w(input$prey, "prey.dat"); w(input$interaction, "interaction.dat")
+  invisible(file.path(dir, c("bait.dat", "prey.dat", "interaction.dat")))
+}
+
 compute_saint_de <- function(
     cache,
     ctrl_label,
@@ -12722,7 +13716,8 @@ compute_saint_de <- function(
     cond_groups,
     saint_binary_path,
     logs_dir       = NULL,
-    logger_fn      = message
+    logger_fn      = message,
+    prepared       = NULL     # saint_prepare_input() result (the logged step)
 ) {
   msgs <- character(0)
 
@@ -12736,61 +13731,14 @@ compute_saint_de <- function(
                                "_", as.integer(Sys.getpid())))
   dir.create(work_dir, showWarnings = FALSE, recursive = TRUE)
 
-  # Inner helper: writes SAINTexpress input files (self-contained for worker isolation)
-  .gen_saint_files <- function(pm, a2g, ctrl_c, cond_c, bait, wdir) {
-    preys      <- rownames(pm)
-    gene_names <- a2g[preys]
-    gene_names[is.na(gene_names) | gene_names == ""] <-
-      preys[is.na(gene_names) | gene_names == ""]
-    bait_prey_idx <- which(gene_names == bait)
-    if (length(bait_prey_idx) > 0) {
-      pm         <- pm[-bait_prey_idx, , drop = FALSE]
-      preys      <- preys[-bait_prey_idx]
-      gene_names <- gene_names[-bait_prey_idx]
-    }
-    bait_rows <- data.frame(
-      IP   = c(cond_c, ctrl_c),
-      Bait = bait,
-      Type = c(rep("T", length(cond_c)), rep("C", length(ctrl_c))),
-      stringsAsFactors = FALSE
-    )
-    write.table(bait_rows, file.path(wdir, "bait.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    prey_rows <- data.frame(
-      Accession = preys, Length = 1000L, GeneName = gene_names,
-      stringsAsFactors = FALSE
-    )
-    write.table(prey_rows, file.path(wdir, "prey.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    all_cols     <- c(cond_c, ctrl_c)
-    mat_sub      <- pm[, all_cols, drop = FALSE]
-    was_detected <- is.finite(mat_sub)          # TRUE where protein was observed
-    mat_lin      <- 2^mat_sub
-    mat_lin[!was_detected] <- NA                # keep true absences as NA
-    global_max <- max(mat_lin, na.rm = TRUE)
-    if (is.finite(global_max) && global_max > 1e8)
-      mat_lin <- mat_lin / global_max * 1e8
-    mat_lin[was_detected & !is.na(mat_lin) & mat_lin < 1] <- 1   # floor only detected values
-    int_rows <- do.call(rbind, lapply(all_cols, function(col) {
-      vals  <- mat_lin[, col]
-      keep  <- !is.na(vals)                     # omit undetected proteins (NA)
-      data.frame(IP = col, Bait = bait, Prey = preys[keep],
-                 Intensity = vals[keep], stringsAsFactors = FALSE)
-    }))
-    write.table(int_rows, file.path(wdir, "interaction.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    invisible(pm)    # return trimmed matrix (bait row removed)
-  }
-
-  trimmed_matrix <- tryCatch(
-    .gen_saint_files(protein_matrix, acc_to_gene, ctrl_cols, cond_cols,
-                     bait_gene, work_dir),
-    error = function(e) {
-      return(list(error = paste0("SAINT input file generation failed: ", e$message)))
-    }
-  )
-  if (is.list(trimmed_matrix) && !is.null(trimmed_matrix$error)) {
-    return(list(success = FALSE, error = trimmed_matrix$error, messages = msgs))
+  # Input tables (saint_prepare_input), written as SAINTexpress reads them
+  wr <- tryCatch({
+    if (is.null(prepared)) prepared <- saint_prepare_input(cache, ctrl_cols, cond_cols, bait_gene)
+    if (!is.null(prepared$error)) stop(prepared$error)
+    saint_write_input(prepared, work_dir)
+  }, error = function(e) list(error = paste0("SAINT input file generation failed: ", conditionMessage(e))))
+  if (is.list(wr) && !is.null(wr$error)) {
+    return(list(success = FALSE, error = wr$error, messages = msgs))
   }
 
   ts <- format(Sys.time(), "%Y%m%d_%H%M%S")
@@ -19698,4 +20646,794 @@ save_prerun_preview <- function(bundle, download_filename, logger_fn = message) 
     logger_fn(paste0("Warning: could not save prerun preview to cache \u2014 ", e$message))
   })
   invisible(preview)
+}
+
+# =============================================================================
+# Kinase-Site Analysis (PhosR algorithm). OSMSS 4.0 (A8): moved out of
+# server_ks_scoring.R unchanged, so the page and its Script call the same code.
+# =============================================================================
+ks_score_motif <- function(seqwin_vec, pwm) {
+  aa_order <- rownames(pwm)
+  vapply(seqwin_vec, function(seq15) {
+    if (nchar(seq15) < 15L) return(0)
+    score <- 0
+    for (pos in seq_len(15L)) {
+      aa <- substr(seq15, pos, pos)
+      if (aa %in% aa_order) score <- score + pwm[aa, pos]
+    }
+    score
+  }, numeric(1L))
+}
+
+ks_minmax <- function(mat) {
+  result <- apply(mat, 2L, function(x) {
+    rng <- range(x, na.rm = TRUE)
+    if (rng[2L] == rng[1L]) return(rep(0, length(x)))
+    (x - rng[1L]) / (rng[2L] - rng[1L])
+  })
+  # apply on a 1-row matrix returns a named vector (dims dropped); restore shape
+  if (!is.matrix(result))
+    matrix(result, nrow = nrow(mat), dimnames = dimnames(mat))
+  else
+    result
+}
+
+# ---------------------------------------------------------------------------
+# Core scoring pipeline
+#   mat_filt  : pre-filtered (and deduplicated) sites × samples matrix
+#   seqs_filt : named character PhosR_ID -> 15-mer
+# Returns a named list with all score matrices and kinase summary.
+# ---------------------------------------------------------------------------
+ks_run_pipeline <- function(mat_filt, seqs_filt, ref) {
+  motif_list     <- ref$motif_list
+  substrate_list <- ref$substrate_list
+  num_input_seq  <- ref$num_input_seq
+  NUM_MOTIF <- 5L
+  NUM_SUB   <- 1L
+
+  # 1. Impute remaining NAs (column mean)
+  mat_imp <- mat_filt
+  for (j in seq_len(ncol(mat_imp))) {
+    col    <- mat_imp[, j]
+    na_idx <- which(is.na(col))
+    if (length(na_idx) > 0L)
+      mat_imp[na_idx, j] <- mean(col, na.rm = TRUE)
+  }
+
+  # 2. Row-wise Z-score
+  row_means <- rowMeans(mat_imp)
+  row_sds   <- apply(mat_imp, 1L, sd)
+  row_sds[row_sds == 0 | is.na(row_sds)] <- 1
+  mat_std   <- sweep(sweep(mat_imp, 1L, row_means, "-"), 1L, row_sds, "/")
+
+  # 3. Extract 15-mer windows (centre ±7)
+  seq_win <- vapply(seqs_filt[rownames(mat_std)], function(s) {
+    if (is.na(s) || nchar(s) < 15L)
+      return(paste(rep("_", 15L), collapse = ""))
+    mid <- (nchar(s) + 1L) %/% 2L
+    substr(s, max(1L, mid - 7L), min(nchar(s), mid + 7L))
+  }, character(1L))
+
+  # 4. Motif scoring
+  motif_kinases  <- names(num_input_seq)[num_input_seq >= NUM_MOTIF]
+  motif_filtered <- motif_list[motif_kinases]
+  motif_mat      <- matrix(NA_real_, nrow(mat_std), length(motif_kinases),
+                           dimnames = list(rownames(mat_std), motif_kinases))
+  for (i in seq_along(motif_kinases)) {
+    k   <- motif_kinases[i]
+    pwm <- motif_filtered[[k]]
+    if (!is.matrix(pwm) || ncol(pwm) < 15L) next
+    motif_mat[, i] <- ks_score_motif(seq_win, pwm)
+  }
+  motif_mat <- ks_minmax(motif_mat)
+
+  # 5. Profile scoring
+  n_subs_detected <- vapply(substrate_list, function(subs)
+    sum(subs %in% rownames(mat_std)), integer(1L))
+
+  ks_profiles <- lapply(substrate_list, function(subs) {
+    present <- intersect(subs, rownames(mat_std))
+    if (length(present) == 0L) return(NA_real_)
+    if (length(present) == 1L) return(mat_std[present, ])
+    apply(mat_std[present, , drop = FALSE], 2L, median)
+  })
+
+  profile_kinases  <- names(n_subs_detected)[n_subs_detected >= NUM_SUB]
+  profile_profiles <- ks_profiles[profile_kinases]
+  valid_profiles   <- !vapply(profile_profiles,
+                              function(x) all(is.na(x)), logical(1L))
+  profile_kinases  <- profile_kinases[valid_profiles]
+  profile_profiles <- profile_profiles[profile_kinases]
+
+  if (length(profile_kinases) == 0L) {
+    # No PSP substrates in this site set — skip profile scoring entirely.
+    # Combined scoring will fall back to motif-only via the supplement step.
+    profile_mat_ref <- matrix(NA_real_, 0L, ncol(mat_std),
+                              dimnames = list(NULL, colnames(mat_std)))
+    profile_mat     <- matrix(NA_real_, nrow(mat_std), 0L,
+                              dimnames = list(rownames(mat_std), character(0)))
+  } else {
+    profile_mat_ref <- do.call(rbind, profile_profiles)
+    rownames(profile_mat_ref) <- profile_kinases
+    profile_mat <- matrix(NA_real_, nrow(mat_std), length(profile_kinases),
+                          dimnames = list(rownames(mat_std), profile_kinases))
+    for (i in seq_len(nrow(mat_std))) {
+      site_vec <- mat_std[i, ]
+      cors     <- apply(profile_mat_ref, 1L,
+                        function(kin_vec) suppressWarnings(cor(site_vec, kin_vec)))
+      cors[is.na(cors)] <- 0
+      profile_mat[i, ]  <- (cors + 1) / 2
+    }
+  }
+
+  # 6. Combined score (log-rank weighted average)
+  shared_kinases <- intersect(colnames(motif_mat), colnames(profile_mat))
+  w1 <- log(rank(num_input_seq[shared_kinases]) + 1)
+  w2 <- log(rank(n_subs_detected[shared_kinases]) + 1)
+  w3 <- w1 + w2
+  combined_mat <- matrix(NA_real_, nrow(mat_std), length(shared_kinases),
+                         dimnames = list(rownames(mat_std), shared_kinases))
+  for (i in seq_along(shared_kinases)) {
+    k <- shared_kinases[i]
+    combined_mat[, i] <- (w1[i] / w3[i]) * motif_mat[, k] +
+                         (w2[i] / w3[i]) * profile_mat[, k]
+  }
+
+  # 7. Motif fallback: supplement combined with motif-only kinases
+  motif_supplement <- setdiff(colnames(motif_mat), colnames(combined_mat))
+  if (length(motif_supplement) > 0L) {
+    extra       <- motif_mat[rownames(combined_mat), motif_supplement, drop = FALSE]
+    score_mat   <- cbind(combined_mat, extra)
+    score_label <- "KS Score (combined + motif fallback)"
+  } else {
+    score_mat   <- combined_mat
+    score_label <- "KS Combined Score"
+  }
+
+  # 8. Kinase activity matrix: kinases × samples (median substrate Z-score)
+  #    For kinases with PSP substrates in data: use true median profile.
+  #    For all other scored kinases (motif-fallback): compute proxy profile =
+  #    mean Z-score of the top-3 highest-scoring sites. This lets the activity
+  #    heatmap show all scored kinases, not just the PSP-confirmed few.
+  TOP_PROXY_SITES <- 3L
+  all_scored_kinases <- colnames(score_mat)
+  psp_kinases  <- intersect(shared_kinases, rownames(profile_mat_ref))
+  proxy_needed <- setdiff(all_scored_kinases, psp_kinases)
+
+  # Build base: PSP-confirmed rows
+  psp_mat <- if (length(psp_kinases) > 0L)
+    profile_mat_ref[psp_kinases, , drop = FALSE]
+  else
+    matrix(NA_real_, 0L, ncol(mat_std),
+           dimnames = list(character(0), colnames(mat_std)))
+
+  # Build proxy rows for motif-fallback kinases
+  proxy_mat <- matrix(NA_real_, length(proxy_needed), ncol(mat_std),
+                      dimnames = list(proxy_needed, colnames(mat_std)))
+  if (length(proxy_needed) > 0L && nrow(mat_std) > 0L) {
+    for (k in proxy_needed) {
+      if (!(k %in% colnames(score_mat))) next
+      kin_scores  <- score_mat[, k]
+      top_sorted  <- sort(kin_scores, decreasing = TRUE, na.last = NA)
+      n_top       <- min(TOP_PROXY_SITES, length(top_sorted))
+      if (n_top == 0L) next                  # all-NA column (e.g. mouse kinase missing PWM)
+      top_sites   <- names(top_sorted[seq_len(n_top)])
+      proxy_mat[k, ] <- colMeans(mat_std[top_sites, , drop = FALSE], na.rm = TRUE)
+    }
+  }
+
+  ks_activity_mat  <- rbind(psp_mat, proxy_mat)
+  ks_activity_type <- c(rep("PSP confirmed",  nrow(psp_mat)),
+                        rep("Proxy (top sites)", nrow(proxy_mat)))
+  names(ks_activity_type) <- rownames(ks_activity_mat)
+
+  # 9. Kinase summary — covers ALL scored kinases (combined + motif fallback)
+  #    so that the activity heatmap renderer can intersect against it.
+  all_scored_for_summary <- colnames(score_mat)
+  mean_all <- colMeans(score_mat[, all_scored_for_summary, drop = FALSE], na.rm = TRUE)
+  kin_summary   <- data.frame(
+    Kinase        = all_scored_for_summary,
+    N_Motif_Seqs  = num_input_seq[all_scored_for_summary],
+    N_Subs_Det    = n_subs_detected[all_scored_for_summary],
+    Mean_Combined = mean_all,
+    stringsAsFactors = FALSE
+  )
+  kin_summary <- kin_summary[order(kin_summary$Mean_Combined, decreasing = TRUE), ]
+
+  list(
+    score_mat        = score_mat,
+    motif_mat        = motif_mat,
+    combined_mat     = combined_mat,
+    profile_mat      = profile_mat,
+    ks_activity_mat  = ks_activity_mat,
+    ks_activity_type = ks_activity_type,
+    kin_summary      = kin_summary,
+    score_label      = score_label,
+    n_subs_detected  = n_subs_detected,
+    shared_kinases   = shared_kinases
+  )
+}
+# The PhosR reference (kinase motifs and known substrates) for one species, from
+# the files ensure_phosr_reference() builds out of the installed PhosR package.
+# mouse_weights: "human" (default: the human motif weights) or "mouse" (PhosR's own).
+ks_reference <- function(species = "human", mouse_weights = "human", logger = NULL) {
+  lg <- logger %||% function(...) NULL
+  if (!ensure_phosr_reference(lg))
+    stop("Kinase-Site Analysis needs the PhosR package: BiocManager::install('PhosR').")
+  ml <- readRDS(file.path(PHOSR_REF_DIR, paste0("phosr_motif_",    species, ".rds")))
+  sl <- readRDS(file.path(PHOSR_REF_DIR, paste0("phosr_substrate_", species, ".rds")))
+  if (species == "mouse" && identical(mouse_weights, "mouse"))
+    ml$NumInputSeq <- readRDS(phosr_ref_files()[["weights_mouse_native"]])
+  list(motif_list = ml, substrate_list = sl, num_input_seq = ml$NumInputSeq,
+       all_kinase_ids = names(ml$NumInputSeq))
+}
+
+# Reads the PhosR export of PTM DE (one row per site: PhosR_ID, 15-mer flanking
+# sequence, per-sample values, optionally log2FC / adj.pvalue, and for TMT the
+# "__plex__" / "__condition__" rows). Sites listed twice get their per-sample median.
+ks_read_csv <- function(file_path) {
+  df <- read.csv(file_path, stringsAsFactors = FALSE, check.names = FALSE)
+  required <- c("PhosR_ID", "Flanking_Sequence_15mer")
+  if (!all(required %in% colnames(df)))
+    return(list(error = paste0("Missing required columns: ",
+                               paste(setdiff(required, colnames(df)), collapse = ", "))))
+  meta_cols   <- c("PhosR_ID", "Gene", "Protein", "Residue",
+                   "Flanking_Sequence_15mer", "log2FC", "adj.pvalue")
+  sample_cols <- setdiff(colnames(df), meta_cols)
+  if (length(sample_cols) == 0L)
+    return(list(error = "No sample columns found. Expected columns beyond metadata."))
+
+  # TMT plex row (PhosR_ID == "__plex__") and condition row ("__condition__"),
+  # written by the TMT PTM DE export
+  plex_row_idx <- which(df$PhosR_ID == "__plex__")
+  cond_row_idx <- which(df$PhosR_ID == "__condition__")
+  meta_row_idx <- c(plex_row_idx, cond_row_idx)
+  plex_labels <- NULL; condition_labels <- NULL
+  if (length(plex_row_idx) > 0L) {
+    plex_labels <- setNames(as.character(unlist(df[plex_row_idx[1L], sample_cols, drop = FALSE][1L, ])), sample_cols)
+    plex_labels <- plex_labels[!is.na(plex_labels)]
+  }
+  if (length(cond_row_idx) > 0L) {
+    condition_labels <- setNames(as.character(unlist(df[cond_row_idx[1L], sample_cols, drop = FALSE][1L, ])), sample_cols)
+    condition_labels <- condition_labels[!is.na(condition_labels)]
+  }
+  if (length(meta_row_idx) > 0L) {
+    df <- df[-meta_row_idx, , drop = FALSE]
+    # the metadata rows made read.csv read the sample columns as text
+    df[, sample_cols] <- lapply(df[, sample_cols], function(x) suppressWarnings(as.numeric(x)))
+  }
+
+  mat_raw <- as.matrix(df[, sample_cols, drop = FALSE])
+  rownames(mat_raw) <- df$PhosR_ID
+  if (anyDuplicated(rownames(mat_raw))) {
+    uid     <- unique(rownames(mat_raw))
+    mat_raw <- do.call(rbind, lapply(uid, function(pid) {
+      rows <- mat_raw[rownames(mat_raw) == pid, , drop = FALSE]
+      if (nrow(rows) == 1L) return(rows)
+      matrix(apply(rows, 2L, function(x) if (all(is.na(x))) NA_real_ else median(x, na.rm = TRUE)),
+             nrow = 1L, dimnames = list(pid, colnames(rows)))
+    }))
+    df <- df[!duplicated(df$PhosR_ID), , drop = FALSE]
+  }
+  list(df = df, mat_raw = mat_raw,
+       seqs_all = setNames(df$Flanking_Sequence_15mer, df$PhosR_ID),
+       has_de_cols = all(c("log2FC", "adj.pvalue") %in% colnames(df)),
+       plex_labels = plex_labels, condition_labels = condition_labels,
+       sample_cols = sample_cols)
+}
+
+# Sites with values in at least half the samples; for TMT with two or more plexes,
+# plex effects removed with RUVIII (ruv package, k = 1, every site a pseudo-control,
+# conditions kept as the variation to preserve). Missing values stay missing.
+ks_prepare_sites <- function(input, logger = NULL, tag = "[KS RUV]") {
+  lg <- logger %||% function(...) NULL
+  mat_raw <- input$mat_raw
+  pct_valid <- rowMeans(!is.na(mat_raw))
+  mat_filt  <- mat_raw[pct_valid >= 0.5, , drop = FALSE]
+  seqs_filt <- input$seqs_all[rownames(mat_filt)]
+  plex_labels <- input$plex_labels; condition_labels <- input$condition_labels
+  ruv_applied <- FALSE
+  lg(paste0(tag, " plex_labels present: ", !is.null(plex_labels),
+            " | ruv available: ", requireNamespace("ruv", quietly = TRUE)))
+  if (!is.null(plex_labels) && length(plex_labels) >= 2L && requireNamespace("ruv", quietly = TRUE)) {
+    tryCatch({
+      common_cols <- intersect(colnames(mat_filt), names(plex_labels))
+      lg(paste0(tag, " common_cols matched: ", length(common_cols), " / ", ncol(mat_filt)))
+      if (length(common_cols) >= 2L) {
+        mat_for_ruv <- mat_filt[, common_cols, drop = FALSE]
+        na_mask     <- is.na(mat_for_ruv)
+        mat_imputed <- mat_for_ruv
+        for (j in seq_len(ncol(mat_imputed))) {
+          col <- mat_imputed[, j]
+          mat_imputed[is.na(col), j] <- mean(col, na.rm = TRUE)
+        }
+        keep_rows   <- rowSums(!is.na(mat_imputed)) > 0L
+        mat_imputed <- mat_imputed[keep_rows, , drop = FALSE]
+        na_mask_sub <- na_mask[keep_rows, , drop = FALSE]
+        cond_vec <- condition_labels[common_cols]
+        if (!is.null(cond_vec) && length(unique(cond_vec[!is.na(cond_vec)])) >= 2L) {
+          cond_fac <- factor(cond_vec)
+          M_design <- model.matrix(~ cond_fac - 1)   # one-hot: required by RUVIII
+          lg(paste0(tag, " using condition design matrix (one-hot)"))
+        } else {
+          M_design <- matrix(1, nrow = ncol(mat_imputed), ncol = 1)
+          lg(paste0(tag, " using intercept-only matrix"))
+        }
+        ctl_idx       <- seq_len(nrow(mat_imputed))
+        mat_corrected <- t(ruv::RUVIII(Y = t(mat_imputed), M = M_design, ctl = ctl_idx, k = 1L))
+        mat_corrected[na_mask_sub] <- NA_real_
+        mat_filt[rownames(mat_corrected), common_cols] <- mat_corrected
+        ruv_applied <- TRUE
+        lg(paste0(tag, " RUVphospho plex correction applied (k=1)"))
+      }
+    }, error = function(e) lg(paste0(tag, " RUVphospho failed, proceeding without correction: ", e$message)))
+  }
+  list(mat_filt = mat_filt, seqs_filt = seqs_filt, ruv_applied = ruv_applied)
+}
+
+# Kinase-substrate scoring of the Kinase-Site Analysis page (Run PhosR Predictions).
+# With selected sites (pre_filter_on): those sites. Else, with log2FC / adj.pvalue in
+# the file: the significant sites (adj.p < 0.05), up and down scored separately, the
+# top 50 by |log2FC| unless show_all_sig_sites. Else: every site (the 50 most variable
+# shown). Kinases: those selected, or the top 60 by mean score unless show_all_kinases.
+ks_score <- function(input, species = "human", mouse_weights = "human",
+                     pre_filter_on = FALSE, selected_sites = NULL, selected_kinases = NULL,
+                     show_all_kinases = FALSE, show_all_sig_sites = FALSE, logger = NULL) {
+  df <- input$df
+  pr <- ks_prepare_sites(input, logger, "[KS RUV]")
+  mat_filt <- pr$mat_filt; seqs_filt <- pr$seqs_filt
+  ref <- ks_reference(species, mouse_weights, logger)
+  pre_filter_on <- isTRUE(pre_filter_on)
+  TOP_K       <- if (isTRUE(show_all_kinases)) Inf else 60L
+  TOP_N_SITES <- if (isTRUE(show_all_sig_sites)) Inf else 50L
+  .top_kinases <- function(res) {
+    kin_mean_sorted <- sort(colMeans(res$score_mat, na.rm = TRUE), decreasing = TRUE, na.last = NA)
+    n_keep <- min(if (is.finite(TOP_K)) TOP_K else length(kin_mean_sorted), length(kin_mean_sorted))
+    names(kin_mean_sorted[seq_len(n_keep)])
+  }
+
+  if (pre_filter_on && length(selected_sites) > 0L) {
+    found <- selected_sites[selected_sites %in% rownames(mat_filt)]
+    if (length(found) == 0L)
+      return(list(error = paste0("None of the ", length(selected_sites),
+                                 " selected sites passed the 50% missingness filter.")))
+    res <- ks_run_pipeline(mat_filt[found, , drop = FALSE], seqs_filt[found], ref)
+    # Mean across sites ranks kinases (after per-kinase min-max every max is 1)
+    if (length(selected_kinases) > 0L) {
+      found_kin <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+      user_kinase_filter <- TRUE
+    } else {
+      found_kin <- .top_kinases(res)
+      user_kinase_filter <- FALSE
+    }
+    missing_sites <- setdiff(selected_sites, rownames(mat_filt))
+    res$selected_sites <- found; res$selected_kinases <- found_kin
+    res$missing_sites <- missing_sites; res$mode <- "prefilter"
+    res$cluster_rows <- FALSE; res$cluster_cols <- !user_kinase_filter
+    n_miss <- length(missing_sites)
+    return(list(result_up = res, result_down = NULL, mode = "prefilter",
+                status = paste0("Done. ", length(found), " site(s) scored",
+                                if (n_miss > 0L) paste0(" (", n_miss, " not in dataset)") else "",
+                                ", ", length(found_kin), " kinase(s) shown.")))
+  }
+
+  if (isTRUE(input$has_de_cols)) {
+    df_sig  <- df[!is.na(df$adj.pvalue) & !is.na(df$log2FC) & df$adj.pvalue < 0.05 &
+                  df$PhosR_ID %in% rownames(mat_filt), ]
+    df_up   <- df_sig[df_sig$log2FC > 0, ]
+    df_down <- df_sig[df_sig$log2FC < 0, ]
+    df_up   <- df_up[order(abs(df_up$log2FC), decreasing = TRUE), ]
+    df_down <- df_down[order(abs(df_down$log2FC), decreasing = TRUE), ]
+    ids_up   <- df_up$PhosR_ID[seq_len(min(if (is.finite(TOP_N_SITES)) TOP_N_SITES else nrow(df_up), nrow(df_up)))]
+    ids_down <- df_down$PhosR_ID[seq_len(min(if (is.finite(TOP_N_SITES)) TOP_N_SITES else nrow(df_down), nrow(df_down)))]
+    .score_directional <- function(ids, dir_mode) {
+      if (length(ids) == 0L) return(NULL)
+      res <- ks_run_pipeline(mat_filt[ids, , drop = FALSE], seqs_filt[ids], ref)
+      if (pre_filter_on && length(selected_kinases) > 0L) {
+        found_kin  <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+        clust_cols <- FALSE
+      } else {
+        found_kin  <- .top_kinases(res)
+        clust_cols <- TRUE
+      }
+      res$selected_sites <- ids; res$selected_kinases <- found_kin
+      res$missing_sites <- character(0); res$mode <- dir_mode
+      res$cluster_rows <- TRUE; res$cluster_cols <- clust_cols
+      res
+    }
+    return(list(result_up = .score_directional(ids_up, "auto_up"),
+                result_down = .score_directional(ids_down, "auto_down"), mode = "auto",
+                status = paste0("Done. Up: ", length(ids_up), " site(s), Down: ", length(ids_down),
+                                " site(s) (padj<0.05",
+                                if (isTRUE(show_all_sig_sites)) ", all sig sites" else ", top 50 by |log2FC|", ").")))
+  }
+
+  # No DE columns: every site is scored; the most variable are shown
+  res <- ks_run_pipeline(mat_filt, seqs_filt, ref)
+  all_site_ids <- rownames(mat_filt)
+  if (is.finite(TOP_N_SITES) && length(all_site_ids) > TOP_N_SITES) {
+    row_vars <- apply(mat_filt, 1L, var, na.rm = TRUE)
+    row_vars[is.na(row_vars)] <- 0
+    display_sites <- names(sort(row_vars, decreasing = TRUE)[seq_len(TOP_N_SITES)])
+    site_note <- paste0("top ", TOP_N_SITES, " by variance")
+  } else {
+    display_sites <- all_site_ids
+    site_note <- "all sites"
+  }
+  if (pre_filter_on && length(selected_kinases) > 0L) {
+    display_kinases <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+    clust_cols <- FALSE
+  } else {
+    display_kinases <- .top_kinases(res)
+    clust_cols <- TRUE
+  }
+  res$selected_sites <- display_sites; res$selected_kinases <- display_kinases
+  res$missing_sites <- character(0); res$mode <- "all"
+  res$cluster_rows <- TRUE; res$cluster_cols <- clust_cols
+  list(result_up = res, result_down = NULL, mode = "all",
+       status = paste0("Done. ", length(display_sites), " site(s) shown (", site_note,
+                       ", no DE columns in CSV \u2014 run PTM DE before exporting to enable DE-guided mode)."))
+}
+
+# Kinase activity from every quantified site (the "all PTMs" rerun of the
+# Kinase Activity tab), ignoring the DE filter.
+ks_full_activity <- function(input, species = "human", mouse_weights = "human",
+                             show_all_kinases = FALSE, logger = NULL) {
+  pr  <- ks_prepare_sites(input, logger, "[KS Full Activity RUV]")
+  ref <- ks_reference(species, mouse_weights, logger)
+  res_full <- ks_run_pipeline(pr$mat_filt, pr$seqs_filt, ref)
+  TOP_K <- if (isTRUE(show_all_kinases)) Inf else 60L
+  kin_mean_sorted <- sort(colMeans(res_full$score_mat, na.rm = TRUE), decreasing = TRUE, na.last = NA)
+  n_keep <- min(if (is.finite(TOP_K)) TOP_K else length(kin_mean_sorted), length(kin_mean_sorted))
+  res_full$selected_sites   <- rownames(pr$mat_filt)
+  res_full$selected_kinases <- names(kin_mean_sorted[seq_len(n_keep)])
+  res_full$missing_sites    <- character(0)
+  res_full$mode             <- "all"
+  res_full$cluster_rows     <- TRUE
+  res_full$cluster_cols     <- TRUE
+  res_full
+}
+
+# =============================================================================
+# Cross-Experiment Comparison (proteins and PTM sites). OSMSS 4.0 (A8): moved out
+# of server_cross_exp.R / server_ptm_cross_exp.R unchanged, so each page and its
+# Script call the same code. A gene (or site) is regulated in an experiment when
+# log2FC > 1 (up) or < -1 (down) with adjusted P (or BFDR / permutation FDR) < 0.05.
+# =============================================================================
+CE_FC_UP <- 1; CE_FC_DOWN <- -1; CE_P_THRESH <- 0.05
+
+# The gene-name, log2FC and significance columns of an OSMSS DE table; the lists
+# run from most to least specific (MSstats, SAINT, DIA limma, proDA exports).
+ce_detect_de_cols <- function(df) {
+  nms <- names(df)
+  gene_col <- NA_character_
+  for (cn in c("GeneName", "Gene", "Prey", "Protein")) if (cn %in% nms) { gene_col <- cn; break }
+  fc_col <- NA_character_
+  for (cn in c("Log2FC", "log2FC", "log2fc")) if (cn %in% nms) { fc_col <- cn; break }
+  sig_col <- NA_character_; sig_label <- NA_character_
+  for (cn in c("Adj.Pvalue", "AdjP_BH", "AdjPValue", "AdjPvalue", "BFDR", "PermFDR")) {
+    if (cn %in% nms) {
+      sig_col   <- cn
+      sig_label <- switch(cn, "Adj.Pvalue" = "Adj. P-value (BH)", "AdjP_BH" = "Adj. P-value (BH)",
+                          "AdjPValue" = "Adj. P-value", "AdjPvalue" = "Adj. P-value",
+                          "BFDR" = "BFDR (SAINTexpress)", "PermFDR" = "Permutation FDR", cn)
+      break
+    }
+  }
+  list(gene_col = gene_col, fc_col = fc_col, sig_col = sig_col, sig_label = sig_label)
+}
+
+ce_classify_genes <- function(df, gene_col, fc_col, sig_col) {
+  fc   <- suppressWarnings(as.numeric(df[[fc_col]]))
+  sig  <- suppressWarnings(as.numeric(df[[sig_col]]))
+  gene <- trimws(as.character(df[[gene_col]]))
+  sig[is.na(sig)] <- 1                                   # a missing P counts as not significant
+  gene[gene == "" | gene == "NA"] <- NA_character_
+  valid     <- !is.na(gene) & !is.na(fc) & is.finite(fc)
+  up_mask   <- valid & fc >  CE_FC_UP   & sig < CE_P_THRESH
+  down_mask <- valid & fc <  CE_FC_DOWN & sig < CE_P_THRESH
+  list(up = unique(gene[up_mask]), down = unique(gene[down_mask]),
+       nonsig = unique(gene[valid & !up_mask & !down_mask]), n_total = sum(valid))
+}
+
+# Reads OSMSS DE tables (one per experiment). files: one entry per file, in the
+# order given (NULL for a file that could not be used); problems: why.
+ce_read_de_files <- function(file_path) {
+  files <- vector("list", length(file_path)); problems <- character(0)
+  for (i in seq_along(file_path)) {
+    df <- tryCatch(read.csv(file_path[[i]], check.names = FALSE, stringsAsFactors = FALSE),
+                   error = function(e) NULL)
+    if (is.null(df) || nrow(df) == 0) { problems[as.character(i)] <- "Failed to read or empty CSV."; next }
+    cols <- ce_detect_de_cols(df)
+    if (is.na(cols$gene_col)) {
+      problems[as.character(i)] <- "Could not find gene name column (expected GeneName, Gene, Prey, or Protein)."; next
+    }
+    if (is.na(cols$fc_col)) { problems[as.character(i)] <- "Could not find Log2FC column."; next }
+    if (is.na(cols$sig_col)) {
+      problems[as.character(i)] <- paste0("Could not find a significance column. ",
+        "Expected one of: Adj.Pvalue, AdjP_BH, AdjPValue, AdjPvalue, BFDR, PermFDR."); next
+    }
+    files[[i]] <- c(cols[c("gene_col", "fc_col", "sig_col", "sig_label")],
+                    ce_classify_genes(df, cols$gene_col, cols$fc_col, cols$sig_col))
+  }
+  list(files = files, problems = problems)
+}
+
+# The membership table of up- and down-regulated sets across experiments.
+.ce_overlap <- function(sets, exp_names, id_col = "Gene") {
+  exp_letters <- LETTERS[seq_along(exp_names)]
+  all_up  <- unique(unlist(lapply(sets, `[[`, "up")))
+  all_dn  <- unique(unlist(lapply(sets, `[[`, "down")))
+  all_reg <- union(all_up, all_dn)
+  if (length(all_reg) == 0) return(data.frame())
+  mat <- data.frame(ID = all_reg,
+                    Consensus = ifelse(all_reg %in% all_up & all_reg %in% all_dn, "Discordant",
+                                       ifelse(all_reg %in% all_up, "Up", "Down")),
+                    stringsAsFactors = FALSE)
+  names(mat)[1] <- id_col
+  for (i in seq_along(sets))
+    mat[[exp_names[i]]] <- ifelse(all_reg %in% sets[[i]]$up, "Up",
+                                  ifelse(all_reg %in% sets[[i]]$down, "Down", ""))
+  mat$Up_Group <- vapply(all_reg, function(g) {
+    present <- which(vapply(sets, function(s) g %in% s$up, logical(1)))
+    if (length(present) == 0) "\u2014" else paste(exp_letters[present], collapse = "\u2229")
+  }, character(1))
+  mat$Down_Group <- vapply(all_reg, function(g) {
+    present <- which(vapply(sets, function(s) g %in% s$down, logical(1)))
+    if (length(present) == 0) "\u2014" else paste(exp_letters[present], collapse = "\u2229")
+  }, character(1))
+  mat$N_Exp_Regulated <- rowSums(mat[, exp_names, drop = FALSE] != "", na.rm = TRUE)
+  mat[order(-mat$N_Exp_Regulated, mat$Consensus, mat[[id_col]]), ]
+}
+
+# Per-experiment counts, and the membership table. exp_names: the labels shown
+# (one per usable file, in order).
+ce_compare <- function(files, exp_names) {
+  fps <- Filter(Negate(is.null), files)
+  rows <- lapply(seq_along(fps), function(i) {
+    fp <- fps[[i]]
+    other_up   <- unique(unlist(lapply(fps[-i], `[[`, "up")))
+    other_down <- unique(unlist(lapply(fps[-i], `[[`, "down")))
+    data.frame(Experiment = exp_names[i], Total_Detected = fp$n_total,
+               Upregulated = length(fp$up), Up_Unique = sum(!fp$up %in% other_up),
+               Downregulated = length(fp$down), Down_Unique = sum(!fp$down %in% other_down),
+               Non_Significant = length(fp$nonsig), Sig_Column = fp$sig_label,
+               stringsAsFactors = FALSE)
+  })
+  list(summary = do.call(rbind, rows), overlap = .ce_overlap(fps, exp_names, "Gene"))
+}
+
+# PTM DE Master tables: the four layers compared (site-level adjusted / absolute,
+# protein only, adjusted collapsed by protein).
+CPTM_LAYERS <- list(
+  adj      = list(label = "Adjusted PTM", id_col = "PTM_Label", fc_col = "Adjusted_log2FC",
+                  p_col = "Adjusted_adj.pvalue", dedup = FALSE, id_type = "PTM site"),
+  abs      = list(label = "Absolute PTM", id_col = "PTM_Label", fc_col = "Absolute_log2FC",
+                  p_col = "Absolute_adj.pvalue", dedup = FALSE, id_type = "PTM site"),
+  prot     = list(label = "Protein Only", id_col = "Gene", fc_col = "ProteinOnly_log2FC",
+                  p_col = "ProteinOnly_adj.pvalue", dedup = TRUE, id_type = "protein"),
+  collprot = list(label = "Adjusted \u2014 Collapsed by Protein", id_col = "Gene",
+                  fc_col = "Adjusted_log2FC", p_col = "Adjusted_adj.pvalue", dedup = TRUE,
+                  id_type = "protein"))
+
+cptm_classify_layer <- function(df, layer) {
+  id  <- trimws(as.character(df[[layer$id_col]]))
+  fc  <- suppressWarnings(as.numeric(df[[layer$fc_col]]))
+  sig <- suppressWarnings(as.numeric(df[[layer$p_col]]))
+  sig[is.na(sig)] <- 1
+  id[id == "" | id == "NA"] <- NA_character_
+  valid     <- !is.na(id) & !is.na(fc) & is.finite(fc)
+  up_mask   <- valid & fc >  CE_FC_UP   & sig < CE_P_THRESH
+  down_mask <- valid & fc <  CE_FC_DOWN & sig < CE_P_THRESH
+  up_ids <- unique(id[up_mask]); dn_ids <- unique(id[down_mask])
+  if (isTRUE(layer$dedup)) {
+    # collapsed layers: a protein is regulated when any of its sites is
+    all_valid_ids <- unique(id[valid])
+    ns_ids  <- setdiff(all_valid_ids, union(up_ids, dn_ids))
+    n_total <- length(all_valid_ids)
+  } else {
+    ns_ids  <- unique(id[valid & !up_mask & !down_mask])
+    n_total <- length(unique(id[valid]))
+  }
+  list(up = up_ids, down = dn_ids, nonsig = ns_ids, n_total = n_total)
+}
+
+cptm_read_files <- function(file_path) {
+  files <- vector("list", length(file_path)); problems <- character(0)
+  for (i in seq_along(file_path)) {
+    df <- tryCatch(read.csv(file_path[[i]], check.names = FALSE, stringsAsFactors = FALSE),
+                   error = function(e) NULL)
+    if (is.null(df) || nrow(df) == 0) { problems[as.character(i)] <- "Failed to read or empty CSV."; next }
+    avail <- Filter(function(lk) { l <- CPTM_LAYERS[[lk]]; all(c(l$id_col, l$fc_col, l$p_col) %in% names(df)) },
+                    names(CPTM_LAYERS))
+    if (length(avail) == 0) {
+      problems[as.character(i)] <- paste0("Not recognised as a PTM DE Master CSV. ",
+        "Expected columns like Adjusted_log2FC, Absolute_log2FC, ProteinOnly_log2FC."); next
+    }
+    files[[i]] <- list(avail_layers = avail,
+                       layer_sets = stats::setNames(lapply(avail, function(lk) cptm_classify_layer(df, CPTM_LAYERS[[lk]])), avail))
+  }
+  list(files = files, problems = problems)
+}
+
+# Per layer: NULL when a file lacks it, else the per-experiment counts and the
+# membership table.
+cptm_compare <- function(files, exp_names) {
+  fps <- Filter(Negate(is.null), files)
+  out <- lapply(stats::setNames(names(CPTM_LAYERS), names(CPTM_LAYERS)), function(lk) {
+    if (!all(vapply(fps, function(fp) lk %in% fp$avail_layers, logical(1)))) return(NULL)
+    sets <- lapply(fps, function(fp) fp$layer_sets[[lk]])
+    rows <- lapply(seq_along(sets), function(i) {
+      s <- sets[[i]]
+      other_up <- unique(unlist(lapply(sets[-i], `[[`, "up")))
+      other_dn <- unique(unlist(lapply(sets[-i], `[[`, "down")))
+      data.frame(Experiment = exp_names[i], Total_Detected = s$n_total,
+                 Upregulated = length(s$up), Up_Unique = sum(!s$up %in% other_up),
+                 Downregulated = length(s$down), Down_Unique = sum(!s$down %in% other_dn),
+                 Non_Significant = length(s$nonsig), stringsAsFactors = FALSE)
+    })
+    list(summary = do.call(rbind, rows), overlap = .ce_overlap(sets, exp_names, "ID"))
+  })
+  out
+}
+
+# =============================================================================
+# Protein Coverage (Proteome Discoverer proteins with nested peptides). OSMSS 4.0
+# (A8): moved out of server_protein_coverage.R unchanged, so the page and its
+# Script call the same code.
+# =============================================================================
+
+# The peptide table (nested rows) and the protein coverage column of a PD export,
+# from its lines (multi-line fields joined, High-confidence proteins kept).
+pd_coverage_tables <- function(all_lines, protein_idx = pd_protein_row_idx(all_lines, all_lines[1])) {
+  peptides <- NULL
+  pep_hdr_idx    <- grep("^,.*Annotated Sequence", all_lines)
+  pep_data_idx   <- setdiff(grep("^,", all_lines), pep_hdr_idx)
+  if (length(pep_hdr_idx) > 0 && length(pep_data_idx) > 0) {
+    pep_block <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]), collapse = "\n")
+    peptides <- tryCatch(read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
+                                  check.names = FALSE, na.strings = c("", "NA")),
+                         error = function(e) NULL)
+    if (is.null(peptides) || nrow(peptides) == 0) peptides <- "Failed to parse peptide data."
+  }
+  proteins <- NULL
+  if (length(protein_idx) > 0) {
+    protein_df <- tryCatch(read.csv(text = paste(c(all_lines[1], all_lines[protein_idx]), collapse = "\n"),
+                                    header = TRUE, stringsAsFactors = FALSE, check.names = FALSE,
+                                    na.strings = c("", "NA")),
+                           error = function(e) NULL)
+    if (!is.null(protein_df)) {
+      cov_col <- grep("Coverage \\[%\\]", colnames(protein_df), value = TRUE)[1]
+      acc_col <- grep("^Accession$", colnames(protein_df), value = TRUE)[1]
+      if (!is.na(cov_col) && !is.na(acc_col))
+        proteins <- data.frame(Accession = protein_df[[acc_col]],
+                               Coverage = suppressWarnings(as.numeric(protein_df[[cov_col]])),
+                               stringsAsFactors = FALSE)
+    }
+  }
+  list(peptides = peptides, proteins = proteins)
+}
+
+# Reads a Proteome Discoverer protein export (with peptides) for Protein Coverage.
+pd_coverage_read <- function(file_path) {
+  all_lines <- collapse_multiline_csv(readLines(file_path, warn = FALSE))
+  all_lines <- pd_filter_high_confidence(all_lines)$lines
+  pd_coverage_tables(all_lines)
+}
+
+# The peptides of one protein, placed on its sequence: start and end, sequence,
+# unique (one protein) or shared, PSMs and the mean abundance per condition; the
+# protein length (UniProt, else the last covered residue), the coverage (from the
+# export, else from the peptides) and the UniProt domains.
+protein_coverage_compute <- function(pd, accession, pos_col, cond_groups = NULL, logger = NULL) {
+  lg <- logger %||% function(...) NULL
+  pep_df <- pd$peptides
+  if (is.character(pep_df)) return(list(error = pep_df))
+  if (is.null(pep_df) || nrow(pep_df) == 0) return(list(error = "No peptide-level data found in this CSV."))
+  if (!(pos_col %in% colnames(pep_df)))
+    return(list(error = paste0("Column '", pos_col, "' not found in peptide data.")))
+  seq_col    <- grep("Annotated Sequence", colnames(pep_df), value = TRUE)[1]
+  master_col <- grep("Master Protein Accessions", colnames(pep_df), value = TRUE)[1]
+  psm_col    <- grep("^#\\s*PSMs$|^X\\.\\.PSMs$", colnames(pep_df), value = TRUE)[1]
+
+  # Peptides of the target: its accession in the positions column, or in
+  # Master Protein Accessions ("P60709 [40-50]; Q562R1 [41-51]", or "[40-50]")
+  pos_data <- pep_df[[pos_col]]; pos_data[is.na(pos_data)] <- ""
+  has_target_pos <- grepl(accession, pos_data, fixed = TRUE)
+  has_target_master <- logical(nrow(pep_df))
+  if (!is.na(master_col) && master_col %in% colnames(pep_df)) {
+    master_data <- pep_df[[master_col]]; master_data[is.na(master_data)] <- ""
+    has_target_master <- grepl(accession, master_data, fixed = TRUE)
+  }
+  target_pep <- pep_df[has_target_pos | has_target_master, , drop = FALSE]
+  if (nrow(target_pep) == 0) return(list(error = paste0("No peptides found for accession '", accession, "'.")))
+  lg(paste0("Protein Coverage: Found ", nrow(target_pep), " peptide rows for ", accession))
+
+  # Peptide abundance columns per condition (else each column on its own)
+  pep_abund_cols <- grep("^Abundance", colnames(pep_df), value = TRUE)
+  pep_abund_cols <- pep_abund_cols[!grepl("Ratio|P-Value|Variability|Normalized|Normalised|Count|Grouped",
+                                          pep_abund_cols, ignore.case = TRUE)]
+  pep_cond_map <- list()
+  if (length(cond_groups) > 0 && length(pep_abund_cols) > 0) {
+    for (gname in names(cond_groups)) {
+      matched <- intersect(cond_groups[[gname]], pep_abund_cols)
+      if (length(matched) > 0) pep_cond_map[[gname]] <- matched
+    }
+  }
+  if (length(pep_cond_map) == 0 && length(pep_abund_cols) > 0)
+    pep_cond_map <- setNames(as.list(pep_abund_cols), gsub("^Abundance:\\s*", "", pep_abund_cols))
+
+  records <- list()
+  for (i in seq_len(nrow(target_pep))) {
+    pos_str    <- as.character(target_pep[[pos_col]][i])
+    seq_str    <- if (!is.na(seq_col)) as.character(target_pep[[seq_col]][i]) else ""
+    psm_val    <- if (!is.na(psm_col)) suppressWarnings(as.integer(target_pep[[psm_col]][i])) else NA_integer_
+    if (is.na(psm_val)) psm_val <- 0L
+    clean_seq <- gsub("^\\[.*?\\]\\.", "", seq_str)          # flanking residues off
+    clean_seq <- gsub("\\.\\[.*?\\]$", "", clean_seq)
+    if (is.na(pos_str) || nchar(pos_str) == 0) next
+    pos_str <- chartr("\u2013\u2014", "--", pos_str)           # en/em dash (PD on Windows)
+    entries <- trimws(strsplit(pos_str, ";")[[1]])
+    entries <- entries[!is.na(entries) & nchar(entries) > 0]
+    target_entry <- grep(paste0("\\b", accession, "\\b"), entries, value = TRUE)
+    if (length(target_entry) == 0) target_entry <- entries[grepl("^\\s*\\[\\s*\\d+", entries)]
+    all_accessions <- trimws(gsub("\\s*\\[.*\\]", "", entries))
+    all_accessions <- all_accessions[nchar(all_accessions) > 0]
+    is_unique <- length(all_accessions) == 1
+    abund_text <- ""
+    if (length(pep_cond_map) > 0) {
+      abund_parts <- vapply(names(pep_cond_map), function(gname) {
+        vals <- suppressWarnings(as.numeric(target_pep[i, pep_cond_map[[gname]], drop = TRUE]))
+        if (all(is.na(vals))) paste0(gname, ": N/A")
+        else paste0(gname, ": ", format(round(mean(vals, na.rm = TRUE), 1), big.mark = ","))
+      }, character(1))
+      abund_text <- paste(abund_parts, collapse = "<br>")
+    }
+    for (te in target_entry) {
+      range_match <- regmatches(te, regexpr("\\[(\\d+)\\s*-\\s*(\\d+)\\]", te))
+      if (length(range_match) == 1) {
+        nums <- as.integer(regmatches(range_match, gregexpr("\\d+", range_match))[[1]])
+        records[[length(records) + 1]] <- data.frame(
+          Start = nums[1], End = nums[2], Sequence = clean_seq, IsUnique = is_unique,
+          AllProteins = paste(all_accessions, collapse = ", "), PSMs = psm_val,
+          AbundanceText = abund_text, stringsAsFactors = FALSE)
+      }
+    }
+  }
+  if (length(records) == 0) return(list(error = paste0("Could not parse positions for '", accession, "'.")))
+  plot_df <- unique(do.call(rbind, records))
+
+  protein_len <- tryCatch(get_uniprot_length(accession), error = function(e) {
+    lg(paste0("!!! [Coverage] UniProt length fetch error: ", e$message)); NA_integer_ })
+  if (is.na(protein_len) || protein_len < 1) {
+    fallback <- suppressWarnings(max(plot_df$End, na.rm = TRUE))
+    if (!(is.finite(fallback) && fallback >= 1))
+      return(list(error = "Could not determine protein length from UniProt or peptide data."))
+    protein_len <- as.integer(fallback)
+    lg(paste0("Protein Coverage: UniProt length unavailable, using max peptide end = ", protein_len))
+  }
+
+  csv_coverage <- NA_real_
+  if (!is.null(pd$proteins)) {
+    match_row <- which(pd$proteins$Accession == accession)
+    if (length(match_row) > 0) csv_coverage <- pd$proteins$Coverage[match_row[1]]
+  }
+  if (!is.na(csv_coverage)) {
+    coverage_pct <- csv_coverage
+  } else {
+    covered <- rep(FALSE, protein_len)
+    for (r in seq_len(nrow(plot_df))) {
+      s <- max(1, plot_df$Start[r]); e <- min(protein_len, plot_df$End[r])
+      if (s <= e) covered[s:e] <- TRUE
+    }
+    coverage_pct <- round(sum(covered) / protein_len * 100, 1)
+  }
+
+  domains_df <- tryCatch(fetch_uniprot_domains(accession), error = function(e) {
+    lg(paste0("!!! [Coverage] Domain fetch error: ", e$message))
+    data.frame(type = character(0), begin = integer(0), end = integer(0),
+               description = character(0), label = character(0))
+  })
+  list(plot_data = plot_df, protein_len = protein_len, coverage_pct = coverage_pct,
+       accession = accession, domains_df = domains_df)
 }

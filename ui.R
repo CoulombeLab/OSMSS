@@ -2508,11 +2508,14 @@ title = tags$a(
                   "and for phospho data): intensity distributions before and after normalization, each sample ",
                   "against the median sample, missing values, sample correlation and variability per condition; ",
                   "&ldquo;Look at the data&rdquo; in the upload wizards."))),
-                tags$li(HTML(paste0("<b>Script</b>: for differential expression (proteins and phosphosites), ",
-                  "quality control, PCA, heatmaps, trend clusters and GSEA, the R code that reruns the analysis ",
-                  "from your files to the result, with your choices and the OSMSS functions it uses, to check or ",
-                  "rerun it outside OSMSS. Plots are not included; the N=1, phospho trend, single-site and kinase ",
-                  "pages and SAINTexpress have none yet."))),
+                tags$li(HTML(paste0("<b>Script</b>: for the analyses of your data (differential expression, ",
+                  "quality control, PCA, heatmaps, trends, GSEA, the phospho and N=1 pages, Kinase-Site Analysis, ",
+                  "the cross-experiment comparisons, protein coverage and the SAINTexpress input), the R code ",
+                  "that reruns the analysis from your files to the result, with your choices and the OSMSS functions ",
+                  "it uses, to check or rerun it outside OSMSS. Plots and plot-only choices are not included (for ",
+                  "example the groups of PCA's CV Analysis); the single-protein lookup pages (kinase and 14-3-3 ",
+                  "prediction, ScanSite, Multi-Site, Protein Kinome) and the FragPipe PTM Analysis and database ",
+                  "pages have none."))),
                 tags$li(HTML(paste0("<b>Covariates</b>: add known sample properties (sex, age, disease stage) to ",
                   "the statistical model in the upload wizard&rsquo;s Pairing &amp; Covariates step."))),
                 tags$li(HTML(paste0("<b>Advanced settings</b> (optional, in every upload wizard): other ",
@@ -2750,6 +2753,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("rfc_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("rfc_script")
               )
             ),
             br(),
@@ -2789,6 +2796,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("trd_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("trd_script")
               )
             ),
             br(),
@@ -2923,6 +2934,11 @@ title = tags$a(
             br(),
             verbatimTextOutput("cov_status")
           )
+        ),
+        # The R code of the coverage map's data (OSMSS 4.0, A8)
+        card(
+          card_header(class = "d-flex align-items-center gap-2", icon("code"), " Script"),
+          card_body(scriptUI("cov_script"))
         )
       ),
 
@@ -3001,6 +3017,12 @@ title = tags$a(
               ),
               DT::DTOutput("ce_overlap_table")
             )
+          ),
+
+          # The R code of the comparison (OSMSS 4.0, A8)
+          card(
+            card_header(class = "d-flex align-items-center gap-2", icon("code"), " Script"),
+            card_body(scriptUI("ce_script"))
           )
         )
       ),
@@ -3067,6 +3089,11 @@ title = tags$a(
                 title = tags$span(icon("chart-bar"), " CV Analysis"),
                 value = "cv",
                 plotlyOutput("ptm_pca_cv_plot", height = "450px")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                value = "script",
+                scriptUI("ptm_pca_script")
               )
             )
           )
@@ -3174,6 +3201,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("ptm_trnd_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("ptm_trnd_script")
               )
             ),
             br(),
@@ -3199,6 +3230,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("ptm_sg_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("ptm_sg_script")
               )
             ),
             br(),
@@ -3355,7 +3390,8 @@ title = tags$a(
                     tags$p("Run the analysis to see the kinase ranking.")
                   )
                 )
-              )
+              ),
+              nav_panel(tagList(icon("code"), " Script"), scriptUI("ks_script"))
             )
           )
         )
@@ -3560,7 +3596,11 @@ title = tags$a(
                   DT::DTOutput("cptm_overlap_collprot")
                 )
               )
-            )
+            ),
+
+            # ── Script: the R code of the comparison (OSMSS 4.0, A8) ──────────
+            nav_panel(tagList(icon("code"), " Script"), value = "cptm_tab_script",
+                      scriptUI("cptm_script"))
 
           ) # end navset_card_underline
         )   # end conditionalPanel
