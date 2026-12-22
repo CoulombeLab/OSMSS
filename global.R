@@ -7,7 +7,7 @@
 # and stored in every saved experiment. How to number a release: README, "Versions".
 OSMSS_VERSION <- "4.0"
 # Release date for the welcome screen; set when the release is made.
-OSMSS_RELEASE_DATE <- "in preparation"
+OSMSS_RELEASE_DATE <- "12/22/26"
 
 # How every methods text names OSMSS (its first sentence). Set before
 # resubmission/release: OSMSS_DOI - the Zenodo DOI of THIS version (not the

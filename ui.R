@@ -2532,7 +2532,7 @@ title = tags$a(
               tags$div(class = "small mb-1", icon("check", class = "text-success"),
                 tags$b(" Unchanged: "),
                 "label-free DDA (proDA), pulldown, N=1 and kinase analyses, normalization defaults and the upload routes. ",
-                "In the benchmarks, OSMSS 4.0 performs within the range of the reference workflows, as 3.1 did."),
+                "In the benchmarks, OSMSS 4.0 performs comparably to the reference workflows, as 3.1 did."),
               tags$div(class = "small", icon("book-open", class = "text-success"),
                 " The full version information is in the file V4_updates.md in the OSMSS GitHub repository.")),
             # News & updates: collapsed by default, newest first

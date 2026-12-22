@@ -68,7 +68,7 @@ workflows used for 3.1.
   the kinase analyses work as before.
 - Normalization defaults, the upload routes and the layout of the app are the same; files that worked in 3.1 still
   work.
-- In the benchmarks, OSMSS 4.0 performs within the range of the reference workflows, as 3.1 did.
+- In the benchmarks, OSMSS 4.0 performs comparably to the reference workflows, as 3.1 did.
 
 ## Fixes and workflow improvements
 
