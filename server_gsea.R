@@ -436,8 +436,17 @@ server_gsea <- function(input, output, session, rv, logger) {
       id = "gsea_progress", type = "message",
       duration = NULL, closeButton = FALSE
     )
+    # Gene sets first (download or saved copy; a re-download refreshes the
+    # copy), so the run can record which gene sets it used.
+    .gs <- tryCatch(gsea_gene_sets(species, db_species, api_collection, api_subcollection,
+                                   refresh = refresh, logger = logger), error = function(e) NULL)
+    if (is.null(.gs)) {
+      showNotification("No gene sets found for this species/category.", type = "error")
+      return()
+    }
     run_args <- list(species = species, db_species = db_species, collection = api_collection,
-                     subcollection = api_subcollection, refresh = refresh)
+                     subcollection = api_subcollection, expect_gene_sets = gsea_gene_set_fingerprint(.gs))
+    rm(.gs)
     gsea_rv$script <- NULL
     gsea_rv$script_note <- NULL
     gsea_res <- tryCatch({
@@ -483,9 +492,16 @@ server_gsea <- function(input, output, session, rv, logger) {
         if (!is.list(r)) gsea_rv$script <- list(key = "gsea_step_log", id = "gsea")
         r
       } else {
-        # no step record for this input (e.g. SAINTexpress results): run, unrecorded
-        gsea_rv$script_note <- paste0("OSMSS has no record of the steps behind this ranked list ",
-          "(for example SAINTexpress results, or data saved before OSMSS 4.0), so it cannot write its script.")
+        # no step record for this input: run, unrecorded, and say why
+        gsea_rv$script_note <- if (mode != "ranked") {
+          "The uploaded .gct / .cls files are no longer available to OSMSS (for example after a page reload), so it cannot write the script. Upload them again to get it."
+        } else if (!is.null(gsea_rv$rnk_path)) {
+          "The uploaded .rnk file is no longer available to OSMSS (for example after a page reload), so it cannot write the script. Upload it again to get it."
+        } else if (!is.null(fd)) {
+          "The differential expression was run again after this ranked list was sent, so the step record no longer holds it. Click Run GSEA on these results again to get the script."
+        } else {
+          "OSMSS has no step record for this ranked list (SAINTexpress results, or results reopened from an experiment saved before OSMSS 4.0), so it cannot write its script."
+        }
         gl <- if (mode == "ranked") gsea_rv$ranked_vec
               else { require_pkg("limma"); gsea_rank_expression(gsea_rv$gct_matrix, gsea_rv$cls_labels, logger = logger) }
         do.call(gsea_run, c(list(gene_list = gl), run_args, list(logger = logger)))

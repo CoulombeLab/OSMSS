@@ -72,7 +72,8 @@ server_qc <- function(input, output, session, rv, logger) {
   scriptServer("qc_script",
     log_fn    = reactive({ t <- qc_target(); if (is.null(t)) NULL else rv[[t$key]] }),
     target_fn = reactive(qc_target()$id),
-    note_fn   = reactive(if (is.null(qc_res())) "Summarize a dataset to see the script of its quality control." else NULL))
+    note_fn   = reactive(if (is.null(qc_res())) "Summarize a dataset to see the script of its quality control."
+                         else if (is.null(qc_target())) OSMSS_SCRIPT_NO_RECORD else NULL))
 
   .qc_req <- function() {
     qc <- qc_data()

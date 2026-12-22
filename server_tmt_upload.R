@@ -133,26 +133,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # Trend Clusters, Heatmap, and PCA modules — which still use the legacy
     # MSstatsTMT-style structure — work without modification.
     {
-      ann_mc     <- result$annotation_map
-      pm_mc      <- result$protein_matrix
-      bio_ann_mc <- ann_mc[!is.na(ann_mc$Condition) &
-                             !ann_mc$Condition %in% "Norm", , drop = FALSE]
-      shared_mc  <- intersect(bio_ann_mc$ColumnName, colnames(pm_mc))
-      if (length(shared_mc) > 0) {
-        pld_mc <- do.call(rbind, lapply(shared_mc, function(ch) {
-          row_mc <- bio_ann_mc[bio_ann_mc$ColumnName == ch, , drop = FALSE]
-          data.frame(
-            Protein      = rownames(pm_mc),
-            Condition    = row_mc$Condition,
-            BioReplicate = row_mc$BioReplicate,
-            Abundance    = pm_mc[, ch],
-            Run          = row_mc$Mixture,   # plex ID — used for batch correction
-            stringsAsFactors = FALSE
-          )
-        }))
+      # tmt_protein_level_data() (global.R): the same table Trend Clusters builds
+      pld_mc <- tmt_protein_level_data(result)
+      if (!is.null(pld_mc)) {
         rv$tmt_master_cache        <- list(ProteinLevelData = pld_mc)
         rv$tmt_master_cache_design <- result$design_option
-        rv$tmt_master_cache_ann    <- ann_mc
+        rv$tmt_master_cache_ann    <- result$annotation_map
       }
     }
     label <- switch(route,
@@ -1447,24 +1433,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # 3. Reconstruct the legacy tmt_master_cache for Trend Clusters
     if (!is.null(bundle$limma_cache)) {
       res        <- bundle$limma_cache
-      ann_mc     <- res$annotation_map
-      pm_mc      <- res$protein_matrix
-      bio_ann_mc <- ann_mc[!is.na(ann_mc$Condition) & 
-                             !ann_mc$Condition %in% "Norm", , drop = FALSE]
-      shared_mc  <- intersect(bio_ann_mc$ColumnName, colnames(pm_mc))
-      
-      if (length(shared_mc) > 0) {
-        pld_mc <- do.call(rbind, lapply(shared_mc, function(ch) {
-          row_mc <- bio_ann_mc[bio_ann_mc$ColumnName == ch, , drop = FALSE]
-          data.frame(
-            Protein          = rownames(pm_mc),
-            Condition        = row_mc$Condition,
-            BioReplicate     = row_mc$BioReplicate,
-            Abundance        = pm_mc[, ch],
-            Run              = row_mc$Mixture,   
-            stringsAsFactors = FALSE
-          )
-        }))
+      pld_mc     <- tmt_protein_level_data(res)   # global.R
+      if (!is.null(pld_mc)) {
         rv$tmt_master_cache        <- list(ProteinLevelData = pld_mc)
         rv$tmt_master_cache_design <- res$design_option
         rv$tmt_master_cache_ann    <- res$annotation_map

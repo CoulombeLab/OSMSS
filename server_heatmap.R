@@ -40,8 +40,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
   scriptServer("hm_script",
     log_fn    = reactive({ t <- hm$script; if (is.null(t)) NULL else rv[[t$key]] }),
     target_fn = reactive(hm$script$id),
-    note_fn   = reactive(if (!is.null(hm$heatmap_obj) && is.null(hm$script))
-      "OSMSS has no record of the steps behind this heatmap (data saved before OSMSS 4.0, or a summary made without a step record), so it cannot write its script. Upload and summarize the data again to get it." else NULL))
+    note_fn   = reactive(if (!is.null(hm$heatmap_obj) && is.null(hm$script)) OSMSS_SCRIPT_NO_RECORD else NULL))
 
   # =========================================================================
   # Shared helpers
@@ -79,12 +78,12 @@ server_heatmap <- function(input, output, session, rv, logger) {
   # Build plotly heatmap -- delegates to shared build_heatmap_plotly() in global.R
   .build_heatmap <- function(mat, title_txt = "Heatmap", mode_label = "",
                              col_order_mode = "cluster", scale_mode = "zscore",
-                             na_display = "zero", col_groups = NULL) {
+                             na_display = "zero", col_groups = NULL, ordered = NULL) {
     build_heatmap_plotly(mat, title_txt, mode_label,
                         col_order_mode = col_order_mode, col_groups = col_groups,
                         scale_mode = scale_mode,
                         na_display = na_display,
-                        log_fn = logger)
+                        log_fn = logger, ordered = ordered)
   }
 
   # =========================================================================
@@ -130,10 +129,11 @@ server_heatmap <- function(input, output, session, rv, logger) {
 
     withProgress(message = "Running TMT Heatmap (Limma)...", value = 0.3, {
       # OSMSS 4.0 (A8): the matrix, then the heatmap, as logged steps (global.R)
+      .log0 <- isolate(rv[[OSMSS_ROUTE_LOG[["tmt"]]]])   # restored if the heatmap cannot be drawn
       st <- osmss_page_step(rv, "tmt", "heatmap matrix", "heatmap_prepare_tmt",
         args = list(cache = rv$tmt_limma_cache, missing_mode = missing_mode,
                     tmt_route = rv$tmt_analysis_route), logger = logger)
-      .hm_from_prep(st, "Heatmap [TMT limma]: Done  -  ")
+      .hm_from_prep(st, "Heatmap [TMT limma]: Done  -  ", .log0)
     })
   }
 
@@ -152,6 +152,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
 
     withProgress(message = "Building DIA Heatmap...", value = 0.3, {
       # OSMSS 4.0 (A8): the matrix, then the heatmap, as logged steps (global.R)
+      .log0 <- isolate(rv[[OSMSS_ROUTE_LOG[["dia"]]]])   # restored if the heatmap cannot be drawn
       st <- osmss_page_step(rv, "dia", "heatmap matrix", "heatmap_prepare_dia",
         args = list(cache = rv$dia_master_cache, cond_groups = rv$dia_cond_groups,
                     batch_groups = if (isTRUE(rv$dia_batch_corrected)) rv$dia_batch_groups else NULL,
@@ -159,7 +160,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
                     n_top = isolate(input$hm_n_top) %||% 50L,
                     selected_genes = isolate(input$hm_gene_filter) %||% character(0)),
         logger = logger)
-      .hm_from_prep(st, "[Heatmap DIA] Done: ")
+      .hm_from_prep(st, "[Heatmap DIA] Done: ", .log0)
     })
   }
 
@@ -233,18 +234,17 @@ server_heatmap <- function(input, output, session, rv, logger) {
   #  Select top genes & build heatmap from results
   # =========================================================================
   # A data type's heatmap matrix (step result) into the page, then the heatmap
-  .hm_from_prep <- function(st, done_tag) {
+  .hm_from_prep <- function(st, done_tag, log0 = NULL) {
     pr <- st$result
     if (!is.null(pr$error)) { showNotification(pr$error, type = "error"); return(invisible()) }
-    hm$prep         <- pr
-    hm$prep_step    <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
-    hm$observed_mat <- pr$observed_mat
-    hm$col_to_group <- pr$col_to_group
-    hm$full_mat     <- pr$full_mat
-    hm$acc_to_gene  <- pr$acc_to_gene
-    hm$na_display   <- pr$na_display
-    rv$provenance$heatmap <- pr$provenance
-    .finalize_heatmap(pr, mode_label = pr$mode_label)
+    # the page takes the new matrix only when its heatmap can be drawn
+    ok <- .finalize_heatmap(pr, prep_step = if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL,
+                            mode_label = pr$mode_label, new_prep = TRUE)
+    if (!isTRUE(ok)) {
+      # the page keeps the heatmap it had: so does the step record
+      if (!is.null(st$key)) rv[[st$key]] <- log0
+      return(invisible())
+    }
     if (!is.null(pr$all_genes)) {   # DIA: the picker offers every protein
       hm$all_genes <- pr$all_genes
       updateSelectizeInput(session, "hm_gene_filter",
@@ -254,31 +254,49 @@ server_heatmap <- function(input, output, session, rv, logger) {
   }
 
   # The heatmap from a matrix step's result, with the current view choices:
-  # one logged step (heatmap_compute, global.R), then the plot.
-  .finalize_heatmap <- function(prep, mode_label = "", update_gene_list = TRUE) {
-    if (is.null(prep)) return()
+  # one logged step (heatmap_compute, global.R), then the plot. new_prep: a new
+  # matrix from Generate, stored on the page only when the heatmap succeeds.
+  # Returns TRUE when drawn.
+  .finalize_heatmap <- function(prep, prep_step = hm$prep_step, mode_label = "",
+                                update_gene_list = TRUE, new_prep = FALSE) {
+    if (is.null(prep)) return(FALSE)
     args <- list(prep = prep, n_top = isolate(input$hm_n_top),
                  selected_genes = isolate(input$hm_gene_filter) %||% character(0),
                  avg_by_condition = isTRUE(isolate(input$hm_avg_by_cond)),
                  scale_mode = isolate(input$hm_scale_mode) %||% "zscore",
                  col_order_choice = isolate(input$hm_col_order_mode) %||% "group",
                  manual_col_order = hm$col_order,
-                 missing_mode = isolate(input$hm_missing_mode) %||% "omit", mode_label = mode_label)
-    k <- hm$prep_step
+                 # the matrix's own missing-value mode (the radio applies at Generate)
+                 missing_mode = prep$provenance$missing_mode %||% isolate(input$hm_missing_mode) %||% "omit",
+                 mode_label = mode_label)
+    k <- prep_step
     r <- if (!is.null(k)) {
       osmss_step(rv, k$key, "heatmap", "heatmap_compute", args = args,
                  from = list(prep = osmss_ref(k$id)), logger = logger)
     } else do.call(heatmap_compute, c(args, list(logger = logger)))
     if (!is.null(r$error)) {
       showNotification(r$error, type = if (grepl("match", r$error)) "warning" else "error")
-      return()
+      # as before 4.0: a gene filter that matched nothing is cleared, so the next try works
+      updateSelectizeInput(session, "hm_gene_filter", selected = character(0), server = TRUE)
+      return(FALSE)
     }
-    hm$script <- if (!is.null(k)) list(key = k$key, id = "heatmap") else NULL
+    if (isTRUE(new_prep)) {
+      hm$prep         <- prep
+      hm$prep_step    <- prep_step
+      hm$observed_mat <- prep$observed_mat
+      hm$col_to_group <- prep$col_to_group
+      hm$full_mat     <- prep$full_mat
+      hm$acc_to_gene  <- prep$acc_to_gene
+      hm$na_display   <- prep$na_display
+      rv$provenance$heatmap <- prep$provenance
+    }
+    # the Script tab only for a step actually recorded on the current data
+    .st <- if (!is.null(k)) Filter(function(x) identical(x$id, "heatmap"), isolate(rv[[k$key]])$steps %||% list()) else list()
+    hm$script <- if (length(.st) && identical(.st[[1]]$from$prep$step, k$id)) list(key = k$key, id = "heatmap") else NULL
     for (nt in r$notes) showNotification(nt, type = "warning")
     hm$abundance_mat <- r$abundance_mat
     hm$gene_names    <- r$gene_names
     hm$accessions    <- r$accessions
-    # Only overwrite the full gene list on initial generation (not on toggle/refresh)
     if (update_gene_list) hm$all_genes <- r$all_genes
     updateSelectizeInput(session, "hm_gene_filter",
                          choices = hm$all_genes, selected = character(0), server = TRUE)
@@ -301,7 +319,8 @@ server_heatmap <- function(input, output, session, rv, logger) {
     pa <- r$plot_args
     hm$heatmap_obj <- .build_heatmap(r$sub_mat, r$title, mode_label,
                                      col_order_mode = pa$col_order_mode, col_groups = pa$col_groups,
-                                     scale_mode = pa$scale_mode, na_display = pa$na_display)
+                                     scale_mode = pa$scale_mode, na_display = pa$na_display,
+                                     ordered = r$ordered)
     hm$render_count <- isolate(hm$render_count) + 1
     hm$stats_df <- r$stats_df
 
@@ -312,6 +331,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
       paste0("Heatmap generated: ", r$n_showing, " genes x ",
              ncol(r$sub_mat), " samples."),
       type = "message", duration = 5)
+    TRUE
   }
 
   # =========================================================================
@@ -326,6 +346,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
     }
     withProgress(message = "Heatmap \u2014 From Cache...", value = 0.3, {
       # OSMSS 4.0 (A8): the matrix, then the heatmap, as logged steps (global.R)
+      .log0 <- isolate(rv[[OSMSS_ROUTE_LOG[["lf_dda"]]]])   # restored if the heatmap cannot be drawn
       st <- osmss_page_step(rv, "lf_dda", "heatmap matrix", "heatmap_prepare_lf",
         args = list(cache = cache, cond_groups = rv$lf_cond_groups, batch_groups = if (.bg_on) bg else NULL,
                     missing_mode = isolate(input$hm_missing_mode) %||% "omit",
@@ -333,7 +354,7 @@ server_heatmap <- function(input, output, session, rv, logger) {
                     pipeline = isolate(rv$lf_pipeline), ip_sub = isolate(rv$lf_ip_sub),
                     igg_conditions = rv$lf_igg_conditions %||% character(0)),
         logger = logger)
-      .hm_from_prep(st, "HM [Cache]: Complete. ")
+      .hm_from_prep(st, "HM [Cache]: Complete. ", .log0)
     })
   }
 

@@ -69,7 +69,7 @@ server_de <- function(input, output, session, rv, logger) {
           expect_mnar          = expect_mnar,
           ip_sub               = ip_sub,
           igg_conditions       = igg_conditions),
-        from = list(cache = osmss_ref(c(intersect(c("gene names", "finish"), .ids), "finish")[1])))
+        from = list(cache = osmss_ref(osmss_source_step(isolate(rv$lf_step_log), c("gene names", "finish"), cache) %||% "finish")))
     }
   })
 
@@ -92,7 +92,7 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$script_note   <- NULL
     de_rv$script_target <- paste0("de: ", result$provenance$cond_group %||% isolate(.get_de_ctrl_cond()$cond),
                                   " vs ", result$provenance$ctrl_group %||% isolate(.get_de_ctrl_cond()$ctrl))
-    .de_gsea_from("lf_step_log", de_rv$script_target)
+    .de_gsea_from("lf_step_log", de_rv$script_target, result$result_df)
     de_rv$analysis_mode <- "proda"
     de_rv$render_count  <- isolate(de_rv$render_count) + 1L
     rv$provenance$de    <- result$provenance
@@ -159,7 +159,7 @@ server_de <- function(input, output, session, rv, logger) {
       # OSMSS 4.0 (A8): logged as "de: <test> vs <reference>", from the summary
       # (with covariates, when the wizard was closed after summarizing)
       .ids  <- vapply(isolate(rv$tmt_step_log)$steps %||% list(), `[[`, "", "id")
-      .from <- c(intersect(c("covariates", "finish"), .ids), "finish")[1]
+      .from <- osmss_source_step(isolate(rv$tmt_step_log), c("covariates", "finish"), tmt_master_cache) %||% "finish"
       osmss_step(rv, "tmt_step_log", paste0("de: ", cond_test, " vs ", cond_ref), "compute_tmt_de",
         args = list(
           tmt_master_cache   = tmt_master_cache,
@@ -193,7 +193,7 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$tmt_filtered_df <- res$filtered_df
     de_rv$script_note    <- NULL
     de_rv$script_target  <- paste0("de: ", res$cond_test, " vs ", res$cond_ref)
-    .de_gsea_from("tmt_step_log", de_rv$script_target)
+    .de_gsea_from("tmt_step_log", de_rv$script_target, res$result_df)
     de_rv$render_count   <- isolate(de_rv$render_count) + 1L
     rv$provenance$tmt_volcano <- res$provenance_tmt_volcano
     rv$provenance$de          <- res$provenance_de
@@ -214,9 +214,11 @@ server_de <- function(input, output, session, rv, logger) {
   # OSMSS 4.0 (A8): the logged DE step behind de_rv$result_df, for GSEA
   # ("Run GSEA on these results" logs its ranked list after it). NULL when the
   # result has no step record (SAINTexpress, data saved before 4.0).
-  .de_gsea_from <- function(key, id) {
+  # df: the step's own result table (the DIA page adds display columns to
+  # de_rv$result_df; the ranked list is made from the step's table).
+  .de_gsea_from <- function(key, id, df) {
     ids <- vapply(isolate(rv[[key]])$steps %||% list(), `[[`, "", "id")
-    de_rv$gsea_from <- if (length(id) == 1 && id %in% ids) list(key = key, id = id) else NULL
+    de_rv$gsea_from <- if (length(id) == 1 && id %in% ids) list(key = key, id = id, df = df) else NULL
   }
 
   # ===========================================================================
@@ -1209,7 +1211,8 @@ observeEvent(input$prerun_bait_confirm, {
     # summary steps that ran (covariates are attached at the wizard's Done).
     .dia_de_id   <- paste0("de: ", cond_test, " vs ", cond_ref)
     .dia_log_ids <- vapply(isolate(rv$dia_step_log)$steps %||% list(), `[[`, "", "id")
-    .dia_cache_step <- c(intersect(c("covariates", "advanced", "summarize"), .dia_log_ids), "summarize")[1]
+    .dia_cache_step <- osmss_source_step(isolate(rv$dia_step_log), c("covariates", "advanced", "summarize"),
+                                         rv$dia_master_cache) %||% "summarize"
 
     prog_msg <- if (isTRUE(de_rv$dia_use_lod))
       "Running DIA DE (Perseus LOD + permutation FDR)..."
@@ -1245,7 +1248,7 @@ observeEvent(input$prerun_bait_confirm, {
     }
     de_rv$script_note   <- NULL
     de_rv$script_target <- .dia_de_id   # the presence/absence step, when it runs, replaces this below
-    .de_gsea_from("dia_step_log", .dia_de_id)
+    .de_gsea_from("dia_step_log", .dia_de_id, result$result_df)
 
     rdf <- result$result_df
     n_res <- nrow(rdf)
@@ -1814,7 +1817,7 @@ observeEvent(input$prerun_bait_confirm, {
       .de_id <- paste0("de: ", cond_label, " vs ", ctrl_label)
       bz <- osmss_step(rv, "lf_step_log", .de_id, "lf_background_ztest",
         args = list(cache = cache, pd_lines = all_lines, ctrl_label = ctrl_label, cond_label = cond_label),
-        from = list(cache    = osmss_ref(c(intersect(c("gene names", "finish"), .ids), "finish")[1]),
+        from = list(cache    = osmss_ref(osmss_source_step(isolate(rv$lf_step_log), c("gene names", "finish"), cache) %||% "finish"),
                     pd_lines = osmss_ref("read", "pd_raw_lines")),
         logger = logger)
       if (!isTRUE(bz$success)) {
@@ -1825,7 +1828,7 @@ observeEvent(input$prerun_bait_confirm, {
       result_df <- bz$result_df; plot_df <- bz$plot_data; bg_sd <- bz$background_sd
       valid_pep <- rep(TRUE, bz$n_peptides_used)   # count, for the provenance below
       de_rv$script_target <- .de_id; de_rv$script_note <- NULL
-      .de_gsea_from("lf_step_log", .de_id)
+      .de_gsea_from("lf_step_log", .de_id, bz$result_df)
 
       de_rv$result_df     <- result_df
       de_rv$plot_data     <- plot_df
@@ -3147,7 +3150,7 @@ observeEvent(input$prerun_bait_confirm, {
     .gf <- de_rv$gsea_from; .gstep <- NULL
     if (!is.null(.gf) && .gf$id %in% vapply(isolate(rv[[.gf$key]])$steps %||% list(), `[[`, "", "id")) {
       .rid <- sub("^de: ", "gsea ranked list: ", .gf$id)
-      rl <- osmss_step(rv, .gf$key, .rid, "de_gsea_ranked_list", args = list(df = de_rv$result_df),
+      rl <- osmss_step(rv, .gf$key, .rid, "de_gsea_ranked_list", args = list(df = .gf$df),
                        from = list(df = osmss_ref(.gf$id, "result_df")), logger = logger)
       .gstep <- list(key = .gf$key, ranked_id = .rid, gsea_id = sub("^de: ", "gsea: ", .gf$id))
     }

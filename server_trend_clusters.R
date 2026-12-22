@@ -41,8 +41,7 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
   scriptServer("tcl_script",
     log_fn    = reactive({ t <- tcl$script; if (is.null(t)) NULL else rv[[t$key]] }),
     target_fn = reactive(tcl$script$id),
-    note_fn   = reactive(if (!is.null(tcl$zscore_df) && is.null(tcl$script))
-      "OSMSS has no record of the steps behind these clusters (data saved before OSMSS 4.0, or a summary made without a step record), so it cannot write their script. Upload and summarize the data again to get it." else NULL))
+    note_fn   = reactive(if (!is.null(tcl$zscore_df) && is.null(tcl$script)) OSMSS_SCRIPT_NO_RECORD else NULL))
 
   # =========================================================================
   # SUMMARIZATION CACHE  -" Summarize / Export / Import
@@ -209,7 +208,9 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
   # TMT Trend Clusters (unified route  -" called when rv$data_source == "tmt")
   # ===========================================================================
   .run_tcl_tmt <- function() {
-    if (is.null(rv$tmt_master_cache)) {
+    # the protein table is built from the TMT summary (tmt_limma_cache);
+    # tmt_master_cache is cleared when a design or shared-peptide change makes it stale
+    if (is.null(rv$tmt_master_cache) || is.null(rv$tmt_limma_cache)) {
       showNotification("Please run Summarize Data first (Upload Data tab).", type = "warning")
       return()
     }
@@ -237,7 +238,7 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
       # OSMSS 4.0 (A8): one logged step on the TMT summary (global.R)
       st <- osmss_page_step(rv, "tmt", "trend clusters", "tcl_compute_tmt",
         args = list(cache = rv$tmt_limma_cache, cond_order = cond_order, k = k,
-                    membership_thresh = tcl$membership_thresh, missing_mode = missing_mode),
+                    missing_mode = missing_mode),
         logger = logger)
       .tcl_store(st, "TrendClusters [TMT]")
     })
@@ -277,7 +278,7 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
       # OSMSS 4.0 (A8): one logged step on the DIA summary (global.R)
       st <- osmss_page_step(rv, "dia", "trend clusters", "tcl_compute_dia",
         args = list(cache = rv$dia_master_cache, cond_groups = grps, cond_order = tcl$cond_order,
-                    k = k, membership_thresh = tcl$membership_thresh,
+                    k = k,
                     min_sd = isolate(input$tcl_min_sd) %||% 0),
         logger = logger)
       .tcl_store(st, "TrendClusters [DIA]")
@@ -420,7 +421,6 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
       # OSMSS 4.0 (A8): one logged step on the label-free summary (global.R)
       st <- osmss_page_step(rv, "lf_dda", "trend clusters", "tcl_compute_lf",
         args = list(cache = cache, cond_groups = grps, k = k,
-                    membership_thresh = tcl$membership_thresh,
                     pipeline = isolate(rv$lf_pipeline), ip_sub = isolate(rv$lf_ip_sub),
                     igg_conditions = rv$lf_igg_conditions %||% character(0)),
         logger = logger)
@@ -436,6 +436,10 @@ server_trend_clusters <- function(input, output, session, rv, logger) {
     for (nm in names(r$tcl)) tcl[[nm]] <- r$tcl[[nm]]
     tcl$render_count <- isolate(tcl$render_count) + 1L
     rv$provenance$trend_clusters <- r$provenance
+    # the membership threshold only filters the plot (not part of the step); the
+    # label-free record has always named it membership_thresh
+    .thr <- if (isTRUE(r$provenance$from_cache)) "membership_thresh" else "membership_threshold"
+    rv$provenance$trend_clusters[[.thr]] <- tcl$membership_thresh
     tcl$script <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
     logger(paste0(tag, ": Done  -  ", nrow(r$tcl$zscore_wide), " proteins, k=", r$k))
   }

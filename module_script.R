@@ -68,8 +68,14 @@ osmss_script_dependencies <- function(names, env = globalenv()) {
     m   <- unique(sub("::$", "", regmatches(txt, gregexpr("[A-Za-z][A-Za-z0-9.]*::", txt))[[1]]))
     pkgs <- c(pkgs, m[vapply(m, function(p) nzchar(system.file(package = p)), logical(1))])
   }
+  # packages that do the work behind another one (installed ones only)
+  for (p in intersect(names(.SCRIPT_IMPLIED_PKGS), pkgs))
+    pkgs <- c(pkgs, Filter(function(q) nzchar(system.file(package = q)), .SCRIPT_IMPLIED_PKGS[[p]]))
   list(objects = found, packages = setdiff(unique(pkgs), .SCRIPT_BASE_PKGS))
 }
+# clusterProfiler's GSEA runs in DOSE (and fgsea, when installed); newer msigdbr
+# keeps its data in msigdbdf.
+.SCRIPT_IMPLIED_PKGS <- list(clusterProfiler = c("DOSE", "fgsea"), msigdbr = "msigdbdf")
 
 # Packages a script needs, with the version the analysis ran with (from the log;
 # else the installed one) and where to get them.
@@ -105,6 +111,12 @@ osmss_script_dependencies <- function(names, env = globalenv()) {
   paste0(nm, " <- ", .script_deparse(obj))
 }
 
+# What a page's Script tab says when the result shown has no step record.
+OSMSS_SCRIPT_NO_RECORD <- paste0("OSMSS has no step record for this result, so it cannot write its script. ",
+  "This happens for an experiment saved before OSMSS 4.0, when the uploaded file could not be read again at ",
+  "Summarize, or when the data were summarized again after this result was made. Upload and summarize the ",
+  "data again, or run the analysis again, to get it.")
+
 # The script behind step `target` of `log`. Returns list(functions, run) as
 # text, or list(error = "...") when the log cannot give a complete script.
 osmss_script <- function(log, target, env = globalenv()) {
@@ -114,7 +126,9 @@ osmss_script <- function(log, target, env = globalenv()) {
       "not be read again at Summarize (for example after a page reload). Upload the data again and ",
       "summarize to get the script.")))
   ids <- vapply(log$steps, `[[`, "", "id")
-  if (!(target %in% ids)) return(list(error = "Run the analysis to see its script."))
+  if (!(target %in% ids)) return(list(error = paste0("The data were summarized again (or the analysis was ",
+    "run again) after this result was made, so the step record no longer holds it. Run the analysis again ",
+    "to see its script.")))
   steps <- osmss_log_chain(log, target)
   sids  <- vapply(steps, `[[`, "", "id")
   srcs  <- unlist(lapply(steps, function(s) vapply(s$from, function(r) r$step, "")))

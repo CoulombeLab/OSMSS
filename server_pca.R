@@ -199,8 +199,7 @@ server_pca <- function(input, output, session, rv, logger) {
   scriptServer("pca_script",
     log_fn    = reactive({ t <- pca_rv$script; if (is.null(t)) NULL else rv[[t$key]] }),
     target_fn = reactive(pca_rv$script$id),
-    note_fn   = reactive(if (!is.null(pca_rv$pca_result) && is.null(pca_rv$script))
-      "OSMSS has no record of the steps behind this PCA (data saved before OSMSS 4.0, or a summary made without a step record), so it cannot write its script. Upload and summarize the data again to get it." else NULL))
+    note_fn   = reactive(if (!is.null(pca_rv$pca_result) && is.null(pca_rv$script)) OSMSS_SCRIPT_NO_RECORD else NULL))
   .pca_extra_cols <- function(df) if (is.null(df)) character(0) else
     setdiff(names(df), c(grep("^PC[0-9]+$", names(df), value = TRUE), "Sample", "Group", "hover"))
 

@@ -3917,7 +3917,7 @@ heatmap_compute <- function(prep, n_top = 50, selected_genes = character(0), avg
                         scale_mode = hm_scale_mode, na_display = prep$na_display %||% "zero")
   ho <- heatmap_order_matrix(sub_mat, col_mode, out$plot_args$col_groups, hm_scale_mode,
                              out$plot_args$na_display, log_fn = logger)
-  out$ordered <- ho$z_mat
+  out$ordered <- ho   # the plot reuses this order (build_heatmap_plotly(ordered = ))
   # A row count is not proof the clustering succeeded: use the flags
   if (!is.null(ho)) {
     out$prov$row_clustering <- if (isTRUE(ho$row_clustering_applied)) "hierarchical (ward.D2, euclidean)"
@@ -4510,7 +4510,7 @@ tmt_protein_level_data <- function(summary) {
 # Trend Clusters page). cache = the TMT summary; cond_order = the conditions in
 # trajectory order (>= 3); fuzzy c-means with seed 42. Returns out$tcl (the
 # page's tables), out$provenance, out$notes, out$k; or list(error).
-tcl_compute_tmt <- function(cache, cond_order, k = 6L, membership_thresh = 0.5,
+tcl_compute_tmt <- function(cache, cond_order, k = 6L,
                             missing_mode = "omit", logger = message) {
   out <- list(tcl = list(), notes = character(0))
   pld <- tmt_protein_level_data(cache)
@@ -4901,7 +4901,6 @@ tcl_compute_tmt <- function(cache, cond_order, k = 6L, membership_thresh = 0.5,
     inclusion_rule       = paste0(
       "a condition mean requires >=", round(.tcl_min_rep_frac * 100),
       "% valid replicates; clustering requires a supported mean in every condition"),
-    membership_threshold = membership_thresh,
     zscore_transform     = TRUE,
     n_proteins_clustered = nrow(zscore_mat),
     n_clusters           = k,
@@ -4924,7 +4923,7 @@ tcl_compute_tmt <- function(cache, cond_order, k = 6L, membership_thresh = 0.5,
 # condition; optional SD prefilter (min_sd, log2); fuzzy c-means, seed 42, and
 # a Xie-Beni scan of k = 2..10 that is reported only.
 tcl_compute_dia <- function(cache, cond_groups, cond_order = NULL, k = 6L,
-                            membership_thresh = 0.5, min_sd = 0, logger = message) {
+                            min_sd = 0, logger = message) {
   out <- list(tcl = list(), notes = character(0))
   grps        <- cond_groups
   mat         <- cache$protein_matrix
@@ -5137,7 +5136,6 @@ tcl_compute_dia <- function(cache, cond_groups, cond_order = NULL, k = 6L,
     k_validity_index     = "Xie-Beni",
     k_validity_scan      = .tcl_k_scan,
     k_validity_min_at    = .tcl_k_best,
-    membership_threshold  = membership_thresh,
     membership_max_median = .tcl_mem_med,
     membership_frac_above_half = .tcl_mem_frac,
     condition_names      = cond_labels,
@@ -5150,7 +5148,7 @@ tcl_compute_dia <- function(cache, cond_groups, cond_order = NULL, k = 6L,
 # Trend Clusters on label-free proteins (summary of the upload wizard; moved
 # from the page). Condition means of the protein-level values, z-scored;
 # fuzzy c-means with seed 42 (OSMSS 4.0: the label-free route was unseeded).
-tcl_compute_lf <- function(cache, cond_groups, k = 6L, membership_thresh = 0.5,
+tcl_compute_lf <- function(cache, cond_groups, k = 6L,
                            pipeline = NULL, ip_sub = NULL, igg_conditions = character(0),
                            logger = message) {
   out <- list(tcl = list(), notes = character(0))
@@ -5244,7 +5242,10 @@ tcl_compute_lf <- function(cache, cond_groups, k = 6L, membership_thresh = 0.5,
     e1071::cmeans(zscore_mat, centers = k, m = m_est,
                   method = "cmeans", dist = "euclidean")
   }, error = function(e) e)
-  if (inherits(cl, "error")) return(list(error = paste0("Clustering failed: ", conditionMessage(cl))))
+  if (inherits(cl, "error")) {
+    logger(paste0("TrendClusters [Cache]: cmeans error: ", conditionMessage(cl)))
+    return(list(error = paste0("Clustering failed: ", conditionMessage(cl))))
+  }
   clusters    <- cl$cluster
   memberships <- cl$membership
   result <- build_cluster_long_df(zscore_mat, prot_accessions, gene_names_v,
@@ -5304,7 +5305,6 @@ tcl_compute_lf <- function(cache, cond_groups, k = 6L, membership_thresh = 0.5,
     ebn_ref_proteins   = cache$ebn_ref_vector %||% character(0),
     lod_n_imputed      = cache$lod_n_imputed %||% 0L,
     igg_conditions     = igg_conditions %||% character(0),
-    membership_thresh  = membership_thresh,
     clustering_method  = "fuzzy c-means (e1071::cmeans)",
     fuzzifier          = round(m_est, 3),
     rng_seed           = 42L,
@@ -5428,8 +5428,9 @@ heatmap_order_matrix <- function(mat, col_order_mode = "cluster", col_groups = N
 build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
                                  col_order_mode = "cluster", col_groups = NULL,
                                  scale_mode = "zscore", na_display = "zero",
-                                 log_fn = message) {
-  ho <- heatmap_order_matrix(mat, col_order_mode, col_groups, scale_mode, na_display, log_fn)
+                                 log_fn = message, ordered = NULL) {
+  # ordered: heatmap_order_matrix()'s result for this matrix, when already made
+  ho <- ordered %||% heatmap_order_matrix(mat, col_order_mode, col_groups, scale_mode, na_display, log_fn)
   if (is.null(ho)) return(NULL)
   is_zscore_display <- scale_mode %in% c("zscore", "zscore_pre")
   z_mat <- ho$z_mat
@@ -11034,9 +11035,15 @@ gsea_gene_sets <- function(species = "Homo sapiens", db_species = "HS", collecti
     })
     if (!is.null(cached)) {
       logger(paste0("GSEA: Using cached gene sets from ", cached$download_date))
-      return(cached$data)
+      gs <- cached$data
+      attr(gs, "osmss_source") <- list(saved = as.character(cached$download_date),
+                                       msigdbr = cached$msigdbr_version %||% NA_character_)
+      return(gs)
     }
   }
+  # Outside OSMSS (no saved copy): msigdbr downloads the gene sets on first use
+  # (internet needed) and keeps them for later runs.
+  .msig_v <- tryCatch(as.character(utils::packageVersion("msigdbr")), error = function(e) NA_character_)
   gene_sets <- tryCatch({
     args <- list(species = species)
     if (db_species != "HS") args$db_species <- db_species
@@ -11050,21 +11057,42 @@ gsea_gene_sets <- function(species = "Homo sapiens", db_species = "HS", collecti
   if (is.null(gene_sets) || nrow(gene_sets) == 0) return(NULL)
   if (!is.null(cache_path)) tryCatch({
     if (!dir.exists(dirname(cache_path))) dir.create(dirname(cache_path), recursive = TRUE)
-    saveRDS(list(data = gene_sets, download_date = Sys.Date()), cache_path)
+    saveRDS(list(data = gene_sets, download_date = Sys.Date(), msigdbr_version = .msig_v), cache_path)
     logger(paste0("GSEA: Cached gene sets to ", cache_path))
   }, error = function(e) {
     logger(paste0("GSEA: Could not cache gene sets: ", e$message))
   })
+  attr(gene_sets, "osmss_source") <- list(saved = NA_character_, msigdbr = .msig_v)
   gene_sets
+}
+
+# What identifies a set of gene sets: how many, a checksum of the
+# set-gene pairs, and where they came from (the app's saved copy and the
+# msigdbr version that made it). Recorded with each GSEA run.
+gsea_gene_set_fingerprint <- function(gene_sets) {
+  t2g <- as.data.frame(gene_sets[, c("gs_name", "gene_symbol")])
+  src <- attr(gene_sets, "osmss_source") %||% list()
+  list(n_sets = length(unique(t2g$gs_name)), n_pairs = nrow(t2g), checksum = rlang::hash(t2g),
+       saved_copy_date = if (is.null(src$saved) || is.na(src$saved)) "none (downloaded for this run)" else src$saved,
+       msigdbr_version = if (is.null(src$msigdbr) || is.na(src$msigdbr)) "not recorded (copy saved before OSMSS 4.0)" else src$msigdbr)
 }
 
 # GSEA Pre-Ranked on a named, decreasingly sorted score vector:
 # clusterProfiler::GSEA, gene sets of 15-500 genes, BH-adjusted, 10 000
 # permutations, seed 42. Returns the clusterProfiler result, or list(error).
+# expect_gene_sets: the fingerprint (gsea_gene_set_fingerprint) of the gene sets
+# OSMSS used; a warning says so when the ones loaded here differ.
 gsea_run <- function(gene_list, species = "Homo sapiens", db_species = "HS", collection = "H",
-                     subcollection = NULL, refresh = FALSE, logger = message) {
+                     subcollection = NULL, refresh = FALSE, expect_gene_sets = NULL, logger = message) {
   gene_sets <- gsea_gene_sets(species, db_species, collection, subcollection, refresh, logger)
   if (is.null(gene_sets)) return(list(error = "No gene sets found for this species/category."))
+  if (!is.null(expect_gene_sets) &&
+      !identical(gsea_gene_set_fingerprint(gene_sets)$checksum, expect_gene_sets$checksum)) {
+    msg <- paste0("The gene sets loaded here differ from those OSMSS used (", expect_gene_sets$n_sets,
+                  " sets, saved ", expect_gene_sets$saved_copy_date %||% "?", " with msigdbr ",
+                  expect_gene_sets$msigdbr_version %||% "?", "): the results can differ.")
+    logger(msg); warning(msg, call. = FALSE)
+  }
   term2gene <- gene_sets[, c("gs_name", "gene_symbol")]
   n_sets    <- length(unique(term2gene$gs_name))
   logger(paste0("GSEA: Loaded ", n_sets, " gene sets (", nrow(term2gene), " gene-set pairs)"))
@@ -11338,17 +11366,35 @@ osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = N
   rec <- list(id = id, fn = fn, args = args[setdiff(names(args), names(from))],
               from = from, result_hash = .osmss_hash(res),
               time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  # fingerprints of the result's tables, so a later step given one of them can be checked
+  if (is.list(res) && !is.data.frame(res) && !is.null(names(res))) {
+    tb <- names(res)[vapply(res, function(x) is.data.frame(x) || is.matrix(x), logical(1))]
+    if (length(tb)) rec$part_hashes <- lapply(stats::setNames(tb, tb), function(n) .osmss_hash(res[[n]]))
+  }
   # Check each link: the value passed must be the recorded result of the step
   # it is said to come from (whole results only; memo copies kept for speed are
   # left out). A mismatch is kept in the log and shown in the script.
   .lg  <- shiny::isolate(rv[[key]])
   .sid <- vapply(.lg$steps, `[[`, "", "id")
+  # A source step that is no longer in the log (the data were summarized again
+  # since): the result is not from the recorded data, so it is not recorded.
+  gone <- unique(vapply(from, function(r) r$step, ""))
+  gone <- gone[!gone %in% .sid]
+  if (length(gone)) {
+    if (!is.null(logger)) logger(paste0("[Step log] ", id, ": not recorded; it uses ", paste(gone, collapse = ", "),
+                                        ", which is no longer in the step record (the data changed since)."))
+    return(res)
+  }
   bad <- character(0)
   for (nm in names(from)) {
     r <- from[[nm]]
-    if (length(r$path) || !(r$step %in% .sid) || is.null(args[[nm]])) next
-    if (!identical(.osmss_hash(.osmss_strip_memo(args[[nm]])), .lg$steps[[match(r$step, .sid)]]$result_hash))
-      bad <- c(bad, paste0(nm, " (from ", r$step, ")"))
+    if (!(r$step %in% .sid) || is.null(args[[nm]])) next
+    src  <- .lg$steps[[match(r$step, .sid)]]
+    want <- if (!length(r$path)) src$result_hash
+            else if (length(r$path) == 1L) src$part_hashes[[r$path]]   # a table of that result
+    if (is.null(want)) next
+    if (!identical(.osmss_hash(.osmss_strip_memo(args[[nm]])), want))
+      bad <- c(bad, paste0(nm, " (from ", r$step, if (length(r$path)) paste0(", ", paste(r$path, collapse = "$")), ")"))
   }
   if (length(bad)) {
     rec$link_mismatch <- bad
@@ -11359,7 +11405,14 @@ osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = N
   if (length(big) && !is.null(logger))
     logger(paste0("[Step log] ", id, ": argument(s) ", paste(big, collapse = ", "),
                   " recorded as data, not as a step: the script will be large."))
-  shiny::isolate(rv[[key]] <- osmss_log_add(rv[[key]], rec))
+  # packages loaded since the log began (a page's own, e.g. e1071, clusterProfiler):
+  # their versions as they were when this step ran
+  .lg <- osmss_log_add(.lg, rec)
+  pk  <- setdiff(loadedNamespaces(), c(names(.lg$session$packages), "base", "stats", "utils", "methods",
+                                       "graphics", "grDevices", "datasets"))
+  if (length(pk)) .lg$session$packages <- c(.lg$session$packages,
+    vapply(sort(pk), function(p) tryCatch(as.character(utils::packageVersion(p)), error = function(e) NA_character_), ""))
+  shiny::isolate(rv[[key]] <- .lg)
   res
 }
 
@@ -11368,8 +11421,8 @@ osmss_log_add <- function(log, rec) {
   ids <- vapply(log$steps, `[[`, "", "id")
   old <- match(rec$id, ids)
   if (!is.na(old)) {
-    same <- identical(log$steps[[old]][c("fn", "args", "from", "result_hash")],
-                      rec[c("fn", "args", "from", "result_hash")])
+    same <- identical(log$steps[[old]][c("fn", "args", "from", "result_hash", "link_mismatch")],
+                      rec[c("fn", "args", "from", "result_hash", "link_mismatch")])
     if (same) return(log)
     drop <- c(rec$id, .osmss_log_dependents(log$steps, rec$id))
     log$steps <- log$steps[!(ids %in% drop)]
@@ -11469,13 +11522,28 @@ dia_repair_batch_groups <- function(batch_groups, cond_groups) {
 # data they use, and the step whose result is that summary.
 OSMSS_ROUTE_LOG <- c(dia = "dia_step_log", lf_dda = "lf_step_log", tmt = "tmt_step_log",
                      dia_ptm = "dia_ptm_step_log", tmt_ptm = "dia_ptm_step_log")
+.osmss_summary_candidates <- function(route)
+  switch(route, dia = c("covariates", "advanced", "summarize"), lf_dda = c("gene names", "finish"),
+         tmt = c("covariates", "finish"), dia_ptm = , tmt_ptm = c("covariates", "advanced", "summarize"),
+         character(0))
 osmss_summary_step <- function(log, route) {
   ids  <- vapply(log$steps %||% list(), `[[`, "", "id")
-  cand <- switch(route, dia = c("covariates", "advanced", "summarize"), lf_dda = c("gene names", "finish"),
-                 tmt = c("covariates", "finish"), dia_ptm = , tmt_ptm = c("covariates", "advanced", "summarize"),
-                 character(0))
+  cand <- .osmss_summary_candidates(route)
   hit <- intersect(cand, ids)
   if (length(hit)) hit[1] else NULL
+}
+# Of the candidate steps (in order of preference) in the log, the one whose
+# recorded result is `value` (the data a page or test is given); the first
+# candidate present when none matches (the link check then reports it).
+osmss_source_step <- function(log, candidates, value) {
+  ids  <- vapply(log$steps %||% list(), `[[`, "", "id")
+  cand <- intersect(candidates, ids)
+  if (!length(cand)) return(NULL)
+  if (length(cand) > 1L && !is.null(value)) {
+    h <- .osmss_hash(.osmss_strip_memo(value))
+    for (cid in cand) if (identical(log$steps[[match(cid, ids)]]$result_hash, h)) return(cid)
+  }
+  cand[1]
 }
 # Runs a page's analysis fn(args) as a logged step on the summary of `route`
 # (args[[cache_arg]] must be that summary). Returns list(result, key, id): key
@@ -11483,7 +11551,8 @@ osmss_summary_step <- function(log, route) {
 # (then the analysis runs as before, unrecorded).
 osmss_page_step <- function(rv, route, id, fn, args, cache_arg = "cache", logger = NULL) {
   key <- if (!is.null(route) && route %in% names(OSMSS_ROUTE_LOG)) OSMSS_ROUTE_LOG[[route]] else NULL
-  src <- if (!is.null(key)) osmss_summary_step(shiny::isolate(rv[[key]]), route) else NULL
+  src <- if (!is.null(key) && !is.null(osmss_summary_step(shiny::isolate(rv[[key]]), route)))
+    osmss_source_step(shiny::isolate(rv[[key]]), .osmss_summary_candidates(route), args[[cache_arg]]) else NULL
   if (is.null(src)) {
     f <- get(fn, mode = "function")
     if (!is.null(logger) && "logger" %in% names(formals(f))) args$logger <- logger

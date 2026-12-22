@@ -2502,14 +2502,17 @@ title = tags$a(
               tags$div(class = "fw-bold mb-2", icon("star"),
                        paste0(" New in OSMSS ", OSMSS_VERSION, ", after peer review")),
               # Items as HTML so no space appears between the bold name and the colon.
-              # "Script" describes A8 (reviewer point R1): check its wording when that tab lands.
+              # "Script" describes A8 (reviewer point R1): keep the list of pages in step with the Script tabs.
               tags$ul(class = "mb-2 ps-3 small",
                 tags$li(HTML(paste0("<b>Quality Control page</b> (Explore Data &gt; Quality Control, for proteins ",
                   "and for phospho data): intensity distributions before and after normalization, each sample ",
                   "against the median sample, missing values, sample correlation and variability per condition; ",
                   "&ldquo;Look at the data&rdquo; in the upload wizards."))),
-                tags$li(HTML(paste0("<b>Script</b>: next to the methods text, the R code of each analysis, from ",
-                  "your files to the result, with the OSMSS functions it uses, to check or rerun it outside OSMSS."))),
+                tags$li(HTML(paste0("<b>Script</b>: for differential expression (proteins and phosphosites), ",
+                  "quality control, PCA, heatmaps, trend clusters and GSEA, the R code that reruns the analysis ",
+                  "from your files to the result, with your choices and the OSMSS functions it uses, to check or ",
+                  "rerun it outside OSMSS. Plots are not included; the N=1, phospho trend, single-site and kinase ",
+                  "pages and SAINTexpress have none yet."))),
                 tags$li(HTML(paste0("<b>Covariates</b>: add known sample properties (sex, age, disease stage) to ",
                   "the statistical model in the upload wizard&rsquo;s Pairing &amp; Covariates step."))),
                 tags$li(HTML(paste0("<b>Advanced settings</b> (optional, in every upload wizard): other ",
