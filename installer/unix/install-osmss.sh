@@ -508,7 +508,7 @@ make_shortcut() {
   <key>CFBundleName</key><string>OSMSS</string>
   <key>CFBundleDisplayName</key><string>OSMSS</string>
   <key>CFBundleIdentifier</key><string>org.osmss.launcher</string>
-  <key>CFBundleVersion</key><string>3.1</string>
+  <key>CFBundleVersion</key><string>4.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>OSMSS</string>
   <key>CFBundleIconFile</key><string>OSMSS</string>
@@ -592,7 +592,7 @@ fi
 # ----------------------------------------------------------------------------------------
 case "$OS" in Darwin|Linux) ;; *) die "This installer is for macOS and Linux. On Windows, use 'Install OSMSS (Windows).cmd'." ;; esac
 clear 2>/dev/null || true
-printf '%sOSMSS Setup%s (One Stop MS Shop, version 3.1)\n' "$B" "$N"
+printf '%sOSMSS Setup%s (One Stop MS Shop, version 4.0)\n' "$B" "$N"
 say "This installs OSMSS, a no-code R Shiny application for quantitative proteomics. It will:"
 say "  1. copy OSMSS to a folder you choose,"
 say "  2. check that R $MIN_R or later is installed,"
