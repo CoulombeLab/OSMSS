@@ -13,7 +13,7 @@ OSMSS_RELEASE_DATE <- "12/22/26"
 # resubmission/release: OSMSS_DOI - the Zenodo DOI of THIS version (not the
 # all-versions DOI, which moves to the newest release).
 OSMSS_URL <- "https://github.com/CoulombeLab/OSMSS"
-OSMSS_DOI <- NA_character_
+OSMSS_DOI <- "10.5281/zenodo.25537336"  # OSMSS 4.0 (v4.0.0 release)
 # Lowest package versions OSMSS 4.0 accepts (also in installer/install_packages.R). limma 3.62.0 brought the
 # empirical Bayes estimate the 4.0 benchmarks used; older limma gives (slightly) different P values whenever
 # proteins have different numbers of values. The app warns at start when an older copy is loaded.
@@ -30,7 +30,8 @@ osmss_citation_sentence <- function(version = OSMSS_VERSION) {
   v <- as.character(version %||% OSMSS_VERSION)[1]
   if (is.na(v) || !nzchar(v)) v <- OSMSS_VERSION
   where <- OSMSS_URL
-  if (!is.na(OSMSS_DOI) && nzchar(OSMSS_DOI)) where <- paste0(where, "; archived version: doi:", OSMSS_DOI)
+  # the DOI archives THIS version's code only: a text for an analysis made with another version gets no DOI
+  if (!is.na(OSMSS_DOI) && nzchar(OSMSS_DOI) && identical(v, OSMSS_VERSION)) where <- paste0(where, "; archived version: doi:", OSMSS_DOI)
   paste0("Data were analyzed with OSMSS (One Stop MS Shop) v", v, ", available at ", where, ".")
 }
 

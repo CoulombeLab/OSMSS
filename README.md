@@ -399,7 +399,7 @@ Please also cite the methods OSMSS ran for you. The generated methods text for e
 - Scansite
 - 14-3-3-Pred
 
-**Software archive:** every OSMSS release is archived on Zenodo with its own DOI. To cite all versions, or always the latest one, use [doi:10.5281/zenodo.24170666](https://doi.org/10.5281/zenodo.24170666); the record lists the DOI of each version. OSMSS 3.1: [doi:10.5281/zenodo.24170667](https://doi.org/10.5281/zenodo.24170667). GitHub's **Cite this repository** button, in the repository's sidebar, gives the citation in several formats.
+**Software archive:** every OSMSS release is archived on Zenodo with its own DOI. To cite all versions, or always the latest one, use [doi:10.5281/zenodo.24170666](https://doi.org/10.5281/zenodo.24170666); the record lists the DOI of each version. OSMSS 4.0: [doi:10.5281/zenodo.25537336](https://doi.org/10.5281/zenodo.25537336). OSMSS 3.1: [doi:10.5281/zenodo.24170667](https://doi.org/10.5281/zenodo.24170667). GitHub's **Cite this repository** button, in the repository's sidebar, gives the citation in several formats.
 
 ---
 
