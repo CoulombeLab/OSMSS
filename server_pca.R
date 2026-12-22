@@ -184,19 +184,23 @@ server_pca <- function(input, output, session, rv, logger) {
   # =========================================================================
   # RUN PCA - Dispatcher
   # =========================================================================
-  # Uncorrected PCA tab: kept whenever batch or covariates were removed from the
-  # main PCA, so the two can be compared. mat_ps: samples x features, before.
-  .pca_save_uncorrected <- function(mat_ps, groups, batch, covs, cc, labels = rownames(mat_ps)) {
-    if (!isTRUE(cc$batch_removed) && !isTRUE(cc$covariates_removed)) {
-      pca_rv$pca_result_de <- NULL; pca_rv$pca_scores_de <- NULL; return(invisible())
-    }
-    pr <- prcomp(mat_ps, center = TRUE, scale. = FALSE)
-    sc <- as.data.frame(pr$x)
-    sc$Sample <- labels; sc$Group <- groups
-    if (isTRUE(cc$batch_removed)) sc$Batch <- batch
-    sc <- pca_add_covariate_cols(sc, covs, rownames(mat_ps))
-    pca_rv$pca_result_de <- pr; pca_rv$pca_scores_de <- sc
+  # A PCA step's result into the page, and its step for the Script tab. The
+  # uncorrected PCA is kept whenever batch or covariates were removed from the
+  # main PCA, so the two can be compared ("Uncorrected PCA" tab).
+  .pca_store <- function(r, st) {
+    pca_rv$pca_result    <- r$pca_result
+    pca_rv$pca_scores    <- r$pca_scores
+    pca_rv$pca_mat       <- r$pca_mat
+    pca_rv$cv_groups     <- r$cv_groups
+    pca_rv$pca_result_de <- r$uncorrected$result
+    pca_rv$pca_scores_de <- r$uncorrected$scores
+    pca_rv$script <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
   }
+  scriptServer("pca_script",
+    log_fn    = reactive({ t <- pca_rv$script; if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(pca_rv$script$id),
+    note_fn   = reactive(if (!is.null(pca_rv$pca_result) && is.null(pca_rv$script))
+      "OSMSS has no record of the steps behind this PCA (data saved before OSMSS 4.0, or a summary made without a step record), so it cannot write its script. Upload and summarize the data again to get it." else NULL))
   .pca_extra_cols <- function(df) if (is.null(df)) character(0) else
     setdiff(names(df), c(grep("^PC[0-9]+$", names(df), value = TRUE), "Sample", "Group", "hover"))
 
@@ -218,6 +222,7 @@ server_pca <- function(input, output, session, rv, logger) {
     pca_rv$pca_mat    <- NULL
     pca_rv$cv_groups  <- NULL
     pca_rv$pending    <- NULL
+    pca_rv$script     <- NULL
 
     cache <- rv$lf_master_cache
     meta  <- rv$lf_master_cache_meta
@@ -261,77 +266,34 @@ server_pca <- function(input, output, session, rv, logger) {
       }
       shinyjs::disable("pca_run_btn")
       on.exit(shinyjs::enable("pca_run_btn"), add = TRUE)
-      withProgress(message = "Running TMT PCA (Limma)...", value = 0, {
-        incProgress(0.3, detail = "Building matrix...")
-        pm <- lc$protein_matrix   # proteins × channels
-        # exclude Norm (bridge) channels
-        use_chans <- ann$ColumnName[!ann$Condition %in% "Norm"]
-        use_chans <- intersect(use_chans, colnames(pm))
-        mat <- t(pm[, use_chans, drop = FALSE])  # samples × proteins
-        sample_groups <- ann$Condition[match(rownames(mat), ann$ColumnName)]
-        valid_cols <- colSums(is.na(mat)) == 0
-        mat <- mat[, valid_cols, drop = FALSE]
-        if (ncol(mat) < 2 || nrow(mat) < 3) {
-          showNotification("Too few valid proteins/samples.", type = "error"); return()
-        }
-        incProgress(0.5, detail = "Computing PCA...")
-
-        # ── Multi-plex batch correction for visualization ────────────────────
-        # For designs with ≥2 plexes, save an uncorrected PCA (→ pca_result_de /
-        # pca_scores_de shown in the "Uncorrected PCA" tab), then apply
-        # limma::removeBatchEffect with Mixture as batch factor for the main tab.
-        mixture_vec <- ann$Mixture[match(rownames(mat), ann$ColumnName)]
-        n_plexes    <- length(unique(mixture_vec[!is.na(mixture_vec)]))
-        did_bc_tmt  <- FALSE
-        # See tmt_plex_correctable(): with the Norm channels dropped, a plex holding
-        # one sample cannot have its offset separated from that sample's own value.
-        plex_ok_pca <- tmt_plex_correctable(mixture_vec)
-        if (n_plexes >= 2 && !plex_ok_pca)
-          logger(paste0("PCA [TMT limma]: plex batch correction skipped  -  at least one ",
-                        "plex holds a single non-reference channel (correction would set ",
-                        "each such sample to its condition mean)."))
-
-        # Plex (multi-plex) and covariate correction, display only; conditions kept
-        .bt  <- if (n_plexes >= 2 && plex_ok_pca) paste("Plex", mixture_vec) else NULL
-        .covs <- lc$covariates
-        .cc  <- pca_display_correct(mat, sample_groups, .bt, .covs,
-                                    logger = function(m) logger(paste0("PCA [TMT limma]: ", m)))
-        .pca_save_uncorrected(mat, sample_groups, .bt, .covs, .cc)
-        mat        <- .cc$mat
-        did_bc_tmt <- isTRUE(.cc$batch_removed)
-        if (did_bc_tmt)
-          logger(paste0("PCA [TMT limma]: plex batch correction applied (", n_plexes, " plexes)."))
-
-        pca_out   <- prcomp(mat, center = TRUE, scale. = FALSE)
-        scores_df <- as.data.frame(pca_out$x)
-        scores_df$Sample <- rownames(scores_df)
-        scores_df$Group  <- sample_groups
-        if (!is.null(.bt)) scores_df$Batch <- .bt
-        scores_df <- pca_add_covariate_cols(scores_df, .covs, rownames(mat))
-        pca_rv$pca_result <- pca_out
-        pca_rv$pca_scores <- scores_df
-        pca_rv$pca_mat    <- mat
-        pca_rv$cv_groups  <- split(rownames(mat), sample_groups)
-        .pca_var <- summary(pca_out)$importance[2, ] * 100
+      withProgress(message = "Running TMT PCA (Limma)...", value = 0.3, {
+        # OSMSS 4.0 (A8): one logged step (pca_compute_tmt, global.R)
+        st <- osmss_page_step(rv, "tmt", "pca", "pca_compute_tmt", args = list(cache = lc),
+                              logger = function(m) logger(paste0("PCA [TMT limma]: ", m)))
+        r <- st$result
+        if (!is.null(r$error)) { showNotification(r$error, type = if (grepl("conditions", r$error)) "warning" else "error"); return() }
+        if (r$batch_removed)
+          logger(paste0("PCA [TMT limma]: plex batch correction applied (", r$n_plexes, " plexes)."))
+        .pca_store(r, st)
         rv$provenance$pca <- list(
           source          = "tmt",
           pipeline        = "tmt",
           pipeline_label  = "TMT quantitative proteomics pipeline",
           route           = rv$tmt_analysis_route,
-          n_samples       = as.numeric(nrow(mat)),
-          n_proteins      = as.numeric(ncol(mat)),
+          n_samples       = as.numeric(r$n_samples),
+          n_proteins      = as.numeric(r$n_proteins),
           centering       = TRUE,
           scaling         = FALSE,
-          batch_corrected = did_bc_tmt,
-          covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
-          pc1_var         = as.numeric(.pca_var[1]),
-          pc2_var         = as.numeric(.pca_var[min(2, length(.pca_var))]),
-          condition_names = as.character(unique(scores_df$Group)),
+          batch_corrected = r$batch_removed,
+          covariates_removed = r$covariates_removed,
+          pc1_var         = as.numeric(r$var_explained[1]),
+          pc2_var         = as.numeric(r$var_explained[min(2, length(r$var_explained))]),
+          condition_names = as.character(unique(r$pca_scores$Group)),
           software_used   = "prcomp (base R)"
         )
-        incProgress(0.2)
+        incProgress(0.7)
+        logger(paste0("PCA [TMT limma]: Done. ", r$n_samples, " samples, ", r$n_proteins, " proteins."))
       })
-      logger(paste0("PCA [TMT limma]: Done. ", nrow(mat), " samples, ", ncol(mat), " proteins."))
       return()
     }
 
@@ -418,6 +380,7 @@ server_pca <- function(input, output, session, rv, logger) {
 
       pca_rv$pca_result <- pca_out
       pca_rv$pca_scores <- scores_df
+      pca_rv$script     <- NULL   # older TMT route: no step record
       pca_rv$pca_mat    <- mat
       pca_rv$cv_groups  <- split(rownames(mat), sample_groups)
 
@@ -459,78 +422,34 @@ server_pca <- function(input, output, session, rv, logger) {
     shinyjs::disable("pca_run_btn")
     on.exit(shinyjs::enable("pca_run_btn"), add = TRUE)
 
-    mat  <- rv$dia_master_cache$protein_matrix
     grps <- rv$dia_cond_groups
-    cond_map <- setNames(
-      rep(names(grps), vapply(grps, length, integer(1))),
-      unlist(grps)
-    )
-    use_samps <- intersect(colnames(mat), unlist(grps))
-    mat <- mat[, use_samps, drop = FALSE]
-
     withProgress(message = "Running DIA PCA...", value = 0.2, {
-      # Row-median impute NAs
-      mat <- t(apply(mat, 1, function(r) {
-        med <- median(r, na.rm = TRUE)
-        r[is.na(r)] <- med
-        r
-      }))
-      mat <- mat[complete.cases(mat), , drop = FALSE]
-      n_prots <- nrow(mat)
-
-      # Batch and covariate correction (display only; conditions kept)
-      batch_vec <- NULL
-      if (isTRUE(rv$dia_batch_corrected) && !is.null(rv$dia_batch_groups)) {
-        bat_map <- setNames(
-          rep(names(rv$dia_batch_groups),
-              vapply(rv$dia_batch_groups, length, integer(1))),
-          unlist(rv$dia_batch_groups)
-        )
-        batch_vec <- unname(bat_map[colnames(mat)])
-      }
-      .covs <- rv$dia_master_cache$covariates
-      .cc <- pca_display_correct(t(mat), cond_map[colnames(mat)], batch_vec, .covs,
-                                 logger = function(m) logger(paste0("[PCA DIA] ", m)))
-      .pca_save_uncorrected(t(mat), cond_map[colnames(mat)], batch_vec, .covs, .cc)
-      mat <- t(.cc$mat)
-      incProgress(0.5)
-
-      pca_res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
-      var_exp <- summary(pca_res)$importance[2, ] * 100
-
-      pca_df <- as.data.frame(pca_res$x[, 1:min(2, ncol(pca_res$x))])
-      pca_df$Sample <- rownames(pca_df)
-      pca_df$Group  <- cond_map[pca_df$Sample]   # rename Condition -> Group for LF DDA compat
-      if (!is.null(batch_vec)) pca_df$Batch <- batch_vec
-      pca_df <- pca_add_covariate_cols(pca_df, .covs, pca_df$Sample)
-
-      # t(mat): rows=samples, cols=proteins — expected format for pca_rv$pca_mat
-      mat_sp <- t(mat)
-
-      pca_rv$pca_result <- pca_res
-      pca_rv$pca_scores <- pca_df
-      pca_rv$pca_mat    <- mat_sp
-      pca_rv$cv_groups  <- lapply(grps, function(s) intersect(s, colnames(mat)))
-
+      # OSMSS 4.0 (A8): one logged step (pca_compute_dia, global.R)
+      st <- osmss_page_step(rv, "dia", "pca", "pca_compute_dia",
+        args = list(cache = rv$dia_master_cache, cond_groups = grps,
+                    batch_groups = if (isTRUE(rv$dia_batch_corrected)) rv$dia_batch_groups else NULL),
+        logger = function(m) logger(paste0("[PCA DIA] ", m)))
+      r <- st$result
+      .pca_store(r, st)
       rv$provenance$pca <- list(
         source          = "dia",
         pipeline        = "dia",
         pipeline_label  = "DIA proteomics pipeline",
-        n_proteins      = n_prots,
-        n_samples       = ncol(mat),
-        batch_corrected = isTRUE(.cc$batch_removed),
-        covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
+        n_proteins      = r$n_proteins,
+        n_samples       = r$n_samples,
+        batch_corrected = r$batch_removed,
+        covariates_removed = r$covariates_removed,
         centering       = TRUE,
         scaling         = FALSE,
-        pc1_var         = round(var_exp[1], 1),
-        pc2_var         = round(var_exp[min(2, length(var_exp))], 1),
+        pc1_var         = round(r$var_explained[1], 1),
+        pc2_var         = round(r$var_explained[min(2, length(r$var_explained))], 1),
         condition_names = names(grps),
         software_used   = "prcomp (base R)"
       )
-      incProgress(0.3)
+      incProgress(0.8)
     })
-    logger(paste0("[PCA DIA] Completed: ", n_prots, " proteins, ",
-                  length(use_samps), " samples."))
+    logger(paste0("[PCA DIA] Completed: ", r$n_proteins, " proteins, ",
+                  r$n_input_samples, " samples."))
   }
 
   # =========================================================================
@@ -611,154 +530,33 @@ server_pca <- function(input, output, session, rv, logger) {
     grps          <- rv$lf_cond_groups
 
     withProgress(message = "PCA \u2014 From Cache...", value = 0, {
-      incProgress(0.2, detail = "Pivoting protein-level data...")
-
-      # Pivot ProteinLevelData to wide matrix (rows = proteins, cols = runs)
-      pld_wide <- tryCatch(
-        tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
-                           names_from = "RUN", values_from = "LogIntensities"),
-        error = function(e) NULL
-      )
-      if (is.null(pld_wide)) {
-        showNotification("Cache pivot failed — try re-summarizing.", type = "error")
-        return()
-      }
-
-      proteins_v <- pld_wide$Protein
-      mat <- as.matrix(pld_wide[, -1])
-      rownames(mat) <- proteins_v
-      # Row count as pivoted, before complete-case selection and before the
-      # column-median fill below. provenance$n_prots_input used to be read off
-      # mat at the end, which is a post-filter count under an "input" name.
-      .n_prots_raw <- nrow(mat)
-
-      # Build run-to-label map from ProteinLevelData metadata
-      run_label_map <- unique(pld[, c("RUN", "GROUP", "SUBJECT")])
-      run_to_label <- setNames(as.character(run_label_map$SUBJECT),
-                               as.character(run_label_map$RUN))
-      run_to_group <- setNames(as.character(run_label_map$GROUP),
-                               as.character(run_label_map$RUN))
-
-      incProgress(0.4, detail = "Filtering & imputing...")
-      # IP/AP-MS: presence/absence IS the result, so select complete cases
-      # instead of filling gaps. Gated on the experiment type (rv$lf_pipeline),
-      # not on SAINT identifiers: the ProDA IP route sets a ProDA pipeline_label
-      # and de_engine "proda", so the old string test never
-      # fired for it and the route silently fell through to imputation. The
-      # original SAINT test is OR-ed in so that route cannot regress. Other
-      # routes (global LF) reach the block unchanged.
+      incProgress(0.2, detail = "Running PCA...")
+      # IP/AP-MS: presence/absence IS the result, so complete cases instead of
+      # filling gaps. Gated on the experiment type (rv$lf_pipeline); the original
+      # SAINT test is OR-ed in so that route cannot regress.
       .is_ip_route_pca <- identical(isolate(rv$lf_pipeline) %||% "", "ip") ||
         identical(cache$pipeline_label, "IP (SAINTexpress)")
-      .n_prots_complete_case <- NA_integer_
-      if (.is_ip_route_pca) {
-        mat <- mat[stats::complete.cases(mat), , drop = FALSE]
-        .n_prots_complete_case <- nrow(mat)
-        logger(paste0("PCA [Cache]: IP complete-case selection \u2014 ",
-                      nrow(mat), " proteins (no imputation)"))
-      }
-      # Column-median (per-sample) imputation for remaining NAs. This loop is
-      # UNCONDITIONAL: it runs on every route. On IP routes it is a no-op only
-      # because complete.cases() above already removed every NA. It is not
-      # skipped, and it fills whatever any earlier missing-value handling left.
-      # Cells fabricated by the fill below. Unlike the heatmap path, valid_r /
-      # mat_clean RETAINS these rows, so they reach prcomp as well as the batch
-      # model. Counted before the loop mutates mat.
-      .n_prebatch_imputed_pca <- as.integer(sum(is.na(mat)))
-      for (ci in seq_len(ncol(mat))) {
-        na_m  <- is.na(mat[, ci])
-        if (any(na_m)) mat[na_m, ci] <- median(mat[!na_m, ci], na.rm = TRUE)
-      }
-      if (.n_prebatch_imputed_pca > 0L)
-        logger(paste0("PCA [Cache]: column-median fill replaced ",
-                      .n_prebatch_imputed_pca, " missing cell(s); these values",
-                      " reach prcomp and, when enabled, the batch model"))
-      valid_r <- rowSums(is.na(mat)) == 0 & rowSums(is.finite(mat)) == ncol(mat)
-      mat_clean <- mat[valid_r, , drop = FALSE]
-
-      if (nrow(mat_clean) < 3) {
-        showNotification("Too few valid proteins after filtering.", type = "error")
-        return()
-      }
-
-      # Batch correction for visualization (limma::removeBatchEffect)
-      batch_applied <- FALSE
       bg <- rv$lf_batch_groups
-      if (isTRUE(rv$lf_batch_corrected) && !is.null(bg) && length(bg) >= 2) {
+      .bg_on <- isTRUE(rv$lf_batch_corrected) && !is.null(bg) && length(bg) >= 2
+      if (.bg_on) {
         if (notify_missing_pkgs("limma", "PCA batch correction")) return()
         require_pkg("limma")
-        cn_clean <- colnames(mat_clean)
-
-        # Remap batch groups: the user assigned original PD column names, but the
-        # ProDA PLD uses synthesised sample_name keys (e.g. "Cond1_Rep1").
-        # Use cache$design_df (sample → sample_name) to translate before matching.
-        bg_remapped <- bg
-        design_map  <- cache$design_df
-        if (!is.null(design_map) &&
-            all(c("sample", "sample_name") %in% colnames(design_map))) {
-          col_to_run <- setNames(design_map$sample_name, design_map$sample)
-          bg_remapped <- lapply(bg, function(runs) {
-            mapped <- col_to_run[runs]
-            c(runs[is.na(mapped)], mapped[!is.na(mapped)])
-          })
-        }
-
-        # Map run IDs → batch labels
-        batch_vec <- rep(NA_character_, length(cn_clean))
-        for (bl in names(bg_remapped)) {
-          batch_vec[cn_clean %in% bg_remapped[[bl]]] <- bl
-        }
-        if (any(is.na(batch_vec)) || length(unique(batch_vec)) < 2) {
-          logger(paste0("PCA [Cache]: batch correction skipped (",
-                        sum(is.na(batch_vec)), " runs unmatched to any batch)"))
-          batch_vec <- NULL
-        }
-      } else batch_vec <- NULL
-
-      # One display-only correction for batch and covariates; the conditions are
-      # kept in the design (OSMSS 3.1 removed batch without protecting them).
-      .lab_cc <- run_to_label[colnames(mat_clean)]
-      .lab_cc[is.na(.lab_cc)] <- colnames(mat_clean)[is.na(.lab_cc)]
-      .grp_cc <- run_to_group[colnames(mat_clean)]
-      .grp_cc[is.na(.grp_cc)] <- "Unknown"
-      .covs <- cache$covariates
-      .cc <- pca_display_correct(t(mat_clean), .grp_cc, batch_vec, .covs,
-                                 logger = function(m) logger(paste0("PCA [Cache]: ", m)))
-      .pca_save_uncorrected(t(mat_clean), .grp_cc, batch_vec, .covs, .cc, labels = .lab_cc)
-      mat_clean <- t(.cc$mat)
-      batch_applied <- isTRUE(.cc$batch_removed)
-      if (batch_applied || isTRUE(.cc$covariates_removed))
-        logger(paste0("PCA [Cache]: removeBatchEffect applied (",
-                      if (batch_applied) paste0(length(unique(batch_vec)), " batches") else "",
-                      if (batch_applied && isTRUE(.cc$covariates_removed)) ", " else "",
-                      if (isTRUE(.cc$covariates_removed)) "covariates" else "", ")"))
-
-      # Match run IDs in column names to labels
-      cn         <- colnames(mat_clean)
-      labels     <- run_to_label[cn]
-      labels[is.na(labels)] <- cn[is.na(labels)]
-      groups_vec <- run_to_group[cn]
-      groups_vec[is.na(groups_vec)] <- "Unknown"
-
-      incProgress(0.6, detail = "Running PCA...")
-
-      mat_t   <- t(mat_clean)
-
-      pca_out <- prcomp(mat_t, center = TRUE, scale. = FALSE)
-
-      pca_rv$pca_result <- pca_out
-      pca_rv$pca_mat    <- mat_t
+      }
+      # OSMSS 4.0 (A8): one logged step (pca_compute_lf, global.R)
+      st <- osmss_page_step(rv, "lf_dda", "pca", "pca_compute_lf",
+        args = list(cache = cache, batch_groups = if (.bg_on) bg else NULL, ip_route = .is_ip_route_pca),
+        logger = function(m) logger(paste0("PCA [Cache]: ", m)))
+      r <- st$result
+      if (!is.null(r$error)) { showNotification(r$error, type = "error"); return() }
+      .pca_store(r, st)
       pca_rv$pipeline   <- isolate(rv$lf_pipeline)
-
-      pca_sdev <- pca_out$sdev
-      pca_var  <- (pca_sdev^2) / sum(pca_sdev^2) * 100
-
-      scores_df <- as.data.frame(pca_out$x)
-      scores_df$Sample <- labels
-      scores_df$Group  <- groups_vec
-      if (!is.null(batch_vec)) scores_df$Batch <- batch_vec
-      scores_df <- pca_add_covariate_cols(scores_df, .covs, colnames(mat_clean))
-      pca_rv$pca_scores <- scores_df
-      pca_rv$cv_groups  <- split(seq_len(nrow(scores_df)), groups_vec)
+      .n_prots_complete_case  <- r$n_prots_complete_case
+      .n_prots_raw            <- r$n_prots_input
+      .n_prebatch_imputed_pca <- r$n_imputed
+      batch_applied <- r$batch_removed
+      pca_var       <- r$var_explained
+      scores_df     <- r$pca_scores
+      mat_t         <- r$pca_mat
 
       # Provenance
       pipeline <- isolate(rv$lf_pipeline); ip_sub <- isolate(rv$lf_ip_sub)
@@ -779,7 +577,7 @@ server_pca <- function(input, output, session, rv, logger) {
         n_samples        = as.numeric(nrow(mat_t)),
         n_proteins       = as.numeric(ncol(mat_t)),
         n_prots_input        = as.numeric(.n_prots_raw),
-        n_prots_after_filter = as.numeric(nrow(mat)),
+        n_prots_after_filter = as.numeric(r$n_prots_after_filter),
         prebatch_imputation_method = "column_median",
         prebatch_n_imputed         = .n_prebatch_imputed_pca,
         # Engine before pipeline label: a global (non-IP) run analysed with the
@@ -804,7 +602,7 @@ server_pca <- function(input, output, session, rv, logger) {
         ebn_ref_proteins = cache$ebn_ref_vector %||% character(0),
         igg_conditions   = rv$lf_igg_conditions %||% character(0),
         batch_corrected  = batch_applied,
-        covariates_removed = if (isTRUE(.cc$covariates_removed)) vapply(.covs, `[[`, "", "name") else NULL,
+        covariates_removed = r$covariates_removed,
         centering        = TRUE, scaling = FALSE,
         pc1_var          = round(pca_var[1], 1),
         pc2_var          = round(pca_var[2], 1),

@@ -39,27 +39,40 @@ server_qc <- function(input, output, session, rv, logger) {
                  selected = if (!is.null(cur) && cur %in% ch) cur else qc_default())
   })
 
-  qc_data <- reactive({
+  # OSMSS 4.0 (A8): the QC values are one logged step on the summary, so the
+  # Script tab gives the R code behind them.
+  qc_target <- reactiveVal(NULL)
+  qc_res <- reactive({
     ch  <- qc_choices()
     src <- if (!is.null(input$qc_source) && input$qc_source %in% ch) input$qc_source else qc_default()
-    if (is.null(src)) return(NULL)
+    if (is.null(src)) { qc_target(NULL); return(NULL) }
     cache <- switch(src,
                     dia        = rv$dia_master_cache,
                     tmt        = rv$tmt_limma_cache,
                     lf_dda     = rv$lf_master_cache,
-                    ptm_sites  = qc_ptm_cache(rv$dia_ptm_master_cache, "sites"),
-                    ptm_global = qc_ptm_cache(rv$dia_ptm_master_cache, "global"),
+                    ptm_sites  = , ptm_global = rv$dia_ptm_master_cache,
                     NULL)
-    if (is.null(cache)) return(NULL)
-    tryCatch(qc_collect(cache, src), error = function(e) {
-      logger(paste0("QC: could not read the summary: ", conditionMessage(e))); NULL
-    })
+    if (is.null(cache)) { qc_target(NULL); return(NULL) }
+    route <- if (startsWith(src, "ptm")) "dia_ptm" else src
+    st <- tryCatch(isolate(osmss_page_step(rv, route, paste0("qc: ", src), "qc_compute",
+                                           args = list(cache = cache, source = src), logger = logger)),
+                   error = function(e) { logger(paste0("QC: could not read the summary: ", conditionMessage(e))); NULL })
+    r <- st$result
+    if (is.null(r) || !is.null(r$error)) { qc_target(NULL); return(NULL) }
+    qc_target(if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL)
+    r
   })
+  qc_data <- reactive(qc_res()$qc)
 
   qc_var <- reactive({
-    qc <- qc_data(); req(qc)
-    qc_condition_variability(qc)
+    r <- qc_res(); req(r$qc)
+    r$variability
   })
+
+  scriptServer("qc_script",
+    log_fn    = reactive({ t <- qc_target(); if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(qc_target()$id),
+    note_fn   = reactive(if (is.null(qc_res())) "Summarize a dataset to see the script of its quality control." else NULL))
 
   .qc_req <- function() {
     qc <- qc_data()
@@ -73,16 +86,7 @@ server_qc <- function(input, output, session, rv, logger) {
     if (is.null(qc)) return(tags$div(class = "alert alert-secondary small py-2",
       "No summarized data loaded yet."))
     src_lbl <- names(qc_choices())[match(qc$source, qc_choices())]
-    is_tmt  <- identical(qc$source, "tmt") ||
-               (startsWith(qc$source, "ptm") && identical(rv$dia_ptm_master_cache$software, "pd_tmt"))
-    chk <- tryCatch(dia_normalization_check(
-      2^(if (isTRUE(qc$has_before)) qc$before else qc$after),
-      split(colnames(qc$after), qc$cond),
-      feature_label = qc$feature,
-      unit = if (is_tmt) "channel" else "run",
-      # the verdict thresholds were calibrated on DIA protein data only
-      verdict = identical(qc$source, "dia") || (identical(qc$source, "ptm_global") && !is_tmt)),
-      error = function(e) NULL)
+    chk <- qc_res()$normalization_check
     tags$div(class = "alert alert-info small py-2",
       tags$b(src_lbl), paste0(": ", nrow(qc$after), " ", qc$feature, ", ", ncol(qc$after), " samples, ",
                               length(qc$colors), " conditions."), tags$br(),

@@ -8137,6 +8137,25 @@ qc_ptm_cache <- function(pc, which = c("sites", "global")) {
        qc_feature = if (which == "sites") "sites" else "proteins")
 }
 
+# Quality Control as one step (OSMSS 4.0, A8): the values the QC plots show,
+# the within-condition variability and weights, and the normalization check.
+# cache: the summary of the data source (for PTM sources, the PTM summary).
+qc_compute <- function(cache, source) {
+  cc <- switch(source, ptm_sites = qc_ptm_cache(cache, "sites"), ptm_global = qc_ptm_cache(cache, "global"), cache)
+  qc <- qc_collect(cc, source)
+  if (is.null(qc)) return(list(error = "Too few samples or values for quality control."))
+  is_tmt <- identical(source, "tmt") || (startsWith(source, "ptm") && identical(cache$software, "pd_tmt"))
+  chk <- tryCatch(dia_normalization_check(
+    2^(if (isTRUE(qc$has_before)) qc$before else qc$after),
+    split(colnames(qc$after), qc$cond),
+    feature_label = qc$feature,
+    unit = if (is_tmt) "channel" else "run",
+    # the verdict thresholds were calibrated on DIA protein data only
+    verdict = identical(source, "dia") || (identical(source, "ptm_global") && !is_tmt)),
+    error = function(e) NULL)
+  list(qc = qc, variability = qc_condition_variability(qc), normalization_check = chk)
+}
+
 qc_collect <- function(cache, source) {
   after <- cache$protein_matrix
   if (!is.matrix(after) || ncol(after) < 2L || nrow(after) < 2L) return(NULL)
@@ -8947,6 +8966,200 @@ pca_add_covariate_cols <- function(scores_df, covs, keys = scores_df$Sample) {
   scores_df
 }
 
+# ---- PCA as one step per data type (OSMSS 4.0, A8) ---------------------------
+# Moved unchanged from the PCA page (server_pca.R), so the Script tab can give
+# the R code. Each returns the PCA (prcomp), the scores table, the matrix it ran
+# on (samples x proteins), the replicate groups, the uncorrected PCA when batch
+# or covariates were removed for display, and the numbers the methods text uses.
+
+# PCA before display correction, kept when batch or covariates were removed
+# (the "Uncorrected PCA" tab). mat_ps: samples x features, before correction.
+pca_uncorrected <- function(mat_ps, groups, batch, covs, cc, labels = rownames(mat_ps)) {
+  if (!isTRUE(cc$batch_removed) && !isTRUE(cc$covariates_removed)) return(NULL)
+  pr <- prcomp(mat_ps, center = TRUE, scale. = FALSE)
+  sc <- as.data.frame(pr$x)
+  sc$Sample <- labels; sc$Group <- groups
+  if (isTRUE(cc$batch_removed)) sc$Batch <- batch
+  sc <- pca_add_covariate_cols(sc, covs, rownames(mat_ps))
+  list(result = pr, scores = sc)
+}
+
+# DIA proteins: row-median fill, display correction for batch (batch_groups,
+# NULL when batch is not used) and covariates, prcomp (centred, not scaled).
+pca_compute_dia <- function(cache, cond_groups, batch_groups = NULL, logger = message) {
+  mat  <- cache$protein_matrix
+  grps <- cond_groups
+  cond_map <- setNames(rep(names(grps), vapply(grps, length, integer(1))), unlist(grps))
+  use_samps <- intersect(colnames(mat), unlist(grps))
+  mat <- mat[, use_samps, drop = FALSE]
+  # Row-median impute NAs
+  mat <- t(apply(mat, 1, function(r) {
+    med <- median(r, na.rm = TRUE)
+    r[is.na(r)] <- med
+    r
+  }))
+  mat <- mat[complete.cases(mat), , drop = FALSE]
+  n_prots <- nrow(mat)
+  batch_vec <- NULL
+  if (!is.null(batch_groups)) {
+    bat_map <- setNames(rep(names(batch_groups), vapply(batch_groups, length, integer(1))),
+                        unlist(batch_groups))
+    batch_vec <- unname(bat_map[colnames(mat)])
+  }
+  covs <- cache$covariates
+  cc <- pca_display_correct(t(mat), cond_map[colnames(mat)], batch_vec, covs, logger = logger)
+  unc <- pca_uncorrected(t(mat), cond_map[colnames(mat)], batch_vec, covs, cc)
+  mat <- t(cc$mat)
+  pca_res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+  var_exp <- summary(pca_res)$importance[2, ] * 100
+  pca_df <- as.data.frame(pca_res$x[, 1:min(2, ncol(pca_res$x))])
+  pca_df$Sample <- rownames(pca_df)
+  pca_df$Group  <- cond_map[pca_df$Sample]
+  if (!is.null(batch_vec)) pca_df$Batch <- batch_vec
+  pca_df <- pca_add_covariate_cols(pca_df, covs, pca_df$Sample)
+  list(pca_result = pca_res, pca_scores = pca_df, pca_mat = t(mat),
+       cv_groups = lapply(grps, function(s) intersect(s, colnames(mat))), uncorrected = unc,
+       n_proteins = n_prots, n_samples = ncol(mat), n_input_samples = length(use_samps),
+       var_explained = var_exp, batch_removed = isTRUE(cc$batch_removed),
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
+# TMT proteins (limma routes): bridge (Norm) channels left out, proteins with a
+# value in every channel, plex and covariate display correction, prcomp.
+pca_compute_tmt <- function(cache, logger = message) {
+  lc  <- cache
+  ann <- lc$annotation_map
+  if (is.null(lc$conditions) || length(lc$conditions) < 2) return(list(error = "Need at least 2 conditions."))
+  pm <- lc$protein_matrix   # proteins x channels
+  use_chans <- ann$ColumnName[!ann$Condition %in% "Norm"]
+  use_chans <- intersect(use_chans, colnames(pm))
+  mat <- t(pm[, use_chans, drop = FALSE])  # samples x proteins
+  sample_groups <- ann$Condition[match(rownames(mat), ann$ColumnName)]
+  valid_cols <- colSums(is.na(mat)) == 0
+  mat <- mat[, valid_cols, drop = FALSE]
+  if (ncol(mat) < 2 || nrow(mat) < 3) return(list(error = "Too few valid proteins/samples."))
+  # Multi-plex: plex as batch for the display (an uncorrected PCA is kept)
+  mixture_vec <- ann$Mixture[match(rownames(mat), ann$ColumnName)]
+  n_plexes    <- length(unique(mixture_vec[!is.na(mixture_vec)]))
+  # See tmt_plex_correctable(): with the Norm channels dropped, a plex holding
+  # one sample cannot have its offset separated from that sample's own value.
+  plex_ok <- tmt_plex_correctable(mixture_vec)
+  if (n_plexes >= 2 && !plex_ok)
+    logger(paste0("plex batch correction skipped  -  at least one plex holds a single non-reference ",
+                  "channel (correction would set each such sample to its condition mean)."))
+  bt   <- if (n_plexes >= 2 && plex_ok) paste("Plex", mixture_vec) else NULL
+  covs <- lc$covariates
+  cc   <- pca_display_correct(mat, sample_groups, bt, covs, logger = logger)
+  unc  <- pca_uncorrected(mat, sample_groups, bt, covs, cc)
+  mat  <- cc$mat
+  pca_out   <- prcomp(mat, center = TRUE, scale. = FALSE)
+  scores_df <- as.data.frame(pca_out$x)
+  scores_df$Sample <- rownames(scores_df)
+  scores_df$Group  <- sample_groups
+  if (!is.null(bt)) scores_df$Batch <- bt
+  scores_df <- pca_add_covariate_cols(scores_df, covs, rownames(mat))
+  list(pca_result = pca_out, pca_scores = scores_df, pca_mat = mat,
+       cv_groups = split(rownames(mat), sample_groups), uncorrected = unc,
+       n_samples = nrow(mat), n_proteins = ncol(mat), n_plexes = n_plexes,
+       var_explained = summary(pca_out)$importance[2, ] * 100,
+       batch_removed = isTRUE(cc$batch_removed),
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
+# Label-free proteins (summary of the upload wizard): protein-level values,
+# complete cases on IP routes (ip_route), column-median fill of the rest,
+# batch (batch_groups, NULL when not used) and covariate display correction.
+pca_compute_lf <- function(cache, batch_groups = NULL, ip_route = FALSE, logger = message) {
+  pld <- cache$processed$ProteinLevelData
+  pld_wide <- tryCatch(
+    tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
+                       names_from = "RUN", values_from = "LogIntensities"),
+    error = function(e) NULL)
+  if (is.null(pld_wide)) return(list(error = "Cache pivot failed \u2014 try re-summarizing."))
+  proteins_v <- pld_wide$Protein
+  mat <- as.matrix(pld_wide[, -1])
+  rownames(mat) <- proteins_v
+  n_prots_raw <- nrow(mat)
+  # Run-to-label map from ProteinLevelData metadata
+  run_label_map <- unique(pld[, c("RUN", "GROUP", "SUBJECT")])
+  run_to_label <- setNames(as.character(run_label_map$SUBJECT), as.character(run_label_map$RUN))
+  run_to_group <- setNames(as.character(run_label_map$GROUP), as.character(run_label_map$RUN))
+  # IP/AP-MS: presence/absence IS the result, so complete cases, no filling
+  n_complete_case <- NA_integer_
+  if (isTRUE(ip_route)) {
+    mat <- mat[stats::complete.cases(mat), , drop = FALSE]
+    n_complete_case <- nrow(mat)
+    logger(paste0("IP complete-case selection \u2014 ", nrow(mat), " proteins (no imputation)"))
+  }
+  # Column-median (per-sample) fill for remaining NAs, on every route
+  n_imputed <- as.integer(sum(is.na(mat)))
+  for (ci in seq_len(ncol(mat))) {
+    na_m <- is.na(mat[, ci])
+    if (any(na_m)) mat[na_m, ci] <- median(mat[!na_m, ci], na.rm = TRUE)
+  }
+  if (n_imputed > 0L)
+    logger(paste0("column-median fill replaced ", n_imputed, " missing cell(s); these values",
+                  " reach prcomp and, when enabled, the batch model"))
+  valid_r <- rowSums(is.na(mat)) == 0 & rowSums(is.finite(mat)) == ncol(mat)
+  mat_clean <- mat[valid_r, , drop = FALSE]
+  if (nrow(mat_clean) < 3) return(list(error = "Too few valid proteins after filtering."))
+  batch_vec <- NULL
+  if (!is.null(batch_groups) && length(batch_groups) >= 2) {
+    cn_clean <- colnames(mat_clean)
+    # The batch groups name the uploaded sample columns; the summary uses its own
+    # run keys (e.g. "Cond1_Rep1"): translate with cache$design_df.
+    bg_remapped <- batch_groups
+    design_map  <- cache$design_df
+    if (!is.null(design_map) && all(c("sample", "sample_name") %in% colnames(design_map))) {
+      col_to_run <- setNames(design_map$sample_name, design_map$sample)
+      bg_remapped <- lapply(batch_groups, function(runs) {
+        mapped <- col_to_run[runs]
+        c(runs[is.na(mapped)], mapped[!is.na(mapped)])
+      })
+    }
+    batch_vec <- rep(NA_character_, length(cn_clean))
+    for (bl in names(bg_remapped)) batch_vec[cn_clean %in% bg_remapped[[bl]]] <- bl
+    if (any(is.na(batch_vec)) || length(unique(batch_vec)) < 2) {
+      logger(paste0("batch correction skipped (", sum(is.na(batch_vec)), " runs unmatched to any batch)"))
+      batch_vec <- NULL
+    }
+  }
+  # One display-only correction for batch and covariates; conditions kept
+  lab_cc <- run_to_label[colnames(mat_clean)]
+  lab_cc[is.na(lab_cc)] <- colnames(mat_clean)[is.na(lab_cc)]
+  grp_cc <- run_to_group[colnames(mat_clean)]
+  grp_cc[is.na(grp_cc)] <- "Unknown"
+  covs <- cache$covariates
+  cc <- pca_display_correct(t(mat_clean), grp_cc, batch_vec, covs, logger = logger)
+  unc <- pca_uncorrected(t(mat_clean), grp_cc, batch_vec, covs, cc, labels = lab_cc)
+  mat_clean <- t(cc$mat)
+  batch_applied <- isTRUE(cc$batch_removed)
+  if (batch_applied || isTRUE(cc$covariates_removed))
+    logger(paste0("removeBatchEffect applied (",
+                  if (batch_applied) paste0(length(unique(batch_vec)), " batches") else "",
+                  if (batch_applied && isTRUE(cc$covariates_removed)) ", " else "",
+                  if (isTRUE(cc$covariates_removed)) "covariates" else "", ")"))
+  cn <- colnames(mat_clean)
+  labels <- run_to_label[cn]
+  labels[is.na(labels)] <- cn[is.na(labels)]
+  groups_vec <- run_to_group[cn]
+  groups_vec[is.na(groups_vec)] <- "Unknown"
+  mat_t   <- t(mat_clean)
+  pca_out <- prcomp(mat_t, center = TRUE, scale. = FALSE)
+  pca_var <- (pca_out$sdev^2) / sum(pca_out$sdev^2) * 100
+  scores_df <- as.data.frame(pca_out$x)
+  scores_df$Sample <- labels
+  scores_df$Group  <- groups_vec
+  if (!is.null(batch_vec)) scores_df$Batch <- batch_vec
+  scores_df <- pca_add_covariate_cols(scores_df, covs, colnames(mat_clean))
+  list(pca_result = pca_out, pca_scores = scores_df, pca_mat = mat_t,
+       cv_groups = split(seq_len(nrow(scores_df)), groups_vec), uncorrected = unc,
+       n_samples = nrow(mat_t), n_proteins = ncol(mat_t), n_prots_input = n_prots_raw,
+       n_prots_after_filter = nrow(mat), n_prots_complete_case = n_complete_case,
+       n_imputed = n_imputed, var_explained = pca_var, batch_removed = batch_applied,
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
 # ── Wizard step (shared by the DIA, label-free, TMT and PTM upload wizards) ──
 # UI: call inside the wizard step; server: call once in the module.
 covariate_step_ui <- function(prefix, note = NULL) {
@@ -9399,6 +9612,36 @@ dia_repair_batch_groups <- function(batch_groups, cond_groups) {
   smp <- unlist(cond_groups)
   if (all(unlist(batch_groups) %in% smp)) return(batch_groups)
   lapply(batch_groups, function(m) { v <- unname(smp[m]); ifelse(is.na(v), m, v) })
+}
+
+# Pages that work on a summary (QC, PCA, heatmap, trends, GSEA): the log of the
+# data they use, and the step whose result is that summary.
+OSMSS_ROUTE_LOG <- c(dia = "dia_step_log", lf_dda = "lf_step_log", tmt = "tmt_step_log",
+                     dia_ptm = "dia_ptm_step_log", tmt_ptm = "dia_ptm_step_log")
+osmss_summary_step <- function(log, route) {
+  ids  <- vapply(log$steps %||% list(), `[[`, "", "id")
+  cand <- switch(route, dia = c("covariates", "advanced", "summarize"), lf_dda = c("gene names", "finish"),
+                 tmt = c("covariates", "finish"), dia_ptm = , tmt_ptm = c("covariates", "advanced", "summarize"),
+                 character(0))
+  hit <- intersect(cand, ids)
+  if (length(hit)) hit[1] else NULL
+}
+# Runs a page's analysis fn(args) as a logged step on the summary of `route`
+# (args[[cache_arg]] must be that summary). Returns list(result, key, id): key
+# and id name the step for the Script tab, NULL when the summary has no log
+# (then the analysis runs as before, unrecorded).
+osmss_page_step <- function(rv, route, id, fn, args, cache_arg = "cache", logger = NULL) {
+  key <- if (!is.null(route) && route %in% names(OSMSS_ROUTE_LOG)) OSMSS_ROUTE_LOG[[route]] else NULL
+  src <- if (!is.null(key)) osmss_summary_step(shiny::isolate(rv[[key]]), route) else NULL
+  if (is.null(src)) {
+    f <- get(fn, mode = "function")
+    if (!is.null(logger) && "logger" %in% names(formals(f))) args$logger <- logger
+    return(list(result = do.call(f, args), key = NULL, id = NULL))
+  }
+  res <- osmss_step(rv, key, id, fn, args = args,
+                    from = stats::setNames(list(osmss_ref(src)), cache_arg), logger = logger)
+  ok <- !(is.list(res) && (!is.null(res[["error"]]) || identical(res[["success"]], FALSE)))
+  list(result = res, key = if (ok) key else NULL, id = if (ok) id else NULL)
 }
 
 # Small helper steps for what the app used to do inline, so they can be logged.

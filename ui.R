@@ -2854,6 +2854,9 @@ title = tags$a(
             tags$p(class = "small text-muted mb-1", "Spread of each protein (or site) across the replicates of a condition (standard deviation of log2 values; 0.1 is about a 7% coefficient of variation). Lower is more reproducible. For DIA and TMT proteins, the weight above each box is how much that condition counts in the limma test: a noisier condition gets a lower weight, so it does not inflate the variance of the others."),
             uiOutput("qc_var_note"),
             plotlyOutput("qc_var_plot", height = "440px")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("qc_script")
           )
         )
       ),
@@ -2877,6 +2880,9 @@ title = tags$a(
           ),
           nav_panel("Methods",
             methodsTextUI("pca_methods")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("pca_script")
           )
         )
       ),
@@ -2895,6 +2901,9 @@ title = tags$a(
           ),
           nav_panel("Methods",
             methodsTextUI("hm_methods")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("hm_script")
           )
         )
       ),
