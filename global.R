@@ -3630,10 +3630,864 @@ build_modification_plot <- function(fragpipe_df, gene, uniprot_id,
 #'   conditions whenever each condition's samples are contiguous.
 #' @param log_fn Logger function (single string arg), defaults to message()
 #' @return list(plot, height, n_genes, n_samples, mode)
-build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
-                                 col_order_mode = "cluster", col_groups = NULL,
-                                 scale_mode = "zscore", na_display = "zero",
-                                 log_fn = message) {
+
+# ---- Heatmap as steps (OSMSS 4.0, A8) ---------------------------------------
+# heatmap_prepare_*: the matrix of one data type (missing values, batch).
+# heatmap_compute: averaging, ranking and selection of the top proteins, row
+# scaling and clustering, and the exported table. Moved unchanged from the
+# Heatmap page; the plot is drawn from the result (not part of the analysis).
+heatmap_row_labels <- function(gene_names, accessions) {
+  labels <- ifelse(gene_names != "", gene_names, accessions)
+  make.unique(labels, sep = "_")
+}
+
+# prep: list(abundance_mat, gene_names, accessions, col_to_group, and optionally
+# observed_mat, full_mat, acc_to_gene, ebn_acc_to_gene, na_display, mode_label).
+heatmap_compute <- function(prep, n_top = 50, selected_genes = character(0), avg_by_condition = FALSE,
+                            scale_mode = "zscore", col_order_choice = "group", manual_col_order = NULL,
+                            missing_mode = "omit", mode_label = prep$mode_label %||% "", logger = message) {
+  abundance_mat <- prep$abundance_mat; gene_names <- prep$gene_names; accessions <- prep$accessions
+  if (is.null(abundance_mat) || nrow(abundance_mat) < 2)
+    return(list(error = "Too few proteins with valid data."))
+  # Store full (per-replicate) results
+  row_labels <- heatmap_row_labels(gene_names, accessions)
+  rownames(abundance_mat) <- row_labels
+  out <- list(abundance_mat = abundance_mat, gene_names = gene_names, accessions = accessions,
+              all_genes = sort(unique(row_labels[row_labels != ""])), notes = character(0))
+
+  # --- Averaging by condition (if toggled ON) ---
+  avg_mode <- isTRUE(avg_by_condition)
+  ctg      <- prep$col_to_group
+
+  if (avg_mode && !is.null(ctg) && length(ctg) > 0) {
+    work_mat <- heatmap_group_average(abundance_mat, ctg)
+    if (is.null(work_mat) || ncol(work_mat) < 2) {
+      out$notes <- c(out$notes, "Cannot average: fewer than 2 groups with data.")
+      work_mat <- abundance_mat
+    }
+  } else {
+    work_mat <- abundance_mat
+  }
+
+  # Build enriched stats_df from the *working* matrix
+  row_vars <- apply(work_mat, 1, var, na.rm = TRUE)
+  row_vars[is.na(row_vars)] <- 0
+
+  # Selection ranks on the OBSERVED, pre-imputation values where the caller
+  # supplied them (TMT LOD mode). Ranking on the post-imputation matrix
+  # promotes a protein absent from a whole condition on the spread its
+  # substituted values create. Taking the values rather than a missingness
+  # mask means the condition-averaged case needs no threshold on a collapsed
+  # mask: each condition mean is simply formed from its observed channels.
+  # stats_df, the displayed cell values, the colour scale and the export path
+  # all keep the post-imputation matrix; this changes which proteins are
+  # selected and nothing else. A protein with one imputed channel in a
+  # condition still displays that condition's mean; it just does not gain
+  # rank from the imputer's spread.
+  # Absent observed_mat (LF, IP/SAINT, DIA, or omit mode) -> unchanged.
+  #
+  # A condition mean used for variance ranking is only formed when at least
+  # 50% of that condition's channels were observed. Matches .tcl_min_rep_frac
+  # on the DIA and TMT trends routes, so one coverage rule governs the app.
+  .hm_min_obs_frac <- 0.5
+  .hm_rank_vars    <- row_vars
+  .hm_rank_basis   <- NA_character_
+  .hm_n_unrankable <- NA_integer_
+  .hm_obs <- prep$observed_mat
+  if (!is.null(.hm_obs) && is.matrix(.hm_obs) &&
+      identical(rownames(.hm_obs), accessions) &&
+      identical(colnames(.hm_obs), colnames(abundance_mat))) {
+    .rank_mat <- .hm_obs
+    rownames(.rank_mat) <- row_labels
+    if (avg_mode && !is.null(ctg) && length(ctg) > 0 &&
+        !identical(colnames(.rank_mat), colnames(work_mat))) {
+      # Condition means from observed channels only. Below the coverage rule
+      # the mean is NA rather than being formed from one surviving channel.
+      .rk_grp <- ctg[colnames(.rank_mat)]
+      .rk_grp[is.na(.rk_grp)] <- "Ungrouped"
+      .rk_avg <- matrix(NA_real_, nrow = nrow(.rank_mat), ncol = ncol(work_mat),
+                        dimnames = list(rownames(.rank_mat), colnames(work_mat)))
+      for (.g in colnames(work_mat)) {
+        .g_cols <- colnames(.rank_mat)[.rk_grp == .g]
+        if (length(.g_cols) == 0) next
+        .g_sub  <- .rank_mat[, .g_cols, drop = FALSE]
+        .g_nobs <- rowSums(!is.na(.g_sub))
+        .g_mu   <- rowMeans(.g_sub, na.rm = TRUE)
+        .g_mu[(.g_nobs / length(.g_cols)) < .hm_min_obs_frac] <- NA_real_
+        .rk_avg[, .g] <- .g_mu
+      }
+      .rank_mat <- .rk_avg
+    }
+    if (identical(dim(.rank_mat), dim(work_mat))) {
+      # Fewer than two observed values yields no variance: rank last rather
+      # than error, and count how many proteins that applies to.
+      .rk_nobs         <- rowSums(!is.na(.rank_mat))
+      .hm_n_unrankable <- sum(.rk_nobs < 2L)
+      .hm_rank_vars    <- apply(.rank_mat, 1, var, na.rm = TRUE)
+      .hm_rank_vars[is.na(.hm_rank_vars) | .rk_nobs < 2L] <- 0
+      .hm_rank_basis   <- "observed_pre_imputation"
+    }
+  }
+
+  stats_df <- data.frame(
+    GeneName  = gene_names,
+    Accession = accessions,
+    Variance  = round(row_vars, 4),
+    stringsAsFactors = FALSE
+  )
+
+  # Append raw (pre-z-score) abundance values as additional columns
+  abundance_df <- as.data.frame(work_mat, stringsAsFactors = FALSE)
+  colnames(abundance_df) <- colnames(work_mat)
+  stats_df <- cbind(stats_df, abundance_df)
+
+  # Select genes to display, ranked by working-matrix variance
+  if (is.null(n_top) || is.na(n_top) || n_top < 1) n_top <- 50
+
+  # Rescue: if user selected specific genes not present in abundance_mat,
+  # pull them from hm$full_mat (if available) and impute NAs at per-row LOD.
+  .hm_mm_now <- missing_mode %||% "omit"
+  full_mat <- prep$full_mat
+  if (length(selected_genes) > 0 && !is.null(full_mat) &&
+      !identical(.hm_mm_now, "omit")) {
+    .lookup_gn <- if (!is.null(prep$acc_to_gene) && length(prep$acc_to_gene) > 0) {
+      prep$acc_to_gene
+    } else if (!is.null(prep$ebn_acc_to_gene) && length(prep$ebn_acc_to_gene) > 0) {
+      prep$ebn_acc_to_gene
+    } else {
+      setNames(gene_names, accessions)
+    }
+    full_gn_mapped <- .lookup_gn[rownames(full_mat)]
+    full_gn_mapped[is.na(full_gn_mapped)] <- rownames(full_mat)[is.na(full_gn_mapped)]
+    missing_genes <- setdiff(selected_genes, row_labels)
+    if (length(missing_genes) > 0) {
+      rescue_accs <- rownames(full_mat)[full_gn_mapped %in% missing_genes]
+      if (length(rescue_accs) > 0) {
+        add_cols <- intersect(colnames(full_mat), colnames(abundance_mat))
+        add_mat  <- full_mat[rescue_accs, add_cols, drop = FALSE]
+        .rescue_lod <- apply(full_mat[, add_cols, drop = FALSE], 2,
+                             quantile, probs = 0.01, na.rm = TRUE)
+        for (ci in seq_len(ncol(add_mat))) {
+          na_m <- is.na(add_mat[, ci])
+          if (any(na_m)) add_mat[na_m, ci] <- .rescue_lod[ci]
+        }
+        add_gn   <- full_gn_mapped[rescue_accs]
+        abundance_mat <- rbind(abundance_mat, add_mat)
+        gene_names    <- c(gene_names, add_gn)
+        accessions    <- c(accessions, rescue_accs)
+        row_labels    <- heatmap_row_labels(gene_names, accessions)
+        rownames(abundance_mat) <- row_labels
+        # Recompute work_mat to include rescued rows
+        if (avg_mode && !is.null(ctg) && length(ctg) > 0) {
+          work_mat <- heatmap_group_average(abundance_mat, ctg)
+          if (is.null(work_mat) || ncol(work_mat) < 2) work_mat <- abundance_mat
+        } else {
+          work_mat <- abundance_mat
+        }
+        row_vars <- apply(work_mat, 1, var, na.rm = TRUE)
+        row_vars[is.na(row_vars)] <- 0
+        # Rescued rows change the row set, so observed_mat no longer aligns:
+        # fall back to post-imputation ranking for this call.
+        .hm_rank_vars    <- row_vars
+        .hm_rank_basis   <- NA_character_
+        .hm_n_unrankable <- NA_integer_
+      }
+    }
+  }
+
+  if (length(selected_genes) > 0) {
+    keep_idx <- which(row_labels %in% selected_genes)
+  } else {
+    ranked   <- order(.hm_rank_vars, decreasing = TRUE)
+    keep_idx <- head(ranked, n_top)
+  }
+
+  if (length(keep_idx) == 0) {
+    return(list(error = "No genes match the filter."))
+  }
+  if (length(keep_idx) < 2) keep_idx <- rep(keep_idx, 2)  # plotly needs >=2 rows
+
+  sub_mat <- work_mat[keep_idx, , drop = FALSE]
+
+  # Remove rows that are entirely NA
+  all_na <- apply(sub_mat, 1, function(r) all(is.na(r)))
+  sub_mat <- sub_mat[!all_na, , drop = FALSE]
+
+  if (nrow(sub_mat) < 2) {
+    return(list(error = "Too few proteins with data after filtering."))
+  }
+
+  # --- Heatmap scale mode ---
+  hm_scale_mode <- scale_mode %||% "zscore"
+
+  # --- When averaging by condition AND z-score, z-score per-replicate FIRST, then average ---
+  if (identical(hm_scale_mode, "zscore") && avg_mode && !is.null(ctg) && length(ctg) > 0) {
+    full_sub <- abundance_mat[rownames(sub_mat), , drop = FALSE]
+    rm_vals  <- rowMeans(full_sub, na.rm = TRUE)
+    rs_vals  <- apply(full_sub, 1, sd, na.rm = TRUE)
+    ok       <- !is.na(rs_vals) & rs_vals > 0
+    if (sum(ok) >= 2) {
+      z_full <- (full_sub[ok, , drop = FALSE] - rm_vals[ok]) / rs_vals[ok]
+      avg_z  <- heatmap_group_average(z_full, ctg)
+      if (!is.null(avg_z) && nrow(avg_z) >= 2) {
+        sub_mat       <- avg_z
+        hm_scale_mode <- "zscore_pre"   # z-score already applied; keep z-score display styling
+      }
+    }
+  } else if (identical(hm_scale_mode, "abundance")) {
+    hm_scale_mode <- "abundance"   # pass through as-is (no z-score)
+  }
+
+  # Which z-score ordering actually ran. These are different quantities:
+  # averaging first shrinks the SD and enlarges the resulting z-scores.
+  .hm_z_order <- if (identical(hm_scale_mode, "zscore_pre")) {
+    "z-score per replicate, then averaged by condition"
+  } else if (identical(hm_scale_mode, "abundance")) {
+    NA_character_
+  } else if (isTRUE(avg_mode) && !is.null(ctg) && length(ctg) > 0) {
+    "averaged by condition, then z-scored"
+  } else {
+    "z-score per sample column"
+  }
+
+  n_showing <- nrow(sub_mat)
+
+  # Determine column ordering mode
+  user_col_order <- manual_col_order
+
+  # --- Update provenance display fields ---
+  sel_genes_ui <- selected_genes
+  .hm_sel_method  <- if (length(sel_genes_ui) > 0) "gene_filter" else "top_variance"
+  # Mirror what is actually passed to build_heatmap_plotly() below: a manual
+  # order wins; otherwise the "Sample order" choice (grouped by condition,
+  # the default, or clustered). Grouping needs sample columns with known
+  # conditions, so the averaged view and unknown conditions fall back to
+  # clustering.
+  .hm_order_choice <- col_order_choice %||% "group"
+  .hm_can_group    <- !isTRUE(avg_mode) && !is.null(ctg) &&
+                      sum(colnames(sub_mat) %in% names(ctg)) >= 2
+  .hm_col_mode    <- if (!is.null(user_col_order) && length(user_col_order) > 0 &&
+                         length(intersect(user_col_order, colnames(sub_mat))) > 0) {
+    "manual"
+  } else if (identical(.hm_order_choice, "group") && .hm_can_group) {
+    "grouped"
+  } else {
+    "hierarchical (ward.D2, euclidean)"
+  }
+  # Provenance fields this view sets (the page adds them to the heatmap's record)
+  out$prov <- list(
+    n_proteins_displayed = as.numeric(n_showing),
+    selection_method     = .hm_sel_method,
+    top_n                = if (.hm_sel_method == "top_variance") as.numeric(n_top) else numeric(),
+    gene_filter          = if (.hm_sel_method == "gene_filter") sel_genes_ui else character(),
+    avg_by_condition     = isTRUE(avg_mode),
+    row_scaling          = if (identical(hm_scale_mode, "abundance")) "normalized-abundance" else "z-score",
+    z_score_order        = .hm_z_order,
+    col_clustering       = .hm_col_mode,
+    row_clustering       = if (nrow(sub_mat) > 2) "hierarchical (ward.D2, euclidean)" else "none (fewer than three rows)")
+  # Only when ranking used the observed values (LF, IP/SAINT and DIA unchanged)
+  if (!is.na(.hm_rank_basis))
+    out$prov <- c(out$prov, list(rank_basis = .hm_rank_basis, rank_min_obs_frac = .hm_min_obs_frac,
+                                 n_proteins_unrankable = .hm_n_unrankable))
+
+  # --- Build title ---
+  scale_label <- if (identical(hm_scale_mode, "abundance")) "log2 Abundance" else "Row Z-score"
+  avg_tag <- if (avg_mode && !is.null(ctg)) " [Averaged by Condition]" else ""
+  .hm_order_lbl <- switch(.hm_col_mode %||% "",
+                          grouped = "rows clustered, columns grouped by condition",
+                          manual  = "rows clustered, columns in manual order",
+                          "Hierarchical Clustering")
+  title_txt <- paste0("Top ", n_showing, " Genes \u2014 ", mode_label,
+                      " (", scale_label, ", ", .hm_order_lbl, ")", avg_tag)
+
+  col_mode <- if (identical(.hm_col_mode, "grouped")) "group" else "cluster"
+  if (!is.null(user_col_order) && length(user_col_order) > 0) {
+    matched <- intersect(user_col_order, colnames(sub_mat))
+    extra   <- setdiff(colnames(sub_mat), user_col_order)
+    if (length(matched) > 0) {
+      sub_mat <- sub_mat[, c(matched, extra), drop = FALSE]
+      col_mode <- "manual"
+    }
+  }
+
+  # Row scaling and order, as the plot draws them (the plot itself is not part
+  # of the analysis). Missing-cell display is set by the route that built the
+  # matrix: only the LF-cache ProDA subroute asks for gaps.
+  out$plot_args <- list(col_order_mode = col_mode, col_groups = if (!isTRUE(avg_mode)) ctg else NULL,
+                        scale_mode = hm_scale_mode, na_display = prep$na_display %||% "zero")
+  ho <- heatmap_order_matrix(sub_mat, col_mode, out$plot_args$col_groups, hm_scale_mode,
+                             out$plot_args$na_display, log_fn = logger)
+  out$ordered <- ho$z_mat
+  # A row count is not proof the clustering succeeded: use the flags
+  if (!is.null(ho)) {
+    out$prov$row_clustering <- if (isTRUE(ho$row_clustering_applied)) "hierarchical (ward.D2, euclidean)"
+      else if (nrow(sub_mat) > 2) "none (clustering failed)" else "none (fewer than three rows)"
+    # Manual and grouped orders stay reported as such (no clustering tried)
+    if (!(.hm_col_mode %in% c("manual", "grouped")))
+      out$prov$col_clustering <- if (isTRUE(ho$col_clustering_applied)) "hierarchical (ward.D2, euclidean)"
+        else if (ncol(sub_mat) > 2) "none (clustering failed)" else "none (fewer than three columns)"
+  }
+
+  # Build stats_df from the displayed sub_mat with the correct scale.
+  # For z-score modes: compute row z-scores; for abundance: use as-is.
+  is_zscore_mode <- !identical(hm_scale_mode, "abundance")
+  if (is_zscore_mode && !identical(hm_scale_mode, "zscore_pre")) {
+    rm_export <- rowMeans(sub_mat, na.rm = TRUE)
+    rs_export <- apply(sub_mat, 1, sd, na.rm = TRUE)
+    rs_export[is.na(rs_export) | rs_export == 0] <- NA
+    export_mat <- (sub_mat - rm_export) / rs_export
+  } else {
+    export_mat <- sub_mat
+  }
+  export_vars <- apply(export_mat, 1, var, na.rm = TRUE)
+  export_vars[is.na(export_vars)] <- 0
+  displayed_rows <- rownames(sub_mat)
+  stats_df_export <- data.frame(
+    GeneName  = gene_names[match(displayed_rows, row_labels)],
+    Accession = accessions[match(displayed_rows, row_labels)],
+    Variance  = round(export_vars, 4),
+    stringsAsFactors = FALSE
+  )
+  export_df <- as.data.frame(export_mat, stringsAsFactors = FALSE)
+  colnames(export_df) <- colnames(export_mat)
+  out$stats_df <- cbind(stats_df_export, export_df)
+  out$sub_mat <- sub_mat; out$title <- title_txt; out$avg_mode <- avg_mode; out$ctg <- ctg
+  out$n_showing <- n_showing
+  out
+}
+
+# TMT proteins (limma routes): bridge channels left out, plex batch correction
+# (multi-plex), then omit incomplete proteins or fill at each channel's 1st
+# percentile (missing_mode "lod").
+heatmap_prepare_tmt <- function(cache, missing_mode = "omit", tmt_route = NULL, logger = message) {
+  lc  <- cache
+  ann <- lc$annotation_map
+  pm  <- lc$protein_matrix   # proteins x channels
+  out <- list()
+
+  use_chans <- ann$ColumnName[!ann$Condition %in% "Norm"]
+  use_chans <- intersect(use_chans, colnames(pm))
+  hm_mat    <- pm[, use_chans, drop = FALSE]   # proteins × samples
+
+  proteins  <- rownames(hm_mat)
+  n_omitted <- 0L; n_imputed <- 0L
+  # render_tmt_heatmap_methods guards its LOD sentence on lod_value, and the
+  # computed floor used to be discarded. Recorded on both paths.
+  hm_lod_value <- NA_real_
+
+  sample_groups <- ann$Condition[match(colnames(hm_mat), ann$ColumnName)]
+  mixture_vec   <- ann$Mixture[match(colnames(hm_mat), ann$ColumnName)]
+  n_plexes      <- length(unique(mixture_vec[!is.na(mixture_vec)]))
+  did_batch_hm  <- FALSE
+  n_bc_not_est_hm <- 0L
+  n_single_plex_hm <- 0L
+  # See tmt_plex_correctable(): with the Norm channels dropped, a plex holding
+  # one sample cannot have its offset separated from that sample's own value.
+  plex_ok_hm <- tmt_plex_correctable(mixture_vec)
+  if (n_plexes >= 2 && !plex_ok_hm)
+    logger(paste0("Heatmap [TMT]: plex batch correction skipped  -  at least one ",
+                  "plex holds a single non-reference channel, so its offset cannot ",
+                  "be separated from that sample (correction would set each such ",
+                  "sample to its condition mean). Values are shown as summarized."))
+
+  if (n_plexes >= 2 && plex_ok_hm && requireNamespace("limma", quietly = TRUE)) {
+    # The flag is set on the SUCCESS path only. It used to be set
+    # unconditionally after the tryCatch, so a caught failure still recorded
+    # batch_corrected = TRUE in provenance and the methods text asserted a
+    # correction that never happened.
+    .hm_uncorrected <- hm_mat
+    hm_mat <- tryCatch({
+      .hm_bc <- limma::removeBatchEffect(
+        hm_mat,
+        batch  = factor(mixture_vec),
+        design = model.matrix(~ factor(sample_groups))
+      )
+      did_batch_hm <- TRUE
+      .hm_bc
+    },
+      error = function(e) {
+        logger(paste0("Heatmap [TMT limma]: removeBatchEffect failed: ", e$message,
+                      "  -  heatmap shown WITHOUT plex batch correction."))
+        did_batch_hm <<- FALSE
+        hm_mat
+      }
+    )
+    if (isTRUE(did_batch_hm)) {
+      # A protein seen in only one plex has no estimable plex coefficient
+      # and removeBatchEffect can return NA for its whole row. Correcting
+      # before imputation (the order this block now runs in) exposes that,
+      # so restore those rows uncorrected rather than losing them.
+      .bc_lost <- rowSums(!is.na(hm_mat)) == 0L &
+                  rowSums(!is.na(.hm_uncorrected)) > 0L
+      n_bc_not_est_hm <- sum(.bc_lost)
+      if (any(.bc_lost)) {
+        hm_mat[.bc_lost, ] <- .hm_uncorrected[.bc_lost, ]
+        logger(paste0("Heatmap [TMT]: ", n_bc_not_est_hm,
+                      " proteins were not estimable for the plex term ",
+                      "(present in a single plex) and are shown uncorrected."))
+      }
+      # A protein observed in fewer than two plexes carries no between-plex
+      # contrast, so its batch coefficient is zero and the row passes
+      # through unadjusted rather than being voided. The all-NA guard above
+      # does not catch that, so count it separately: after correction the
+      # matrix holds two populations on different footings, and the methods
+      # text should not imply the adjustment reached every row.
+      .hm_plex_n <- Reduce(`+`, lapply(
+        unique(mixture_vec[!is.na(mixture_vec)]),
+        function(px) as.integer(rowSums(
+          !is.na(.hm_uncorrected[, which(mixture_vec == px), drop = FALSE])) > 0L)))
+      n_single_plex_hm <- sum(.hm_plex_n < 2L)
+      if (n_single_plex_hm > 0)
+        logger(paste0("Heatmap [TMT]: ", n_single_plex_hm,
+                      " proteins were observed in a single plex and therefore ",
+                      "carry no plex adjustment."))
+      logger(paste0("Heatmap [TMT limma]: plex batch correction applied (",
+                    n_plexes, " plexes)."))
+    }
+  }
+
+  # The matrix as it stands after channel selection and batch correction but
+  # before any missingness handling. .finalize_heatmap ranks on these values
+  # so that a protein absent from a whole condition is not promoted into the
+  # display by the spread its substituted values create. Handing over the
+  # values rather than a missingness mask means the condition-averaged case
+  # needs no threshold on a collapsed mask.
+  out$observed_mat <- hm_mat
+
+  if (missing_mode == "lod") {
+    sample_conds <- ann$Condition[match(colnames(hm_mat), ann$ColumnName)]
+    keep_rows    <- rep(FALSE, nrow(hm_mat))
+    for (cond in unique(sample_conds)) {
+      cond_cols <- which(sample_conds == cond)
+      if (length(cond_cols) >= 2) {
+        n_valid   <- rowSums(!is.na(hm_mat[, cond_cols, drop = FALSE]))
+        keep_rows <- keep_rows | (n_valid >= 2)
+      }
+    }
+    n_omitted      <- sum(!keep_rows)
+    hm_mat         <- hm_mat[keep_rows, , drop = FALSE]
+    proteins       <- proteins[keep_rows]
+    # Per-COLUMN (per-sample) 1st-percentile substitution, mirroring the DIA
+    # route. The 1st percentile of a channel's own observed distribution is
+    # that channel's detection floor; a single floor over the whole matrix
+    # has no standard equivalent and cannot be named in a methods section.
+    # This is imputeLCMD::impute.MinDet with q = 0.01.
+    n_imputed      <- sum(is.na(hm_mat))
+    lod_vec        <- apply(hm_mat, 2, quantile, probs = 0.01, na.rm = TRUE)
+    names(lod_vec) <- colnames(hm_mat)
+    # A channel observed nowhere yields a non-finite floor; substituting it
+    # would leave NAs in a matrix the plotting path expects to be complete.
+    if (any(!is.finite(lod_vec)))
+      lod_vec[!is.finite(lod_vec)] <- median(lod_vec[is.finite(lod_vec)])
+    for (ci in seq_len(ncol(hm_mat))) {
+      na_m <- is.na(hm_mat[, ci])
+      if (any(na_m)) hm_mat[na_m, ci] <- lod_vec[ci]
+    }
+    hm_lod_value   <- as.numeric(median(lod_vec))
+    # Diagnostic. Within a plex all channels are quantified from the same
+    # MS2 scans, so after median centering the per-channel floors should sit
+    # close together; a wide spread is information the user wants.
+    logger(paste0("Heatmap [TMT]: per-sample LOD floors  -  min=",
+                  round(min(lod_vec), 3), ", median=", round(median(lod_vec), 3),
+                  ", max=", round(max(lod_vec), 3), ", max-min=",
+                  round(max(lod_vec) - min(lod_vec), 3), " log2 units (ratio=",
+                  round(max(lod_vec) / min(lod_vec), 4), ")"))
+  } else {
+    complete_rows <- complete.cases(hm_mat)
+    n_omitted     <- sum(!complete_rows)
+    hm_mat        <- hm_mat[complete_rows, , drop = FALSE]
+    proteins      <- proteins[complete_rows]
+    # Nothing is substituted in omit mode, so ranking on the post-filter
+    # matrix and on the observed values are the same computation.
+    out["observed_mat"] <- list(NULL)
+  }
+
+  if (nrow(hm_mat) < 2) {
+    return(list(error = "Too few proteins after filtering."))
+  }
+
+  gene_names <- tmt_cache_gene_labels(lc, proteins)
+
+  cond_names <- sort(unique(sample_groups[!is.na(sample_groups)]))
+  out$col_to_group <- setNames(
+    ann$Condition[match(colnames(hm_mat), ann$ColumnName)],
+    colnames(hm_mat)
+  )
+
+  out$provenance <- list(
+    source           = "tmt",
+    pipeline         = "tmt",
+    pipeline_label   = "TMT quantitative proteomics pipeline",
+    route            = tmt_route,
+    n_proteins_input = nrow(hm_mat) + n_omitted,
+    missing_mode     = missing_mode,
+    lod_value        = hm_lod_value,
+    lod_scope        = if (missing_mode == "lod") "per_sample_1st_percentile" else NA_character_,
+    n_omitted        = n_omitted,
+    n_imputed        = n_imputed,
+    batch_corrected  = did_batch_hm,
+    n_proteins_batch_not_estimable = n_bc_not_est_hm,
+    n_proteins_single_plex = n_single_plex_hm,
+    condition_names  = cond_names,
+    software_used    = "limma + plotly"
+  )
+
+  out$na_display <- "zero"   # unchanged TMT behaviour
+  n_conds    <- length(cond_names)
+  mode_label <- paste0("TMT Limma (", n_conds, " conditions)")
+  out$abundance_mat <- hm_mat; out$gene_names <- gene_names; out$accessions <- proteins
+  out$mode_label <- mode_label
+  out
+}
+
+# DIA proteins: omit incomplete proteins or fill at each sample's 1st
+# percentile, batch correction (batch_groups, NULL when not used), the most
+# variable proteins (ranked on observed values), plus picked genes.
+heatmap_prepare_dia <- function(cache, cond_groups, batch_groups = NULL, missing_mode = "omit",
+                                n_top = 50, selected_genes = character(0), logger = message) {
+  mat  <- cache$protein_matrix
+  grps <- cond_groups
+  cond_map <- setNames(
+    rep(names(grps), vapply(grps, length, integer(1))),
+    unlist(grps)
+  )
+  use_samps <- intersect(colnames(mat), unlist(grps))
+  mat <- mat[, use_samps, drop = FALSE]
+  mat_full <- mat  # keep full matrix for gene picker
+  out <- list()
+  n_omitted <- 0L; n_imputed <- 0L
+  if (missing_mode == "omit") {
+    keep      <- complete.cases(mat)
+    n_omitted <- sum(!keep)
+    mat       <- mat[keep, , drop = FALSE]
+  } else {
+    # Per-COLUMN (per-sample) 1st-percentile substitution. The 1st percentile
+    # of a sample's own observed distribution is a sample-level detection
+    # floor; the previous per-row version substituted each protein's own
+    # minimum, which is not a detection floor.
+    n_imputed <- sum(is.na(mat))
+    for (ci in seq_len(ncol(mat))) {
+      na_m <- is.na(mat[, ci])
+      if (any(na_m)) {
+        lod_v <- quantile(mat[, ci], 0.01, na.rm = TRUE)
+        mat[na_m, ci] <- lod_v
+      }
+    }
+  }
+
+  if (!is.null(batch_groups) && requireNamespace("limma", quietly = TRUE)) {
+    bat_map   <- setNames(
+      rep(names(batch_groups), vapply(batch_groups, length, integer(1))),
+      unlist(batch_groups)
+    )
+    batch_vec <- bat_map[colnames(mat)]
+    cond_vec  <- cond_map[colnames(mat)]
+    cond_vec[is.na(cond_vec)] <- "Unknown"
+    mat <- tryCatch(
+      limma::removeBatchEffect(mat, batch = batch_vec,
+                               design = model.matrix(~ factor(cond_vec))),
+      error = function(e) mat)
+  }
+
+  top_n    <- as.integer(n_top %||% 50L)
+  # Rank on observed cells only. Imputed cells are masked back to NA first,
+  # so a protein's rank reflects measured variation rather than the spread
+  # introduced by substituting a constant for its missing values.
+  .obs_na  <- is.na(mat_full[rownames(mat), colnames(mat), drop = FALSE])
+  .obs_mat <- mat
+  .obs_mat[.obs_na] <- NA_real_
+  row_vars <- apply(.obs_mat, 1, var, na.rm = TRUE)
+  row_vars[is.na(row_vars)] <- 0
+  top_rows <- names(sort(row_vars, decreasing = TRUE)[seq_len(min(top_n, nrow(mat)))])
+  mat_sel  <- mat[top_rows, , drop = FALSE]
+
+  # If user has selected specific genes AND LOD imputation is active, include
+  # them even if they were dropped by the complete.cases() filter.
+  # In Omit-NA mode, proteins with missing values are intentionally excluded.
+  .sel_genes_now <- selected_genes
+  if (length(.sel_genes_now) > 0 && missing_mode != "omit") {
+    acc_to_gene_full <- cache$acc_to_gene %||% character(0)
+    full_gn <- acc_to_gene_full[rownames(mat_full)]
+    full_gn[is.na(full_gn)] <- rownames(mat_full)[is.na(full_gn)]
+    sel_accs <- rownames(mat_full)[full_gn %in% .sel_genes_now]
+    missing_accs <- setdiff(sel_accs, rownames(mat_sel))
+    if (length(missing_accs) > 0) {
+      add_mat <- mat_full[missing_accs, use_samps, drop = FALSE]
+      # Column LODs must come from the FULL matrix: add_mat holds only the
+      # handful of rescued proteins, and a 1st percentile over 2-3 values is
+      # meaningless.
+      .rescue_lod <- apply(mat_full[, use_samps, drop = FALSE], 2,
+                           quantile, probs = 0.01, na.rm = TRUE)
+      for (ci in seq_len(ncol(add_mat))) {
+        na_m <- is.na(add_mat[, ci])
+        if (any(na_m)) add_mat[na_m, ci] <- .rescue_lod[ci]
+      }
+      mat_sel <- rbind(mat_sel, add_mat)
+    }
+  }
+
+  acc_to_gene <- cache$acc_to_gene %||% character(0)
+  gene_names  <- acc_to_gene[rownames(mat_sel)]
+  gene_names[is.na(gene_names)] <- rownames(mat_sel)[is.na(gene_names)]
+  proteins    <- rownames(mat_sel)
+
+  out$col_to_group <- setNames(cond_map[colnames(mat_sel)], colnames(mat_sel))
+  out$full_mat     <- mat_full   # full matrix for gene-picker rescue in Refresh View
+  out$acc_to_gene  <- cache$acc_to_gene %||% character(0)
+
+  out$provenance <- list(
+    source           = "dia",
+    n_proteins_input = nrow(mat),
+    top_n            = nrow(mat_sel),
+    missing_mode     = missing_mode,
+    n_omitted        = n_omitted,
+    n_imputed        = n_imputed,
+    batch_corrected  = !is.null(batch_groups),
+    condition_names  = names(grps),
+    software_used    = "plotly"
+  )
+
+  out$na_display <- "zero"   # unchanged DIA behaviour
+  mode_label <- "DIA (log2 Abundance)"
+  out$abundance_mat <- mat_sel; out$gene_names <- gene_names; out$accessions <- proteins
+  out$mode_label <- mode_label
+  # the gene picker offers every protein, before the missing-value filter
+  all_acc_genes <- acc_to_gene[rownames(mat_full)]
+  all_acc_genes[is.na(all_acc_genes)] <- rownames(mat_full)[is.na(all_acc_genes)]
+  out$all_genes <- sort(unique(all_acc_genes[nzchar(all_acc_genes)]))
+  out
+}
+
+# Label-free proteins (summary of the upload wizard): protein-level values,
+# omit incomplete proteins or fill at each sample's 1st percentile, batch
+# correction on observed values (batch_groups, NULL when not used) with a
+# display-only column-median fill after it, and the variance filter.
+heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_mode = "omit",
+                               de_engine = NULL, pipeline = NULL, ip_sub = NULL,
+                               igg_conditions = character(0), logger = message) {
+  processed   <- cache$processed
+  acc_to_gene <- cache$acc_to_gene
+  pld         <- processed$ProteinLevelData
+  out <- list()
+
+  pld_wide <- tryCatch(
+    tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
+                       names_from = "RUN", values_from = "LogIntensities"),
+    error = function(e) NULL
+  )
+  if (is.null(pld_wide)) {
+    return(list(error = "Cache pivot failed  -  try re-summarizing."))
+  }
+
+  proteins_v <- pld_wide$Protein
+  mat <- as.matrix(pld_wide[, -1]); rownames(mat) <- proteins_v
+  genes_v <- acc_to_gene[proteins_v]
+  n_mapped <- sum(!is.na(genes_v) & genes_v != "")
+  genes_v[is.na(genes_v) | genes_v == ""] <- proteins_v[is.na(genes_v) | genes_v == ""]
+
+  logger(paste0("HM [Cache]: ", length(proteins_v), " proteins in PLD, ",
+                 n_mapped, " mapped to gene names, ",
+                 length(acc_to_gene), " entries in acc_to_gene, ",
+                 sum(is.na(mat)), " NAs in matrix (",
+                 ncol(mat), " runs)"))
+
+  # Build run-to-label & condition maps from PLD metadata
+  run_label_map <- unique(pld[, c("RUN", "GROUP", "SUBJECT")])
+  run_to_cond  <- setNames(as.character(run_label_map$GROUP),
+                           as.character(run_label_map$RUN))
+  run_to_label <- setNames(as.character(run_label_map$SUBJECT),
+                           as.character(run_label_map$RUN))
+  cn             <- colnames(mat)
+  matched_conds  <- run_to_cond[cn]
+  matched_conds[is.na(matched_conds)] <- "Unknown"
+  col_labels     <- run_to_label[cn]
+  col_labels[is.na(col_labels)] <- cn[is.na(col_labels)]
+  colnames(mat)  <- col_labels
+
+
+  # ── Missing value strategy (user-selected) ────────────────────────────
+  missing_mode  <- missing_mode %||% "omit"
+  n_omitted_mv  <- 0L
+  n_lod_imputed <- 0L
+  if (missing_mode == "omit") {
+    complete_rows <- complete.cases(mat)
+    n_omitted_mv  <- sum(!complete_rows)
+    mat           <- mat[complete_rows, , drop = FALSE]
+    proteins_v    <- proteins_v[complete_rows]
+    genes_v       <- genes_v[complete_rows]
+    if (nrow(mat) < 2) {
+      return(list(error = paste0("Too few complete proteins after omitting rows with missing values (",
+               n_omitted_mv, " omitted). Try LOD imputation instead.")))
+    }
+  } else if (missing_mode == "lod") {
+    for (ci in seq_len(ncol(mat))) {
+      na_m <- is.na(mat[, ci])
+      if (any(na_m)) {
+        lod_v          <- quantile(mat[, ci], 0.01, na.rm = TRUE)
+        mat[na_m, ci]  <- lod_v
+        n_lod_imputed  <- n_lod_imputed + sum(na_m)
+      }
+    }
+  }
+  # ── End missing value handling ────────────────────────────────────────
+
+  # Batch correction for visualization (limma::removeBatchEffect)
+  batch_applied <- FALSE
+  # Cells fabricated by the pre-batch fill below. Declared here so
+  # provenance reports 0 when batch correction does not run at all.
+  .n_prebatch_imputed     <- 0L
+  .batch_remap_ambiguous  <- FALSE
+  # Rows limma could not estimate a batch coefficient for. These pass
+  # through removeBatchEffect uncorrected and are displayed alongside
+  # corrected rows, so the count is captured and reported rather than
+  # left in limma's console warning where the app log never sees it.
+  .n_partial_na_rows      <- 0L
+  bg <- batch_groups
+  if (!is.null(bg) && length(bg) >= 2) {
+    cn_mat <- colnames(mat)   # post-relabel: SUBJECT values
+
+    # Remap batch groups: user assigned original PD column names; ProDA PLD
+    # uses bioreplicate (SUBJECT after relabeling) or sample_name (RUN).
+    # Use cache$design_df to build original_col → bioreplicate map.
+    bg_remapped <- bg
+    design_map  <- cache$design_df
+    if (!is.null(design_map) &&
+        all(c("sample", "bioreplicate") %in% colnames(design_map))) {
+      col_to_subj <- setNames(design_map$bioreplicate, design_map$sample)
+      # Also try via sample_name in case mat was relabeled to sample_name
+      col_to_sname <- setNames(design_map$sample_name, design_map$sample)
+      bg_remapped <- lapply(bg, function(runs) {
+        via_subj  <- col_to_subj[runs];  via_sname <- col_to_sname[runs]
+        # A run that resolves through BOTH maps to DIFFERENT columns is
+        # ambiguous: the ifelse below silently prefers the bioreplicate
+        # mapping and the loser is never mentioned. Which value wins is
+        # deliberately left alone -- changing it would re-batch existing
+        # analyses -- but the ambiguity is now reported.
+        .amb <- !is.na(via_subj) & !is.na(via_sname) &
+                via_subj %in% cn_mat & via_sname %in% cn_mat &
+                via_subj != via_sname
+        if (any(.amb)) {
+          .batch_remap_ambiguous <<- TRUE
+          for (.k in which(.amb))
+            logger(paste0("HM [Cache]: WARNING ambiguous batch remap for run '",
+                          runs[.k], "' \u2014 resolves to both '",
+                          via_subj[.k], "' (bioreplicate) and '",
+                          via_sname[.k], "' (sample_name); using '",
+                          via_subj[.k], "'"))
+        }
+        # Prefer whichever mapping produces hits in cn_mat
+        res <- ifelse(!is.na(via_subj)  & via_subj  %in% cn_mat, via_subj,
+               ifelse(!is.na(via_sname) & via_sname %in% cn_mat, via_sname,
+                      runs))
+        unique(res)
+      })
+    }
+
+    # Map run IDs (post-relabel) → batch labels
+    batch_vec <- rep(NA_character_, length(cn_mat))
+    for (bl in names(bg_remapped)) {
+      batch_vec[cn_mat %in% bg_remapped[[bl]]] <- bl
+    }
+    if (!any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2) {
+      # Batch correction runs on REAL VALUES ONLY. limma fits each row from
+      # its available observations, so no fill is needed beforehand, and
+      # filling first was circular: a per-sample median is close to the very
+      # quantity a batch correction estimates, so the fabricated cells pulled
+      # the estimated coefficients toward the fill values and those
+      # coefficients were then applied to every real value. A row with too
+      # few observations to estimate a coefficient passes through
+      # uncorrected rather than being dropped.
+      mat <- withCallingHandlers(
+        limma::removeBatchEffect(mat, batch = batch_vec),
+        warning = function(w) {
+          .wm <- conditionMessage(w)
+          logger(paste0("HM [Cache]: limma removeBatchEffect: ", .wm))
+          if (grepl("Partial NA coefficient", .wm, fixed = TRUE)) {
+            .wn <- suppressWarnings(as.integer(
+              sub("^[^0-9]*([0-9]+).*$", "\\1", .wm)))
+            if (!is.na(.wn)) .n_partial_na_rows <<- .wn
+          }
+          invokeRestart("muffleWarning")
+        }
+      )
+      batch_applied <- TRUE
+      if (.n_partial_na_rows > 0L)
+        logger(paste0("HM [Cache]: ", .n_partial_na_rows, " protein(s) had ",
+                      "too few observations to estimate a batch coefficient ",
+                      "and are displayed UNCORRECTED"))
+      logger(paste0("HM [Cache]: removeBatchEffect applied (",
+                    length(unique(batch_vec)), " batches)"))
+      # Fill with the PER-SAMPLE (column) median, now AFTER correction, so
+      # these values affect display only. This is a column median, not a row
+      # median: median(mat[!na_m, ci]) is taken over the observed values of
+      # column ci. Counted at the point the loop actually runs.
+      .n_prebatch_imputed <- as.integer(sum(is.na(mat)))
+      for (ci in seq_len(ncol(mat))) {
+        na_m <- is.na(mat[, ci])
+        if (any(na_m)) mat[na_m, ci] <- median(mat[!na_m, ci], na.rm = TRUE)
+      }
+      if (.n_prebatch_imputed > 0L)
+        logger(paste0("HM [Cache]: column-median fill replaced ",
+                      .n_prebatch_imputed, " missing cell(s) AFTER ",
+                      "removeBatchEffect (display only)"))
+    } else {
+      logger(paste0("HM [Cache]: batch correction skipped (",
+                    sum(is.na(batch_vec)), " runs unmatched to any batch)"))
+    }
+  }
+
+  n_before_zs <- nrow(mat)
+  kept_idx   <- rowwise_zscore(mat, col_labels)$kept_idx
+  proteins_v <- proteins_v[kept_idx]
+  genes_v    <- genes_v[kept_idx]
+  mat_raw    <- mat[kept_idx, , drop = FALSE]
+  rownames(mat_raw) <- genes_v
+
+  logger(paste0("HM [Cache]: Variance filter kept ", length(kept_idx), "/",
+                 n_before_zs, " proteins (",
+                 n_before_zs - length(kept_idx), " dropped)"))
+
+  out$acc_to_gene  <- acc_to_gene
+  out$col_to_group <- setNames(matched_conds, col_labels)
+  # On the ProDA subroute nothing is imputed, so a zero-filled cell in a
+  # z-score display is indistinguishable from a protein sitting exactly at
+  # its own mean. Render those cells as gaps instead. SAINT and every
+  # other route keep the zero fill.
+  out$na_display <- if (identical(de_engine, "proda")) "gap" else "zero"
+
+  # Provenance
+  pipeline_label <- cache$pipeline_label %||% pipeline
+  out$provenance <- list(
+    pipeline         = pipeline, ip_sub = ip_sub,
+    pipeline_label   = pipeline_label,
+    n_proteins       = nrow(mat_raw), n_samples = ncol(mat_raw),
+    condition_names  = names(cond_groups),
+    batch_corrected  = batch_applied,
+    missing_mode     = missing_mode,
+    n_omitted        = n_omitted_mv,
+    lod_n_imputed    = n_lod_imputed,
+    lod_scope        = if (missing_mode == "lod") "per_sample_1st_percentile" else NA_character_,
+    prebatch_imputation_method   = "column_median",
+    prebatch_n_imputed           = .n_prebatch_imputed,
+    prebatch_imputation_position = "after_batch_correction",
+    batch_remap_ambiguous      = .batch_remap_ambiguous,
+    batch_partial_na_rows      = .n_partial_na_rows,
+    ebn_ref_proteins = cache$ebn_ref_vector %||% character(0),
+    igg_conditions   = igg_conditions %||% character(0),
+    from_cache       = TRUE
+  )
+
+  out$abundance_mat <- mat_raw; out$gene_names <- genes_v; out$accessions <- proteins_v
+  out$mode_label <- pipeline_label
+  out
+}
+
+# Row scaling and row / column order of a heatmap matrix (OSMSS 4.0, A8: moved
+# out of build_heatmap_plotly so the Script tab can give it without the plot).
+# Returns list(z_mat, row_clustering_applied, col_clustering_applied), or NULL
+# when fewer than two rows or columns remain.
+heatmap_order_matrix <- function(mat, col_order_mode = "cluster", col_groups = NULL,
+                                 scale_mode = "zscore", na_display = "zero", log_fn = message) {
   if (is.null(mat) || nrow(mat) < 2 || ncol(mat) < 2) return(NULL)
 
   is_zscore_display <- scale_mode %in% c("zscore", "zscore_pre")
@@ -3733,6 +4587,21 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
       })
     }
   }
+
+  list(z_mat = z_mat, row_clustering_applied = row_clustering_applied,
+       col_clustering_applied = col_clustering_applied)
+}
+
+build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
+                                 col_order_mode = "cluster", col_groups = NULL,
+                                 scale_mode = "zscore", na_display = "zero",
+                                 log_fn = message) {
+  ho <- heatmap_order_matrix(mat, col_order_mode, col_groups, scale_mode, na_display, log_fn)
+  if (is.null(ho)) return(NULL)
+  is_zscore_display <- scale_mode %in% c("zscore", "zscore_pre")
+  z_mat <- ho$z_mat
+  row_clustering_applied <- ho$row_clustering_applied
+  col_clustering_applied <- ho$col_clustering_applied
 
   # Hover text
   hover_mat <- matrix("", nrow = nrow(z_mat), ncol = ncol(z_mat))
