@@ -92,6 +92,7 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$script_note   <- NULL
     de_rv$script_target <- paste0("de: ", result$provenance$cond_group %||% isolate(.get_de_ctrl_cond()$cond),
                                   " vs ", result$provenance$ctrl_group %||% isolate(.get_de_ctrl_cond()$ctrl))
+    .de_gsea_from("lf_step_log", de_rv$script_target)
     de_rv$analysis_mode <- "proda"
     de_rv$render_count  <- isolate(de_rv$render_count) + 1L
     rv$provenance$de    <- result$provenance
@@ -134,6 +135,7 @@ server_de <- function(input, output, session, rv, logger) {
       return()
     }
     de_rv$result_df     <- result$result_df
+    de_rv$gsea_from     <- NULL   # SAINTexpress is not in the step log
     de_rv$plot_data     <- result$plot_data
     de_rv$protein_df    <- result$result_df  # enables filtering by BFDR/SaintScore/Confidence
     de_rv$analysis_mode <- "saint"
@@ -191,6 +193,7 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$tmt_filtered_df <- res$filtered_df
     de_rv$script_note    <- NULL
     de_rv$script_target  <- paste0("de: ", res$cond_test, " vs ", res$cond_ref)
+    .de_gsea_from("tmt_step_log", de_rv$script_target)
     de_rv$render_count   <- isolate(de_rv$render_count) + 1L
     rv$provenance$tmt_volcano <- res$provenance_tmt_volcano
     rv$provenance$de          <- res$provenance_de
@@ -207,6 +210,14 @@ server_de <- function(input, output, session, rv, logger) {
                                 tmt = rv$tmt_step_log, NULL)),
     target_fn = reactive(de_rv$script_target),
     note_fn   = reactive(de_rv$script_note))
+
+  # OSMSS 4.0 (A8): the logged DE step behind de_rv$result_df, for GSEA
+  # ("Run GSEA on these results" logs its ranked list after it). NULL when the
+  # result has no step record (SAINTexpress, data saved before 4.0).
+  .de_gsea_from <- function(key, id) {
+    ids <- vapply(isolate(rv[[key]])$steps %||% list(), `[[`, "", "id")
+    de_rv$gsea_from <- if (length(id) == 1 && id %in% ids) list(key = key, id = id) else NULL
+  }
 
   # ===========================================================================
   # DIA  -" expose reactive flags for conditionalPanel
@@ -873,6 +884,7 @@ observeEvent(input$prerun_bait_confirm, {
     req(rv$pd_protein_headers)
     de_rv$plot_data   <- NULL
     de_rv$result_df   <- NULL
+    de_rv$gsea_from   <- NULL
     de_rv$protein_df  <- NULL
     logger("DE: Shared CSV data updated, columns auto-selected")
   })
@@ -1233,6 +1245,7 @@ observeEvent(input$prerun_bait_confirm, {
     }
     de_rv$script_note   <- NULL
     de_rv$script_target <- .dia_de_id   # the presence/absence step, when it runs, replaces this below
+    .de_gsea_from("dia_step_log", .dia_de_id)
 
     rdf <- result$result_df
     n_res <- nrow(rdf)
@@ -1488,6 +1501,7 @@ observeEvent(input$prerun_bait_confirm, {
 
     # Reset previous results
     de_rv$result_df      <- NULL
+    de_rv$gsea_from      <- NULL
     de_rv$plot_data      <- NULL
     de_rv$highlight_gene <- NULL
     de_rv$raw_abund_df   <- NULL
@@ -1811,6 +1825,7 @@ observeEvent(input$prerun_bait_confirm, {
       result_df <- bz$result_df; plot_df <- bz$plot_data; bg_sd <- bz$background_sd
       valid_pep <- rep(TRUE, bz$n_peptides_used)   # count, for the provenance below
       de_rv$script_target <- .de_id; de_rv$script_note <- NULL
+      .de_gsea_from("lf_step_log", .de_id)
 
       de_rv$result_df     <- result_df
       de_rv$plot_data     <- plot_df
@@ -3128,7 +3143,15 @@ observeEvent(input$prerun_bait_confirm, {
       paste0(isolate(input$de_cond_group) %||% "condition", " vs ",
              isolate(input$de_ctrl_group) %||% "control")
     }
-    rv$gsea_incoming <- list(ranked_vec = rl, run = Sys.time(),
+    # OSMSS 4.0 (A8): logged after the DE step it comes from, when there is one
+    .gf <- de_rv$gsea_from; .gstep <- NULL
+    if (!is.null(.gf) && .gf$id %in% vapply(isolate(rv[[.gf$key]])$steps %||% list(), `[[`, "", "id")) {
+      .rid <- sub("^de: ", "gsea ranked list: ", .gf$id)
+      rl <- osmss_step(rv, .gf$key, .rid, "de_gsea_ranked_list", args = list(df = de_rv$result_df),
+                       from = list(df = osmss_ref(.gf$id, "result_df")), logger = logger)
+      .gstep <- list(key = .gf$key, ranked_id = .rid, gsea_id = sub("^de: ", "gsea: ", .gf$id))
+    }
+    rv$gsea_incoming <- list(ranked_vec = rl, run = Sys.time(), step = .gstep,
                              label = paste0("Differential expression results (", cmp,
                                             "), ranked by signed \u03c0-score"))
     logger(paste0("DE GSEA: sent ", length(rl), " ranked genes to the GSEA page (", cmp, ")"))

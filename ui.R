@@ -3649,6 +3649,12 @@ title = tags$a(
                 )
               )
             )
+          ),
+
+          # Tab 4: Script (OSMSS 4.0, A8)
+          nav_panel(
+            title = tagList(icon("code"), " Script"),
+            card_body(class = "p-2", scriptUI("gsea_script"))
           )
         )
       ),

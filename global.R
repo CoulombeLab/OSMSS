@@ -11006,6 +11006,155 @@ de_gsea_ranked_list <- function(df) {
   sort(stats::setNames(score, gene), decreasing = TRUE)
 }
 
+# === GSEA AS LOGGED STEPS (OSMSS 4.0, A8) ====================================
+# Moved unchanged from the GSEA page (server_gsea.R) so that each run can be
+# recorded and written out as a script.
+
+# The app keeps its own copy of each gene-set collection (data/GSEA, named by
+# species and collection); a script run outside OSMSS has none and gets the
+# gene sets from msigdbr directly. Same msigdbr data, same result; a copy saved
+# by an older msigdbr can differ (the GSEA page logs the copy's date).
+gsea_cache_file <- function(cache_dir, species, db_species, collection, subcollection = NULL) {
+  sp_str  <- gsub(" ", "", species)
+  sub_str <- if (is.null(subcollection) || subcollection == "") "ALL" else gsub(":", "-", subcollection)
+  file.path(cache_dir, paste0("msigdb_", sp_str, "_db", db_species, "_", collection, "_", sub_str, ".rds"))
+}
+
+# MSigDB gene sets for a species and collection (msigdbr); the saved copy in
+# getOption("osmss.gsea_cache_dir") when there is one, unless refresh = TRUE.
+# NULL when none are found.
+gsea_gene_sets <- function(species = "Homo sapiens", db_species = "HS", collection = "H",
+                           subcollection = NULL, refresh = FALSE, logger = message) {
+  cache_dir  <- getOption("osmss.gsea_cache_dir")
+  cache_path <- if (!is.null(cache_dir)) gsea_cache_file(cache_dir, species, db_species, collection, subcollection)
+  if (!is.null(cache_path) && file.exists(cache_path) && !isTRUE(refresh)) {
+    cached <- tryCatch(readRDS(cache_path), error = function(e) {
+      logger(paste0("GSEA: Cache read failed (", e$message, ") \u2014 will re-download"))
+      NULL
+    })
+    if (!is.null(cached)) {
+      logger(paste0("GSEA: Using cached gene sets from ", cached$download_date))
+      return(cached$data)
+    }
+  }
+  gene_sets <- tryCatch({
+    args <- list(species = species)
+    if (db_species != "HS") args$db_species <- db_species
+    args$collection <- collection
+    if (!is.null(subcollection)) args$subcollection <- subcollection
+    suppressWarnings(do.call(msigdbr::msigdbr, args))
+  }, error = function(e) {
+    logger(paste0("!!! [GSEA] msigdbr error: ", e$message))
+    NULL
+  })
+  if (is.null(gene_sets) || nrow(gene_sets) == 0) return(NULL)
+  if (!is.null(cache_path)) tryCatch({
+    if (!dir.exists(dirname(cache_path))) dir.create(dirname(cache_path), recursive = TRUE)
+    saveRDS(list(data = gene_sets, download_date = Sys.Date()), cache_path)
+    logger(paste0("GSEA: Cached gene sets to ", cache_path))
+  }, error = function(e) {
+    logger(paste0("GSEA: Could not cache gene sets: ", e$message))
+  })
+  gene_sets
+}
+
+# GSEA Pre-Ranked on a named, decreasingly sorted score vector:
+# clusterProfiler::GSEA, gene sets of 15-500 genes, BH-adjusted, 10 000
+# permutations, seed 42. Returns the clusterProfiler result, or list(error).
+gsea_run <- function(gene_list, species = "Homo sapiens", db_species = "HS", collection = "H",
+                     subcollection = NULL, refresh = FALSE, logger = message) {
+  gene_sets <- gsea_gene_sets(species, db_species, collection, subcollection, refresh, logger)
+  if (is.null(gene_sets)) return(list(error = "No gene sets found for this species/category."))
+  term2gene <- gene_sets[, c("gs_name", "gene_symbol")]
+  n_sets    <- length(unique(term2gene$gs_name))
+  logger(paste0("GSEA: Loaded ", n_sets, " gene sets (", nrow(term2gene), " gene-set pairs)"))
+  set.seed(42)
+  gsea_res <- tryCatch({
+    suppressWarnings(clusterProfiler::GSEA(
+      geneList      = gene_list,
+      TERM2GENE     = term2gene,
+      minGSSize     = 15,
+      maxGSSize     = 500,
+      pvalueCutoff  = 1,
+      pAdjustMethod = "BH",
+      seed          = TRUE,
+      nPermSimple   = 10000,
+      verbose       = FALSE
+    ))
+  }, error = function(e) {
+    logger(paste0("!!! [GSEA] clusterProfiler error: ", e$message))
+    NULL
+  })
+  if (is.null(gsea_res)) return(list(error = "GSEA analysis failed. Check log for details."))
+  gsea_res
+}
+
+# A .rnk file (gene <tab> score, no header) as a ranked list: genes without a
+# name or score dropped, a repeated gene keeps its largest absolute score,
+# sorted from most up to most down.
+gsea_read_rnk <- function(path) {
+  rnk <- utils::read.delim(path, header = FALSE, stringsAsFactors = FALSE,
+                           col.names = c("Gene", "Score"))
+  rnk <- rnk[!is.na(rnk$Gene) & nchar(trimws(rnk$Gene)) > 0, ]
+  rnk <- rnk[is.finite(rnk$Score), ]   # also drops NA
+  rnk <- rnk[order(-abs(rnk$Score)), ]
+  rnk <- rnk[!duplicated(rnk$Gene), ]
+  sort(stats::setNames(rnk$Score, rnk$Gene), decreasing = TRUE)
+}
+
+# A .gct file (GCT 1.2) as an expression matrix, genes x samples.
+gsea_read_gct <- function(path) {
+  all_lines <- readLines(path, warn = FALSE)
+  if (!grepl("^#1\\.2", all_lines[1])) stop("Invalid GCT file: missing #1.2 header.")
+  data_text <- paste(all_lines[3:length(all_lines)], collapse = "\n")
+  gct_df <- utils::read.delim(text = data_text, header = TRUE, stringsAsFactors = FALSE,
+                              check.names = FALSE)
+  sample_cols <- setdiff(colnames(gct_df), c("NAME", "Description"))
+  expr_mat <- as.matrix(gct_df[, sample_cols, drop = FALSE])
+  rownames(expr_mat) <- gct_df$NAME
+  mode(expr_mat) <- "numeric"
+  expr_mat
+}
+
+# A .cls file as the samples' phenotype labels (a factor, levels in file order).
+gsea_read_cls <- function(path) {
+  cls_lines <- readLines(path, warn = FALSE)
+  cls_lines <- cls_lines[nchar(trimws(cls_lines)) > 0]
+  if (length(cls_lines) < 3) stop("Invalid .cls file: expected 3 lines.")
+  class_names <- strsplit(trimws(cls_lines[2]), "\\s+")[[1]]
+  class_names <- class_names[class_names != "#"]
+  label_indices <- as.integer(strsplit(trimws(cls_lines[3]), "\\s+")[[1]])
+  factor(class_names[label_indices + 1], levels = class_names)
+}
+
+# Ranked list from an expression matrix and two phenotypes: limma (second
+# level vs first), score sign(logFC) x -log10(P); genes with no finite score
+# dropped, a repeated gene keeps its first (highest) score.
+gsea_rank_expression <- function(expr_mat, labels, logger = message) {
+  safe_levels <- make.names(levels(factor(labels)))
+  group  <- factor(make.names(as.character(labels)), levels = safe_levels)
+  design <- stats::model.matrix(~ 0 + group)
+  colnames(design) <- levels(group)
+  contrast_str <- paste0(levels(group)[2], " - ", levels(group)[1])
+  contrast_mat <- limma::makeContrasts(contrasts = contrast_str, levels = design)
+  fit  <- limma::lmFit(expr_mat, design)
+  fit2 <- limma::contrasts.fit(fit, contrast_mat)
+  fit2 <- limma::eBayes(fit2)
+  tt   <- limma::topTable(fit2, number = Inf, sort.by = "none")
+  ranking   <- sign(tt$logFC) * (-log10(pmax(tt$P.Value, 1e-300)))
+  gene_list <- stats::setNames(ranking, rownames(expr_mat))
+  n_nonfinite <- sum(!is.finite(gene_list))
+  if (n_nonfinite > 0) {
+    gene_list <- gene_list[is.finite(gene_list)]
+    logger(paste0("GSEA: Dropped ", n_nonfinite,
+                  " genes with non-finite ranking (likely zero-variance rows)"))
+  }
+  gene_list <- sort(gene_list, decreasing = TRUE)
+  gene_list <- gene_list[!duplicated(names(gene_list))]
+  logger(paste0("GSEA: Computed ranking for ", length(gene_list), " genes"))
+  gene_list
+}
+
 # === WAITING SCREEN HELPERS ===================================================
 # Show, update and hide the full-page waiting screen (ui.R, async_task_overlay)
 # used by osmss_main_task() during long steps. Requires shinyjs (loaded above).
