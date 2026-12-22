@@ -3,8 +3,62 @@
 # Shared libraries, constants, and helper functions used across all modules.
 # ============================================================================
 
-# OSMSS release version: shown on the welcome screen and printed in the methods text.
-OSMSS_VERSION <- "3.1"
+# OSMSS release version: shown on the welcome screen, printed in the methods text
+# and stored in every saved experiment. How to number a release: README, "Versions".
+OSMSS_VERSION <- "4.0"
+# Release date for the welcome screen; set when the release is made.
+OSMSS_RELEASE_DATE <- "12/22/26"
+
+# How every methods text names OSMSS (its first sentence). Set before
+# resubmission/release: OSMSS_DOI - the Zenodo DOI of THIS version (not the
+# all-versions DOI, which moves to the newest release).
+OSMSS_URL <- "https://github.com/CoulombeLab/OSMSS"
+OSMSS_DOI <- NA_character_
+# Lowest package versions OSMSS 4.0 accepts (also in installer/install_packages.R). limma 3.62.0 brought the
+# empirical Bayes estimate the 4.0 benchmarks used; older limma gives (slightly) different P values whenever
+# proteins have different numbers of values. The app warns at start when an older copy is loaded.
+OSMSS_MIN_VERSIONS <- c(limma = "3.62.0")
+osmss_old_packages <- function() {
+  old <- vapply(names(OSMSS_MIN_VERSIONS), function(p) {
+    v <- tryCatch(utils::packageVersion(p), error = function(e) NULL)
+    !is.null(v) && v < OSMSS_MIN_VERSIONS[[p]]
+  }, logical(1))
+  names(OSMSS_MIN_VERSIONS)[old]
+}
+
+osmss_citation_sentence <- function(version = OSMSS_VERSION) {
+  v <- as.character(version %||% OSMSS_VERSION)[1]
+  if (is.na(v) || !nzchar(v)) v <- OSMSS_VERSION
+  where <- OSMSS_URL
+  if (!is.na(OSMSS_DOI) && nzchar(OSMSS_DOI)) where <- paste0(where, "; archived version: doi:", OSMSS_DOI)
+  paste0("Data were analyzed with OSMSS (One Stop MS Shop) v", v, ", available at ", where, ".")
+}
+
+# Notice for a saved experiment made before OSMSS 4.0 (no osmss_version, or an
+# older one): 4.0 changed default analyses, so its results may differ from what
+# the current version gives for the same data. NULL when no notice is needed.
+# Version written into a saved experiment: a summary reopened from an older save keeps that save's version
+# (NA when it had none), so the notice and the methods text still say which version made the summary.
+osmss_save_version <- function(prov, kind = "protein") {
+  l <- tryCatch(prov$loaded_summary_version, error = function(e) NULL)
+  if (is.list(l) && identical(l$kind, kind))
+    return(if (identical(l$version, "before 4.0")) NA_character_ else l$version)
+  OSMSS_VERSION
+}
+
+saved_version_notice <- function(bundle_version) {
+  v <- as.character(bundle_version %||% "")[1]
+  older <- !nzchar(v) || is.na(v) ||
+           isTRUE(tryCatch(suppressWarnings(utils::compareVersion(v, "4.0")) < 0, error = function(e) TRUE))
+  if (!older) return(NULL)
+  paste0("This saved experiment was made with ",
+         if (nzchar(v) && !is.na(v)) paste0("OSMSS ", v) else "an OSMSS version before 4.0",
+         ". OSMSS ", OSMSS_VERSION, " changed default analyses after peer review (no k-NN imputation ",
+         "by default; standard limma, one model across all conditions, for DIA, TMT and phospho data; Proteome Discoverer proteins ",
+         "with High FDR confidence only; a 3.x error that left batch out of DIA models is corrected), so its ",
+         "results can differ from what this version gives for ",
+         "the same data. We strongly suggest uploading the data again and saving a new experiment.")
+}
 
 # === PERSISTENT FILE LOGGING ==================================================
 # Writes structured log entries to logs/ directory. Survives crashes.
@@ -97,8 +151,6 @@ library(xml2)
 library(sortable)
 library(glue)
 library(data.table)  # fread for high-performance file I/O
-library(future)      # async background workers (ExtendedTask)
-library(promises)    # promise-based async for Shiny ExtendedTask
 # Bioconductor  -" ProDA / QFeatures (Phase 2 DE engine)
 # Install via: BiocManager::install(c("proDA", "QFeatures", "MsCoreUtils"))
 #
@@ -157,20 +209,10 @@ if (!.PHOSR_AVAILABLE)
 .INVARIANT_PEAK_RATIO <- 0.5
 .INVARIANT_CENTRE_GAP <- 0.1
 
-# === ASYNC WORKER BACKEND =====================================================
-# ExtendedTask workers: 3 background R sessions for concurrent heavy tasks.
-# Each worker is a full R process (~200-400 MB). Increase if server RAM allows.
-tryCatch(
-  {
-    future::plan(future::multisession, workers = 3L)
-    message(">>> SYSTEM: future::multisession backend initialized (workers=3)")
-  },
-  error = function(e) {
-    message(">>> SYSTEM WARNING: future::multisession failed (", e$message,
-            ") - falling back to sequential. Async tasks will block the session.")
-    future::plan(future::sequential)
-  }
-)
+# Long steps (summarization, differential expression) run in this R process
+# with a progress bar: see osmss_main_task(). Up to 3.1 they ran in background
+# R sessions (future::multisession); when such a session failed to start or
+# died, the waiting screen never closed (reviewer report, CSBJ 2026).
 
 .PRODA_LOADED <- FALSE
 if (.PRODA_AVAILABLE) {
@@ -555,12 +597,98 @@ pd_protein_row_idx <- function(all_lines, header_line = all_lines[1]) {
   idx[idx > 1]
 }
 
+# Keep only High-confidence proteins from a Proteome Discoverer export  -" -" -"
+# PD labels each protein row in its "Protein FDR Confidence" column: High = at or
+# below the strict target FDR (1% by default), Medium = up to the relaxed target
+# (5%), Low = above it. OSMSS keeps High only, so a protein list is held to 1%
+# FDR whatever result filter was set in PD. Medium and Low protein rows are
+# removed together with the peptide rows nested under them (lines that start
+# with a comma, up to the next protein row). Nested peptide header lines are
+# always kept, because readers take the first one as the peptide header.
+# A file without an FDR Confidence column (another program's table written in
+# PD layout) is returned unchanged with applied = FALSE.
+# Returns list(lines, applied, n_high, n_medium, n_low).
+pd_filter_high_confidence <- function(all_lines, header_line = all_lines[1]) {
+  out <- list(lines = all_lines, applied = FALSE,
+              n_high = NA_integer_, n_medium = 0L, n_low = 0L)
+  hdr_all <- tryCatch(as.character(
+    read.csv(text = header_line, header = FALSE,
+             stringsAsFactors = FALSE, check.names = FALSE)),
+    error = function(e) character(0))
+  conf_col_idx <- which(grepl("FDR Confidence", hdr_all))[1]
+  if (is.na(conf_col_idx)) return(out)
+
+  prot_idx <- pd_protein_row_idx(all_lines, header_line)
+  .field   <- '(?:"(?:[^"]|"")*"|[^,"]*)'
+  lvl <- sub(paste0("^(?:", .field, ",){", conf_col_idx - 1L, "}",
+                    '"?(High|Medium|Low)"?,.*$'),
+             "\\1", all_lines[prot_idx], perl = TRUE)
+  out$applied  <- TRUE
+  out$n_high   <- sum(lvl == "High")
+  out$n_medium <- sum(lvl == "Medium")
+  out$n_low    <- sum(lvl == "Low")
+  drop_prot <- prot_idx[lvl != "High"]
+  if (length(drop_prot) == 0) return(out)
+
+  # Each line belongs to the protein row at or above it; nested lines start
+  # with a comma. Drop the protein row and its nested lines, keep headers.
+  owner    <- findInterval(seq_along(all_lines), prot_idx)
+  owner_ln <- ifelse(owner > 0, prot_idx[pmax(owner, 1L)], 0L)
+  nested   <- startsWith(all_lines, ",")
+  pep_hdr  <- nested & grepl("Annotated Sequence", all_lines, fixed = TRUE)
+  drop     <- (seq_along(all_lines) %in% drop_prot) |
+              (nested & !pep_hdr & owner_ln %in% drop_prot)
+  out$lines <- all_lines[!drop]
+  out
+}
+
+# Totals of pd_filter_high_confidence() over several files (each a list with a
+# $conf_filter element, as parse_tmt_file_structure() returns). NULL when the
+# filter did not apply to any file.
+pd_conf_filter_totals <- function(files) {
+  cf <- Filter(function(x) isTRUE(x$applied), lapply(files, function(f) f$conf_filter))
+  if (length(cf) == 0) return(NULL)
+  list(applied  = TRUE,
+       n_high   = sum(vapply(cf, function(x) as.integer(x$n_high),   integer(1))),
+       n_medium = sum(vapply(cf, function(x) as.integer(x$n_medium), integer(1))),
+       n_low    = sum(vapply(cf, function(x) as.integer(x$n_low),    integer(1))),
+       n_files  = length(cf))
+}
+
+# Methods sentence for the High-confidence filter; NULL when it did not apply.
+pd_conf_filter_sentence <- function(cf) {
+  if (is.null(cf) || !isTRUE(cf$applied)) return(NULL)
+  n_med <- as.integer(cf$n_medium %||% 0L); n_low <- as.integer(cf$n_low %||% 0L)
+  n_hi  <- as.integer(cf$n_high %||% NA_integer_)
+  multi <- isTRUE((cf$n_files %||% 1L) > 1L)
+  files <- if (multi) " (summed over all files)" else ""
+  if (n_med + n_low == 0L)
+    return(paste0("Only proteins with a High protein FDR confidence in Proteome Discoverer ",
+                  "(protein FDR at or below the strict target, 1% by default) were used; ",
+                  "all ", n_hi, " proteins in the export", files, " met this threshold."))
+  paste0("Only proteins with a High protein FDR confidence in Proteome Discoverer ",
+         "(protein FDR at or below the strict target, 1% by default) were used: ",
+         n_hi, " proteins were kept and ", n_med + n_low, " were excluded (",
+         n_med, " Medium and ", n_low, " Low confidence",
+         if (multi) ", summed over all files" else "", ").")
+}
+
 # Parse the structure of a single PD TMT CSV  -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -" -"
 # Returns a list with: name, all_lines, header_line, headers, protein_idx,
 # pep_hdr_idx, pep_data_idx, abund_cols, ratio_cols, pval_cols,
 # log2_ratio_cols, channel_info, plex_prefix, has_peptides.
-parse_tmt_file_structure <- function(all_lines, file_name = "unknown") {
+parse_tmt_file_structure <- function(all_lines, file_name = "unknown",
+                                     high_confidence_only = TRUE) {
   header_line <- all_lines[1]
+  # Protein-level inputs keep High-confidence proteins only (see
+  # pd_filter_high_confidence). Phospho-enriched files pass FALSE: their
+  # peptides are filtered on their own q-value / Confidence later.
+  conf_filter <- NULL
+  if (isTRUE(high_confidence_only)) {
+    conf_filter <- pd_filter_high_confidence(all_lines, header_line)
+    all_lines   <- conf_filter$lines
+    conf_filter$lines <- NULL
+  }
   protein_headers <- as.character(
     read.csv(text = header_line, header = FALSE,
              stringsAsFactors = FALSE, check.names = FALSE)
@@ -610,6 +738,7 @@ parse_tmt_file_structure <- function(all_lines, file_name = "unknown") {
     protein_idx  = protein_idx,
     pep_hdr_idx  = pep_hdr_idx,
     pep_data_idx = pep_data_idx,
+    conf_filter  = conf_filter,
     abund_cols   = abund_cols,
     abundance_source = abundance_source,
     n_scaled_cols    = length(scaled_cols),
@@ -3515,14 +3644,1718 @@ build_modification_plot <- function(fragpipe_df, gene, uniprot_id,
 #' @param mat Numeric matrix (rows=genes, cols=samples), already subsetted
 #' @param title_txt Plot title
 #' @param mode_label Mode description for metadata
-#' @param col_order_mode "cluster" (default) or "group"
-#' @param col_groups Named character vector (column_name -> group_name), optional
+#' @param col_order_mode "cluster" (default), "group" or "manual"
+#' @param col_groups Named character vector (column_name -> group_name), optional.
+#'   When given (and the columns are samples, not condition averages), a coloured
+#'   condition strip is drawn above the heatmap, and separator lines between
+#'   conditions whenever each condition's samples are contiguous.
 #' @param log_fn Logger function (single string arg), defaults to message()
 #' @return list(plot, height, n_genes, n_samples, mode)
-build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
-                                 col_order_mode = "cluster", col_groups = NULL,
-                                 scale_mode = "zscore", na_display = "zero",
-                                 log_fn = message) {
+
+# ---- Heatmap as steps (OSMSS 4.0, A8) ---------------------------------------
+# heatmap_prepare_*: the matrix of one data type (missing values, batch).
+# heatmap_compute: averaging, ranking and selection of the top proteins, row
+# scaling and clustering, and the exported table. Moved unchanged from the
+# Heatmap page; the plot is drawn from the result (not part of the analysis).
+heatmap_row_labels <- function(gene_names, accessions) {
+  labels <- ifelse(gene_names != "", gene_names, accessions)
+  make.unique(labels, sep = "_")
+}
+
+# prep: list(abundance_mat, gene_names, accessions, col_to_group, and optionally
+# observed_mat, full_mat, acc_to_gene, ebn_acc_to_gene, na_display, mode_label).
+heatmap_compute <- function(prep, n_top = 50, selected_genes = character(0), avg_by_condition = FALSE,
+                            scale_mode = "zscore", col_order_choice = "group", manual_col_order = NULL,
+                            missing_mode = "omit", mode_label = prep$mode_label %||% "", logger = message) {
+  abundance_mat <- prep$abundance_mat; gene_names <- prep$gene_names; accessions <- prep$accessions
+  if (is.null(abundance_mat) || nrow(abundance_mat) < 2)
+    return(list(error = "Too few proteins with valid data."))
+  # Store full (per-replicate) results
+  row_labels <- heatmap_row_labels(gene_names, accessions)
+  rownames(abundance_mat) <- row_labels
+  out <- list(abundance_mat = abundance_mat, gene_names = gene_names, accessions = accessions,
+              all_genes = sort(unique(row_labels[row_labels != ""])), notes = character(0))
+
+  # --- Averaging by condition (if toggled ON) ---
+  avg_mode <- isTRUE(avg_by_condition)
+  ctg      <- prep$col_to_group
+
+  if (avg_mode && !is.null(ctg) && length(ctg) > 0) {
+    work_mat <- heatmap_group_average(abundance_mat, ctg)
+    if (is.null(work_mat) || ncol(work_mat) < 2) {
+      out$notes <- c(out$notes, "Cannot average: fewer than 2 groups with data.")
+      work_mat <- abundance_mat
+    }
+  } else {
+    work_mat <- abundance_mat
+  }
+
+  # Build enriched stats_df from the *working* matrix
+  row_vars <- apply(work_mat, 1, var, na.rm = TRUE)
+  row_vars[is.na(row_vars)] <- 0
+
+  # Selection ranks on the OBSERVED, pre-imputation values where the caller
+  # supplied them (TMT LOD mode). Ranking on the post-imputation matrix
+  # promotes a protein absent from a whole condition on the spread its
+  # substituted values create. Taking the values rather than a missingness
+  # mask means the condition-averaged case needs no threshold on a collapsed
+  # mask: each condition mean is simply formed from its observed channels.
+  # stats_df, the displayed cell values, the colour scale and the export path
+  # all keep the post-imputation matrix; this changes which proteins are
+  # selected and nothing else. A protein with one imputed channel in a
+  # condition still displays that condition's mean; it just does not gain
+  # rank from the imputer's spread.
+  # Absent observed_mat (LF, IP/SAINT, DIA, or omit mode) -> unchanged.
+  #
+  # A condition mean used for variance ranking is only formed when at least
+  # 50% of that condition's channels were observed. Matches .tcl_min_rep_frac
+  # on the DIA and TMT trends routes, so one coverage rule governs the app.
+  .hm_min_obs_frac <- 0.5
+  .hm_rank_vars    <- row_vars
+  .hm_rank_basis   <- NA_character_
+  .hm_n_unrankable <- NA_integer_
+  .hm_obs <- prep$observed_mat
+  if (!is.null(.hm_obs) && is.matrix(.hm_obs) &&
+      identical(rownames(.hm_obs), accessions) &&
+      identical(colnames(.hm_obs), colnames(abundance_mat))) {
+    .rank_mat <- .hm_obs
+    rownames(.rank_mat) <- row_labels
+    if (avg_mode && !is.null(ctg) && length(ctg) > 0 &&
+        !identical(colnames(.rank_mat), colnames(work_mat))) {
+      # Condition means from observed channels only. Below the coverage rule
+      # the mean is NA rather than being formed from one surviving channel.
+      .rk_grp <- ctg[colnames(.rank_mat)]
+      .rk_grp[is.na(.rk_grp)] <- "Ungrouped"
+      .rk_avg <- matrix(NA_real_, nrow = nrow(.rank_mat), ncol = ncol(work_mat),
+                        dimnames = list(rownames(.rank_mat), colnames(work_mat)))
+      for (.g in colnames(work_mat)) {
+        .g_cols <- colnames(.rank_mat)[.rk_grp == .g]
+        if (length(.g_cols) == 0) next
+        .g_sub  <- .rank_mat[, .g_cols, drop = FALSE]
+        .g_nobs <- rowSums(!is.na(.g_sub))
+        .g_mu   <- rowMeans(.g_sub, na.rm = TRUE)
+        .g_mu[(.g_nobs / length(.g_cols)) < .hm_min_obs_frac] <- NA_real_
+        .rk_avg[, .g] <- .g_mu
+      }
+      .rank_mat <- .rk_avg
+    }
+    if (identical(dim(.rank_mat), dim(work_mat))) {
+      # Fewer than two observed values yields no variance: rank last rather
+      # than error, and count how many proteins that applies to.
+      .rk_nobs         <- rowSums(!is.na(.rank_mat))
+      .hm_n_unrankable <- sum(.rk_nobs < 2L)
+      .hm_rank_vars    <- apply(.rank_mat, 1, var, na.rm = TRUE)
+      .hm_rank_vars[is.na(.hm_rank_vars) | .rk_nobs < 2L] <- 0
+      .hm_rank_basis   <- "observed_pre_imputation"
+    }
+  }
+
+  stats_df <- data.frame(
+    GeneName  = gene_names,
+    Accession = accessions,
+    Variance  = round(row_vars, 4),
+    stringsAsFactors = FALSE
+  )
+
+  # Append raw (pre-z-score) abundance values as additional columns
+  abundance_df <- as.data.frame(work_mat, stringsAsFactors = FALSE)
+  colnames(abundance_df) <- colnames(work_mat)
+  stats_df <- cbind(stats_df, abundance_df)
+
+  # Select genes to display, ranked by working-matrix variance
+  if (is.null(n_top) || is.na(n_top) || n_top < 1) n_top <- 50
+
+  # Rescue: if user selected specific genes not present in abundance_mat,
+  # pull them from hm$full_mat (if available) and impute NAs at per-row LOD.
+  .hm_mm_now <- missing_mode %||% "omit"
+  full_mat <- prep$full_mat
+  if (length(selected_genes) > 0 && !is.null(full_mat) &&
+      !identical(.hm_mm_now, "omit")) {
+    .lookup_gn <- if (!is.null(prep$acc_to_gene) && length(prep$acc_to_gene) > 0) {
+      prep$acc_to_gene
+    } else if (!is.null(prep$ebn_acc_to_gene) && length(prep$ebn_acc_to_gene) > 0) {
+      prep$ebn_acc_to_gene
+    } else {
+      setNames(gene_names, accessions)
+    }
+    full_gn_mapped <- .lookup_gn[rownames(full_mat)]
+    full_gn_mapped[is.na(full_gn_mapped)] <- rownames(full_mat)[is.na(full_gn_mapped)]
+    missing_genes <- setdiff(selected_genes, row_labels)
+    if (length(missing_genes) > 0) {
+      rescue_accs <- rownames(full_mat)[full_gn_mapped %in% missing_genes]
+      if (length(rescue_accs) > 0) {
+        add_cols <- intersect(colnames(full_mat), colnames(abundance_mat))
+        add_mat  <- full_mat[rescue_accs, add_cols, drop = FALSE]
+        .rescue_lod <- apply(full_mat[, add_cols, drop = FALSE], 2,
+                             quantile, probs = 0.01, na.rm = TRUE)
+        for (ci in seq_len(ncol(add_mat))) {
+          na_m <- is.na(add_mat[, ci])
+          if (any(na_m)) add_mat[na_m, ci] <- .rescue_lod[ci]
+        }
+        add_gn   <- full_gn_mapped[rescue_accs]
+        abundance_mat <- rbind(abundance_mat, add_mat)
+        gene_names    <- c(gene_names, add_gn)
+        accessions    <- c(accessions, rescue_accs)
+        row_labels    <- heatmap_row_labels(gene_names, accessions)
+        rownames(abundance_mat) <- row_labels
+        # Recompute work_mat to include rescued rows
+        if (avg_mode && !is.null(ctg) && length(ctg) > 0) {
+          work_mat <- heatmap_group_average(abundance_mat, ctg)
+          if (is.null(work_mat) || ncol(work_mat) < 2) work_mat <- abundance_mat
+        } else {
+          work_mat <- abundance_mat
+        }
+        row_vars <- apply(work_mat, 1, var, na.rm = TRUE)
+        row_vars[is.na(row_vars)] <- 0
+        # Rescued rows change the row set, so observed_mat no longer aligns:
+        # fall back to post-imputation ranking for this call.
+        .hm_rank_vars    <- row_vars
+        .hm_rank_basis   <- NA_character_
+        .hm_n_unrankable <- NA_integer_
+      }
+    }
+  }
+
+  if (length(selected_genes) > 0) {
+    keep_idx <- which(row_labels %in% selected_genes)
+  } else {
+    ranked   <- order(.hm_rank_vars, decreasing = TRUE)
+    keep_idx <- head(ranked, n_top)
+  }
+
+  if (length(keep_idx) == 0) {
+    return(list(error = "No genes match the filter."))
+  }
+  if (length(keep_idx) < 2) keep_idx <- rep(keep_idx, 2)  # plotly needs >=2 rows
+
+  sub_mat <- work_mat[keep_idx, , drop = FALSE]
+
+  # Remove rows that are entirely NA
+  all_na <- apply(sub_mat, 1, function(r) all(is.na(r)))
+  sub_mat <- sub_mat[!all_na, , drop = FALSE]
+
+  if (nrow(sub_mat) < 2) {
+    return(list(error = "Too few proteins with data after filtering."))
+  }
+
+  # --- Heatmap scale mode ---
+  hm_scale_mode <- scale_mode %||% "zscore"
+
+  # --- When averaging by condition AND z-score, z-score per-replicate FIRST, then average ---
+  if (identical(hm_scale_mode, "zscore") && avg_mode && !is.null(ctg) && length(ctg) > 0) {
+    full_sub <- abundance_mat[rownames(sub_mat), , drop = FALSE]
+    rm_vals  <- rowMeans(full_sub, na.rm = TRUE)
+    rs_vals  <- apply(full_sub, 1, sd, na.rm = TRUE)
+    ok       <- !is.na(rs_vals) & rs_vals > 0
+    if (sum(ok) >= 2) {
+      z_full <- (full_sub[ok, , drop = FALSE] - rm_vals[ok]) / rs_vals[ok]
+      avg_z  <- heatmap_group_average(z_full, ctg)
+      if (!is.null(avg_z) && nrow(avg_z) >= 2) {
+        sub_mat       <- avg_z
+        hm_scale_mode <- "zscore_pre"   # z-score already applied; keep z-score display styling
+      }
+    }
+  } else if (identical(hm_scale_mode, "abundance")) {
+    hm_scale_mode <- "abundance"   # pass through as-is (no z-score)
+  }
+
+  # Which z-score ordering actually ran. These are different quantities:
+  # averaging first shrinks the SD and enlarges the resulting z-scores.
+  .hm_z_order <- if (identical(hm_scale_mode, "zscore_pre")) {
+    "z-score per replicate, then averaged by condition"
+  } else if (identical(hm_scale_mode, "abundance")) {
+    NA_character_
+  } else if (isTRUE(avg_mode) && !is.null(ctg) && length(ctg) > 0) {
+    "averaged by condition, then z-scored"
+  } else {
+    "z-score per sample column"
+  }
+
+  n_showing <- nrow(sub_mat)
+
+  # Determine column ordering mode
+  user_col_order <- manual_col_order
+
+  # --- Update provenance display fields ---
+  sel_genes_ui <- selected_genes
+  .hm_sel_method  <- if (length(sel_genes_ui) > 0) "gene_filter" else "top_variance"
+  # Mirror what is actually passed to build_heatmap_plotly() below: a manual
+  # order wins; otherwise the "Sample order" choice (grouped by condition,
+  # the default, or clustered). Grouping needs sample columns with known
+  # conditions, so the averaged view and unknown conditions fall back to
+  # clustering.
+  .hm_order_choice <- col_order_choice %||% "group"
+  .hm_can_group    <- !isTRUE(avg_mode) && !is.null(ctg) &&
+                      sum(colnames(sub_mat) %in% names(ctg)) >= 2
+  .hm_col_mode    <- if (!is.null(user_col_order) && length(user_col_order) > 0 &&
+                         length(intersect(user_col_order, colnames(sub_mat))) > 0) {
+    "manual"
+  } else if (identical(.hm_order_choice, "group") && .hm_can_group) {
+    "grouped"
+  } else {
+    "hierarchical (ward.D2, euclidean)"
+  }
+  # Provenance fields this view sets (the page adds them to the heatmap's record)
+  out$prov <- list(
+    n_proteins_displayed = as.numeric(n_showing),
+    selection_method     = .hm_sel_method,
+    top_n                = if (.hm_sel_method == "top_variance") as.numeric(n_top) else numeric(),
+    gene_filter          = if (.hm_sel_method == "gene_filter") sel_genes_ui else character(),
+    avg_by_condition     = isTRUE(avg_mode),
+    row_scaling          = if (identical(hm_scale_mode, "abundance")) "normalized-abundance" else "z-score",
+    z_score_order        = .hm_z_order,
+    col_clustering       = .hm_col_mode,
+    row_clustering       = if (nrow(sub_mat) > 2) "hierarchical (ward.D2, euclidean)" else "none (fewer than three rows)")
+  # Only when ranking used the observed values (LF, IP/SAINT and DIA unchanged)
+  if (!is.na(.hm_rank_basis))
+    out$prov <- c(out$prov, list(rank_basis = .hm_rank_basis, rank_min_obs_frac = .hm_min_obs_frac,
+                                 n_proteins_unrankable = .hm_n_unrankable))
+
+  # --- Build title ---
+  scale_label <- if (identical(hm_scale_mode, "abundance")) "log2 Abundance" else "Row Z-score"
+  avg_tag <- if (avg_mode && !is.null(ctg)) " [Averaged by Condition]" else ""
+  .hm_order_lbl <- switch(.hm_col_mode %||% "",
+                          grouped = "rows clustered, columns grouped by condition",
+                          manual  = "rows clustered, columns in manual order",
+                          "Hierarchical Clustering")
+  title_txt <- paste0("Top ", n_showing, " Genes \u2014 ", mode_label,
+                      " (", scale_label, ", ", .hm_order_lbl, ")", avg_tag)
+
+  col_mode <- if (identical(.hm_col_mode, "grouped")) "group" else "cluster"
+  if (!is.null(user_col_order) && length(user_col_order) > 0) {
+    matched <- intersect(user_col_order, colnames(sub_mat))
+    extra   <- setdiff(colnames(sub_mat), user_col_order)
+    if (length(matched) > 0) {
+      sub_mat <- sub_mat[, c(matched, extra), drop = FALSE]
+      col_mode <- "manual"
+    }
+  }
+
+  # Row scaling and order, as the plot draws them (the plot itself is not part
+  # of the analysis). Missing-cell display is set by the route that built the
+  # matrix: only the LF-cache ProDA subroute asks for gaps.
+  out$plot_args <- list(col_order_mode = col_mode, col_groups = if (!isTRUE(avg_mode)) ctg else NULL,
+                        scale_mode = hm_scale_mode, na_display = prep$na_display %||% "zero")
+  ho <- heatmap_order_matrix(sub_mat, col_mode, out$plot_args$col_groups, hm_scale_mode,
+                             out$plot_args$na_display, log_fn = logger)
+  out$ordered <- ho   # the plot reuses this order (build_heatmap_plotly(ordered = ))
+  # A row count is not proof the clustering succeeded: use the flags
+  if (!is.null(ho)) {
+    out$prov$row_clustering <- if (isTRUE(ho$row_clustering_applied)) "hierarchical (ward.D2, euclidean)"
+      else if (nrow(sub_mat) > 2) "none (clustering failed)" else "none (fewer than three rows)"
+    # Manual and grouped orders stay reported as such (no clustering tried)
+    if (!(.hm_col_mode %in% c("manual", "grouped")))
+      out$prov$col_clustering <- if (isTRUE(ho$col_clustering_applied)) "hierarchical (ward.D2, euclidean)"
+        else if (ncol(sub_mat) > 2) "none (clustering failed)" else "none (fewer than three columns)"
+  }
+
+  # Build stats_df from the displayed sub_mat with the correct scale.
+  # For z-score modes: compute row z-scores; for abundance: use as-is.
+  is_zscore_mode <- !identical(hm_scale_mode, "abundance")
+  if (is_zscore_mode && !identical(hm_scale_mode, "zscore_pre")) {
+    rm_export <- rowMeans(sub_mat, na.rm = TRUE)
+    rs_export <- apply(sub_mat, 1, sd, na.rm = TRUE)
+    rs_export[is.na(rs_export) | rs_export == 0] <- NA
+    export_mat <- (sub_mat - rm_export) / rs_export
+  } else {
+    export_mat <- sub_mat
+  }
+  export_vars <- apply(export_mat, 1, var, na.rm = TRUE)
+  export_vars[is.na(export_vars)] <- 0
+  displayed_rows <- rownames(sub_mat)
+  stats_df_export <- data.frame(
+    GeneName  = gene_names[match(displayed_rows, row_labels)],
+    Accession = accessions[match(displayed_rows, row_labels)],
+    Variance  = round(export_vars, 4),
+    stringsAsFactors = FALSE
+  )
+  export_df <- as.data.frame(export_mat, stringsAsFactors = FALSE)
+  colnames(export_df) <- colnames(export_mat)
+  out$stats_df <- cbind(stats_df_export, export_df)
+  out$sub_mat <- sub_mat; out$title <- title_txt; out$avg_mode <- avg_mode; out$ctg <- ctg
+  out$n_showing <- n_showing
+  out
+}
+
+# TMT proteins (limma routes): bridge channels left out, plex batch correction
+# (multi-plex), then omit incomplete proteins or fill at each channel's 1st
+# percentile (missing_mode "lod").
+heatmap_prepare_tmt <- function(cache, missing_mode = "omit", tmt_route = NULL, logger = message) {
+  lc  <- cache
+  ann <- lc$annotation_map
+  pm  <- lc$protein_matrix   # proteins x channels
+  out <- list()
+
+  use_chans <- ann$ColumnName[!ann$Condition %in% "Norm"]
+  use_chans <- intersect(use_chans, colnames(pm))
+  hm_mat    <- pm[, use_chans, drop = FALSE]   # proteins × samples
+
+  proteins  <- rownames(hm_mat)
+  n_omitted <- 0L; n_imputed <- 0L
+  # render_tmt_heatmap_methods guards its LOD sentence on lod_value, and the
+  # computed floor used to be discarded. Recorded on both paths.
+  hm_lod_value <- NA_real_
+
+  sample_groups <- ann$Condition[match(colnames(hm_mat), ann$ColumnName)]
+  mixture_vec   <- ann$Mixture[match(colnames(hm_mat), ann$ColumnName)]
+  n_plexes      <- length(unique(mixture_vec[!is.na(mixture_vec)]))
+  did_batch_hm  <- FALSE
+  n_bc_not_est_hm <- 0L
+  n_single_plex_hm <- 0L
+  # See tmt_plex_correctable(): with the Norm channels dropped, a plex holding
+  # one sample cannot have its offset separated from that sample's own value.
+  plex_ok_hm <- tmt_plex_correctable(mixture_vec)
+  if (n_plexes >= 2 && !plex_ok_hm)
+    logger(paste0("Heatmap [TMT]: plex batch correction skipped  -  at least one ",
+                  "plex holds a single non-reference channel, so its offset cannot ",
+                  "be separated from that sample (correction would set each such ",
+                  "sample to its condition mean). Values are shown as summarized."))
+
+  if (n_plexes >= 2 && plex_ok_hm && requireNamespace("limma", quietly = TRUE)) {
+    # The flag is set on the SUCCESS path only. It used to be set
+    # unconditionally after the tryCatch, so a caught failure still recorded
+    # batch_corrected = TRUE in provenance and the methods text asserted a
+    # correction that never happened.
+    .hm_uncorrected <- hm_mat
+    hm_mat <- tryCatch({
+      .hm_bc <- limma::removeBatchEffect(
+        hm_mat,
+        batch  = factor(mixture_vec),
+        design = model.matrix(~ factor(sample_groups))
+      )
+      did_batch_hm <- TRUE
+      .hm_bc
+    },
+      error = function(e) {
+        logger(paste0("Heatmap [TMT limma]: removeBatchEffect failed: ", e$message,
+                      "  -  heatmap shown WITHOUT plex batch correction."))
+        did_batch_hm <<- FALSE
+        hm_mat
+      }
+    )
+    if (isTRUE(did_batch_hm)) {
+      # A protein seen in only one plex has no estimable plex coefficient
+      # and removeBatchEffect can return NA for its whole row. Correcting
+      # before imputation (the order this block now runs in) exposes that,
+      # so restore those rows uncorrected rather than losing them.
+      .bc_lost <- rowSums(!is.na(hm_mat)) == 0L &
+                  rowSums(!is.na(.hm_uncorrected)) > 0L
+      n_bc_not_est_hm <- sum(.bc_lost)
+      if (any(.bc_lost)) {
+        hm_mat[.bc_lost, ] <- .hm_uncorrected[.bc_lost, ]
+        logger(paste0("Heatmap [TMT]: ", n_bc_not_est_hm,
+                      " proteins were not estimable for the plex term ",
+                      "(present in a single plex) and are shown uncorrected."))
+      }
+      # A protein observed in fewer than two plexes carries no between-plex
+      # contrast, so its batch coefficient is zero and the row passes
+      # through unadjusted rather than being voided. The all-NA guard above
+      # does not catch that, so count it separately: after correction the
+      # matrix holds two populations on different footings, and the methods
+      # text should not imply the adjustment reached every row.
+      .hm_plex_n <- Reduce(`+`, lapply(
+        unique(mixture_vec[!is.na(mixture_vec)]),
+        function(px) as.integer(rowSums(
+          !is.na(.hm_uncorrected[, which(mixture_vec == px), drop = FALSE])) > 0L)))
+      n_single_plex_hm <- sum(.hm_plex_n < 2L)
+      if (n_single_plex_hm > 0)
+        logger(paste0("Heatmap [TMT]: ", n_single_plex_hm,
+                      " proteins were observed in a single plex and therefore ",
+                      "carry no plex adjustment."))
+      logger(paste0("Heatmap [TMT limma]: plex batch correction applied (",
+                    n_plexes, " plexes)."))
+    }
+  }
+
+  # The matrix as it stands after channel selection and batch correction but
+  # before any missingness handling. .finalize_heatmap ranks on these values
+  # so that a protein absent from a whole condition is not promoted into the
+  # display by the spread its substituted values create. Handing over the
+  # values rather than a missingness mask means the condition-averaged case
+  # needs no threshold on a collapsed mask.
+  out$observed_mat <- hm_mat
+
+  if (missing_mode == "lod") {
+    sample_conds <- ann$Condition[match(colnames(hm_mat), ann$ColumnName)]
+    keep_rows    <- rep(FALSE, nrow(hm_mat))
+    for (cond in unique(sample_conds)) {
+      cond_cols <- which(sample_conds == cond)
+      if (length(cond_cols) >= 2) {
+        n_valid   <- rowSums(!is.na(hm_mat[, cond_cols, drop = FALSE]))
+        keep_rows <- keep_rows | (n_valid >= 2)
+      }
+    }
+    n_omitted      <- sum(!keep_rows)
+    hm_mat         <- hm_mat[keep_rows, , drop = FALSE]
+    proteins       <- proteins[keep_rows]
+    # Per-COLUMN (per-sample) 1st-percentile substitution, mirroring the DIA
+    # route. The 1st percentile of a channel's own observed distribution is
+    # that channel's detection floor; a single floor over the whole matrix
+    # has no standard equivalent and cannot be named in a methods section.
+    # This is imputeLCMD::impute.MinDet with q = 0.01.
+    n_imputed      <- sum(is.na(hm_mat))
+    lod_vec        <- apply(hm_mat, 2, quantile, probs = 0.01, na.rm = TRUE)
+    names(lod_vec) <- colnames(hm_mat)
+    # A channel observed nowhere yields a non-finite floor; substituting it
+    # would leave NAs in a matrix the plotting path expects to be complete.
+    if (any(!is.finite(lod_vec)))
+      lod_vec[!is.finite(lod_vec)] <- median(lod_vec[is.finite(lod_vec)])
+    for (ci in seq_len(ncol(hm_mat))) {
+      na_m <- is.na(hm_mat[, ci])
+      if (any(na_m)) hm_mat[na_m, ci] <- lod_vec[ci]
+    }
+    hm_lod_value   <- as.numeric(median(lod_vec))
+    # Diagnostic. Within a plex all channels are quantified from the same
+    # MS2 scans, so after median centering the per-channel floors should sit
+    # close together; a wide spread is information the user wants.
+    logger(paste0("Heatmap [TMT]: per-sample LOD floors  -  min=",
+                  round(min(lod_vec), 3), ", median=", round(median(lod_vec), 3),
+                  ", max=", round(max(lod_vec), 3), ", max-min=",
+                  round(max(lod_vec) - min(lod_vec), 3), " log2 units (ratio=",
+                  round(max(lod_vec) / min(lod_vec), 4), ")"))
+  } else {
+    complete_rows <- complete.cases(hm_mat)
+    n_omitted     <- sum(!complete_rows)
+    hm_mat        <- hm_mat[complete_rows, , drop = FALSE]
+    proteins      <- proteins[complete_rows]
+    # Nothing is substituted in omit mode, so ranking on the post-filter
+    # matrix and on the observed values are the same computation.
+    out["observed_mat"] <- list(NULL)
+  }
+
+  if (nrow(hm_mat) < 2) {
+    return(list(error = "Too few proteins after filtering."))
+  }
+
+  gene_names <- tmt_cache_gene_labels(lc, proteins)
+
+  cond_names <- sort(unique(sample_groups[!is.na(sample_groups)]))
+  out$col_to_group <- setNames(
+    ann$Condition[match(colnames(hm_mat), ann$ColumnName)],
+    colnames(hm_mat)
+  )
+
+  out$provenance <- list(
+    source           = "tmt",
+    pipeline         = "tmt",
+    pipeline_label   = "TMT quantitative proteomics pipeline",
+    route            = tmt_route,
+    n_proteins_input = nrow(hm_mat) + n_omitted,
+    missing_mode     = missing_mode,
+    lod_value        = hm_lod_value,
+    lod_scope        = if (missing_mode == "lod") "per_sample_1st_percentile" else NA_character_,
+    n_omitted        = n_omitted,
+    n_imputed        = n_imputed,
+    batch_corrected  = did_batch_hm,
+    n_proteins_batch_not_estimable = n_bc_not_est_hm,
+    n_proteins_single_plex = n_single_plex_hm,
+    condition_names  = cond_names,
+    software_used    = "limma + plotly"
+  )
+
+  out$na_display <- "zero"   # unchanged TMT behaviour
+  n_conds    <- length(cond_names)
+  mode_label <- paste0("TMT Limma (", n_conds, " conditions)")
+  out$abundance_mat <- hm_mat; out$gene_names <- gene_names; out$accessions <- proteins
+  out$mode_label <- mode_label
+  out
+}
+
+# DIA proteins: omit incomplete proteins or fill at each sample's 1st
+# percentile, batch correction (batch_groups, NULL when not used), the most
+# variable proteins (ranked on observed values), plus picked genes.
+heatmap_prepare_dia <- function(cache, cond_groups, batch_groups = NULL, missing_mode = "omit",
+                                n_top = 50, selected_genes = character(0), logger = message) {
+  mat  <- cache$protein_matrix
+  grps <- cond_groups
+  cond_map <- setNames(
+    rep(names(grps), vapply(grps, length, integer(1))),
+    unlist(grps)
+  )
+  use_samps <- intersect(colnames(mat), unlist(grps))
+  mat <- mat[, use_samps, drop = FALSE]
+  mat_full <- mat  # keep full matrix for gene picker
+  out <- list()
+  n_omitted <- 0L; n_imputed <- 0L
+  if (missing_mode == "omit") {
+    keep      <- complete.cases(mat)
+    n_omitted <- sum(!keep)
+    mat       <- mat[keep, , drop = FALSE]
+  } else {
+    # Per-COLUMN (per-sample) 1st-percentile substitution. The 1st percentile
+    # of a sample's own observed distribution is a sample-level detection
+    # floor; the previous per-row version substituted each protein's own
+    # minimum, which is not a detection floor.
+    n_imputed <- sum(is.na(mat))
+    for (ci in seq_len(ncol(mat))) {
+      na_m <- is.na(mat[, ci])
+      if (any(na_m)) {
+        lod_v <- quantile(mat[, ci], 0.01, na.rm = TRUE)
+        mat[na_m, ci] <- lod_v
+      }
+    }
+  }
+
+  if (!is.null(batch_groups) && requireNamespace("limma", quietly = TRUE)) {
+    bat_map   <- setNames(
+      rep(names(batch_groups), vapply(batch_groups, length, integer(1))),
+      unlist(batch_groups)
+    )
+    batch_vec <- bat_map[colnames(mat)]
+    cond_vec  <- cond_map[colnames(mat)]
+    cond_vec[is.na(cond_vec)] <- "Unknown"
+    mat <- tryCatch(
+      limma::removeBatchEffect(mat, batch = batch_vec,
+                               design = model.matrix(~ factor(cond_vec))),
+      error = function(e) mat)
+  }
+
+  top_n    <- as.integer(n_top %||% 50L)
+  # Rank on observed cells only. Imputed cells are masked back to NA first,
+  # so a protein's rank reflects measured variation rather than the spread
+  # introduced by substituting a constant for its missing values.
+  .obs_na  <- is.na(mat_full[rownames(mat), colnames(mat), drop = FALSE])
+  .obs_mat <- mat
+  .obs_mat[.obs_na] <- NA_real_
+  row_vars <- apply(.obs_mat, 1, var, na.rm = TRUE)
+  row_vars[is.na(row_vars)] <- 0
+  top_rows <- names(sort(row_vars, decreasing = TRUE)[seq_len(min(top_n, nrow(mat)))])
+  mat_sel  <- mat[top_rows, , drop = FALSE]
+
+  # If user has selected specific genes AND LOD imputation is active, include
+  # them even if they were dropped by the complete.cases() filter.
+  # In Omit-NA mode, proteins with missing values are intentionally excluded.
+  .sel_genes_now <- selected_genes
+  if (length(.sel_genes_now) > 0 && missing_mode != "omit") {
+    acc_to_gene_full <- cache$acc_to_gene %||% character(0)
+    full_gn <- acc_to_gene_full[rownames(mat_full)]
+    full_gn[is.na(full_gn)] <- rownames(mat_full)[is.na(full_gn)]
+    sel_accs <- rownames(mat_full)[full_gn %in% .sel_genes_now]
+    missing_accs <- setdiff(sel_accs, rownames(mat_sel))
+    if (length(missing_accs) > 0) {
+      add_mat <- mat_full[missing_accs, use_samps, drop = FALSE]
+      # Column LODs must come from the FULL matrix: add_mat holds only the
+      # handful of rescued proteins, and a 1st percentile over 2-3 values is
+      # meaningless.
+      .rescue_lod <- apply(mat_full[, use_samps, drop = FALSE], 2,
+                           quantile, probs = 0.01, na.rm = TRUE)
+      for (ci in seq_len(ncol(add_mat))) {
+        na_m <- is.na(add_mat[, ci])
+        if (any(na_m)) add_mat[na_m, ci] <- .rescue_lod[ci]
+      }
+      mat_sel <- rbind(mat_sel, add_mat)
+    }
+  }
+
+  acc_to_gene <- cache$acc_to_gene %||% character(0)
+  gene_names  <- acc_to_gene[rownames(mat_sel)]
+  gene_names[is.na(gene_names)] <- rownames(mat_sel)[is.na(gene_names)]
+  proteins    <- rownames(mat_sel)
+
+  out$col_to_group <- setNames(cond_map[colnames(mat_sel)], colnames(mat_sel))
+  out$full_mat     <- mat_full   # full matrix for gene-picker rescue in Refresh View
+  out$acc_to_gene  <- cache$acc_to_gene %||% character(0)
+
+  out$provenance <- list(
+    source           = "dia",
+    n_proteins_input = nrow(mat),
+    top_n            = nrow(mat_sel),
+    missing_mode     = missing_mode,
+    n_omitted        = n_omitted,
+    n_imputed        = n_imputed,
+    batch_corrected  = !is.null(batch_groups),
+    condition_names  = names(grps),
+    software_used    = "plotly"
+  )
+
+  out$na_display <- "zero"   # unchanged DIA behaviour
+  mode_label <- "DIA (log2 Abundance)"
+  out$abundance_mat <- mat_sel; out$gene_names <- gene_names; out$accessions <- proteins
+  out$mode_label <- mode_label
+  # the gene picker offers every protein, before the missing-value filter
+  all_acc_genes <- acc_to_gene[rownames(mat_full)]
+  all_acc_genes[is.na(all_acc_genes)] <- rownames(mat_full)[is.na(all_acc_genes)]
+  out$all_genes <- sort(unique(all_acc_genes[nzchar(all_acc_genes)]))
+  out
+}
+
+# Label-free proteins (summary of the upload wizard): protein-level values,
+# omit incomplete proteins or fill at each sample's 1st percentile, batch
+# correction on observed values (batch_groups, NULL when not used) with a
+# display-only column-median fill after it, and the variance filter.
+heatmap_prepare_lf <- function(cache, cond_groups, batch_groups = NULL, missing_mode = "omit",
+                               de_engine = NULL, pipeline = NULL, ip_sub = NULL,
+                               igg_conditions = character(0), logger = message) {
+  processed   <- cache$processed
+  acc_to_gene <- cache$acc_to_gene
+  pld         <- processed$ProteinLevelData
+  out <- list()
+
+  pld_wide <- tryCatch(
+    tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
+                       names_from = "RUN", values_from = "LogIntensities"),
+    error = function(e) NULL
+  )
+  if (is.null(pld_wide)) {
+    return(list(error = "Cache pivot failed  -  try re-summarizing."))
+  }
+
+  proteins_v <- pld_wide$Protein
+  mat <- as.matrix(pld_wide[, -1]); rownames(mat) <- proteins_v
+  genes_v <- acc_to_gene[proteins_v]
+  n_mapped <- sum(!is.na(genes_v) & genes_v != "")
+  genes_v[is.na(genes_v) | genes_v == ""] <- proteins_v[is.na(genes_v) | genes_v == ""]
+
+  logger(paste0("HM [Cache]: ", length(proteins_v), " proteins in PLD, ",
+                 n_mapped, " mapped to gene names, ",
+                 length(acc_to_gene), " entries in acc_to_gene, ",
+                 sum(is.na(mat)), " NAs in matrix (",
+                 ncol(mat), " runs)"))
+
+  # Build run-to-label & condition maps from PLD metadata
+  run_label_map <- unique(pld[, c("RUN", "GROUP", "SUBJECT")])
+  run_to_cond  <- setNames(as.character(run_label_map$GROUP),
+                           as.character(run_label_map$RUN))
+  run_to_label <- setNames(as.character(run_label_map$SUBJECT),
+                           as.character(run_label_map$RUN))
+  cn             <- colnames(mat)
+  matched_conds  <- run_to_cond[cn]
+  matched_conds[is.na(matched_conds)] <- "Unknown"
+  col_labels     <- run_to_label[cn]
+  col_labels[is.na(col_labels)] <- cn[is.na(col_labels)]
+  colnames(mat)  <- col_labels
+
+
+  # ── Missing value strategy (user-selected) ────────────────────────────
+  missing_mode  <- missing_mode %||% "omit"
+  n_omitted_mv  <- 0L
+  n_lod_imputed <- 0L
+  if (missing_mode == "omit") {
+    complete_rows <- complete.cases(mat)
+    n_omitted_mv  <- sum(!complete_rows)
+    mat           <- mat[complete_rows, , drop = FALSE]
+    proteins_v    <- proteins_v[complete_rows]
+    genes_v       <- genes_v[complete_rows]
+    if (nrow(mat) < 2) {
+      return(list(error = paste0("Too few complete proteins after omitting rows with missing values (",
+               n_omitted_mv, " omitted). Try LOD imputation instead.")))
+    }
+  } else if (missing_mode == "lod") {
+    for (ci in seq_len(ncol(mat))) {
+      na_m <- is.na(mat[, ci])
+      if (any(na_m)) {
+        lod_v          <- quantile(mat[, ci], 0.01, na.rm = TRUE)
+        mat[na_m, ci]  <- lod_v
+        n_lod_imputed  <- n_lod_imputed + sum(na_m)
+      }
+    }
+  }
+  # ── End missing value handling ────────────────────────────────────────
+
+  # Batch correction for visualization (limma::removeBatchEffect)
+  batch_applied <- FALSE
+  # Cells fabricated by the pre-batch fill below. Declared here so
+  # provenance reports 0 when batch correction does not run at all.
+  .n_prebatch_imputed     <- 0L
+  .batch_remap_ambiguous  <- FALSE
+  # Rows limma could not estimate a batch coefficient for. These pass
+  # through removeBatchEffect uncorrected and are displayed alongside
+  # corrected rows, so the count is captured and reported rather than
+  # left in limma's console warning where the app log never sees it.
+  .n_partial_na_rows      <- 0L
+  bg <- batch_groups
+  if (!is.null(bg) && length(bg) >= 2) {
+    cn_mat <- colnames(mat)   # post-relabel: SUBJECT values
+
+    # Remap batch groups: user assigned original PD column names; ProDA PLD
+    # uses bioreplicate (SUBJECT after relabeling) or sample_name (RUN).
+    # Use cache$design_df to build original_col → bioreplicate map.
+    bg_remapped <- bg
+    design_map  <- cache$design_df
+    if (!is.null(design_map) &&
+        all(c("sample", "bioreplicate") %in% colnames(design_map))) {
+      col_to_subj <- setNames(design_map$bioreplicate, design_map$sample)
+      # Also try via sample_name in case mat was relabeled to sample_name
+      col_to_sname <- setNames(design_map$sample_name, design_map$sample)
+      bg_remapped <- lapply(bg, function(runs) {
+        via_subj  <- col_to_subj[runs];  via_sname <- col_to_sname[runs]
+        # A run that resolves through BOTH maps to DIFFERENT columns is
+        # ambiguous: the ifelse below silently prefers the bioreplicate
+        # mapping and the loser is never mentioned. Which value wins is
+        # deliberately left alone -- changing it would re-batch existing
+        # analyses -- but the ambiguity is now reported.
+        .amb <- !is.na(via_subj) & !is.na(via_sname) &
+                via_subj %in% cn_mat & via_sname %in% cn_mat &
+                via_subj != via_sname
+        if (any(.amb)) {
+          .batch_remap_ambiguous <<- TRUE
+          for (.k in which(.amb))
+            logger(paste0("HM [Cache]: WARNING ambiguous batch remap for run '",
+                          runs[.k], "' \u2014 resolves to both '",
+                          via_subj[.k], "' (bioreplicate) and '",
+                          via_sname[.k], "' (sample_name); using '",
+                          via_subj[.k], "'"))
+        }
+        # Prefer whichever mapping produces hits in cn_mat
+        res <- ifelse(!is.na(via_subj)  & via_subj  %in% cn_mat, via_subj,
+               ifelse(!is.na(via_sname) & via_sname %in% cn_mat, via_sname,
+                      runs))
+        unique(res)
+      })
+    }
+
+    # Map run IDs (post-relabel) → batch labels
+    batch_vec <- rep(NA_character_, length(cn_mat))
+    for (bl in names(bg_remapped)) {
+      batch_vec[cn_mat %in% bg_remapped[[bl]]] <- bl
+    }
+    # Batch that cannot be separated from condition (every batch inside one condition): nothing can be
+    # corrected without removing the condition difference, so no correction is applied and the methods say so.
+    .hm_cond_chk <- factor(matched_conds)
+    batch_not_separable <- !any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2 && nlevels(.hm_cond_chk) >= 2 && {
+      .X0 <- model.matrix(~ .hm_cond_chk)   # batch adds no column the conditions do not already span
+      qr(cbind(.X0, model.matrix(~ factor(batch_vec))[, -1, drop = FALSE]))$rank == qr(.X0)$rank
+    }
+    if (batch_not_separable)
+      logger("HM [Cache]: batch cannot be separated from condition (each batch lies within one condition); no batch correction applied")
+    if (!batch_not_separable && !any(is.na(batch_vec)) && length(unique(batch_vec)) >= 2) {
+      # Batch correction runs on REAL VALUES ONLY. limma fits each row from
+      # its available observations, so no fill is needed beforehand, and
+      # filling first was circular: a per-sample median is close to the very
+      # quantity a batch correction estimates, so the fabricated cells pulled
+      # the estimated coefficients toward the fill values and those
+      # coefficients were then applied to every real value. A row with too
+      # few observations to estimate a coefficient passes through
+      # uncorrected rather than being dropped.
+      # Condition membership is kept as the design (as for PCA), so the
+      # correction removes only the batch offset and not condition differences
+      # that happen to line up with a batch.
+      .hm_cond <- factor(matched_conds)
+      .hm_design <- if (nlevels(.hm_cond) >= 2L) model.matrix(~ .hm_cond) else NULL
+      mat <- withCallingHandlers(
+        limma::removeBatchEffect(mat, batch = batch_vec, design = .hm_design %||% matrix(1, ncol(mat), 1)),
+        warning = function(w) {
+          .wm <- conditionMessage(w)
+          logger(paste0("HM [Cache]: limma removeBatchEffect: ", .wm))
+          if (grepl("Partial NA coefficient", .wm, fixed = TRUE)) {
+            .wn <- suppressWarnings(as.integer(
+              sub("^[^0-9]*([0-9]+).*$", "\\1", .wm)))
+            if (!is.na(.wn)) .n_partial_na_rows <<- .wn
+          }
+          invokeRestart("muffleWarning")
+        }
+      )
+      batch_applied <- TRUE
+      if (.n_partial_na_rows > 0L)
+        logger(paste0("HM [Cache]: ", .n_partial_na_rows, " protein(s) lacked a whole condition or batch; ",
+                      "limma corrected them with the batch coefficients it could estimate (none estimable: shown uncorrected)"))
+      logger(paste0("HM [Cache]: removeBatchEffect applied (",
+                    length(unique(batch_vec)), " batches)"))
+      # Fill with the PER-SAMPLE (column) median, now AFTER correction, so
+      # these values affect display only. This is a column median, not a row
+      # median: median(mat[!na_m, ci]) is taken over the observed values of
+      # column ci. Counted at the point the loop actually runs.
+      .n_prebatch_imputed <- as.integer(sum(is.na(mat)))
+      for (ci in seq_len(ncol(mat))) {
+        na_m <- is.na(mat[, ci])
+        if (any(na_m)) mat[na_m, ci] <- median(mat[!na_m, ci], na.rm = TRUE)
+      }
+      if (.n_prebatch_imputed > 0L)
+        logger(paste0("HM [Cache]: column-median fill replaced ",
+                      .n_prebatch_imputed, " missing cell(s) AFTER ",
+                      "removeBatchEffect (display only)"))
+    } else {
+      logger(paste0("HM [Cache]: batch correction skipped (",
+                    sum(is.na(batch_vec)), " runs unmatched to any batch)"))
+    }
+  }
+
+  n_before_zs <- nrow(mat)
+  kept_idx   <- rowwise_zscore(mat, col_labels)$kept_idx
+  proteins_v <- proteins_v[kept_idx]
+  genes_v    <- genes_v[kept_idx]
+  mat_raw    <- mat[kept_idx, , drop = FALSE]
+  rownames(mat_raw) <- genes_v
+
+  logger(paste0("HM [Cache]: Variance filter kept ", length(kept_idx), "/",
+                 n_before_zs, " proteins (",
+                 n_before_zs - length(kept_idx), " dropped)"))
+
+  out$acc_to_gene  <- acc_to_gene
+  out$col_to_group <- setNames(matched_conds, col_labels)
+  # On the ProDA subroute nothing is imputed, so a zero-filled cell in a
+  # z-score display is indistinguishable from a protein sitting exactly at
+  # its own mean. Render those cells as gaps instead. SAINT and every
+  # other route keep the zero fill.
+  out$na_display <- if (identical(de_engine, "proda")) "gap" else "zero"
+
+  # Provenance
+  pipeline_label <- cache$pipeline_label %||% pipeline
+  out$provenance <- list(
+    pipeline         = pipeline, ip_sub = ip_sub,
+    pipeline_label   = pipeline_label,
+    n_proteins       = nrow(mat_raw), n_samples = ncol(mat_raw),
+    condition_names  = names(cond_groups),
+    batch_corrected  = batch_applied,
+    batch_not_separable = isTRUE(batch_not_separable),
+    missing_mode     = missing_mode,
+    n_omitted        = n_omitted_mv,
+    lod_n_imputed    = n_lod_imputed,
+    lod_scope        = if (missing_mode == "lod") "per_sample_1st_percentile" else NA_character_,
+    prebatch_imputation_method   = "column_median",
+    prebatch_n_imputed           = .n_prebatch_imputed,
+    prebatch_imputation_position = "after_batch_correction",
+    batch_remap_ambiguous      = .batch_remap_ambiguous,
+    batch_partial_na_rows      = .n_partial_na_rows,
+    ebn_ref_proteins = cache$ebn_ref_vector %||% character(0),
+    igg_conditions   = igg_conditions %||% character(0),
+    from_cache       = TRUE
+  )
+
+  out$abundance_mat <- mat_raw; out$gene_names <- genes_v; out$accessions <- proteins_v
+  out$mode_label <- pipeline_label
+  out
+}
+
+# The TMT summary as a long protein table (Protein, Condition, BioReplicate,
+# Abundance, Run = plex), bridge ("Norm") channels left out: what the TMT
+# upload keeps as rv$tmt_master_cache for Trend Clusters. NULL when no channel
+# matches.
+tmt_protein_level_data <- function(summary) {
+  ann_mc     <- summary$annotation_map
+  pm_mc      <- summary$protein_matrix
+  bio_ann_mc <- ann_mc[!is.na(ann_mc$Condition) &
+                         !ann_mc$Condition %in% "Norm", , drop = FALSE]
+  shared_mc  <- intersect(bio_ann_mc$ColumnName, colnames(pm_mc))
+  if (length(shared_mc) == 0) return(NULL)
+  do.call(rbind, lapply(shared_mc, function(ch) {
+    row_mc <- bio_ann_mc[bio_ann_mc$ColumnName == ch, , drop = FALSE]
+    data.frame(
+      Protein      = rownames(pm_mc),
+      Condition    = row_mc$Condition,
+      BioReplicate = row_mc$BioReplicate,
+      Abundance    = pm_mc[, ch],
+      Run          = row_mc$Mixture,   # plex ID - used for batch correction
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+
+# Trend Clusters on TMT proteins (OSMSS 4.0, A8: moved unchanged from the
+# Trend Clusters page). cache = the TMT summary; cond_order = the conditions in
+# trajectory order (>= 3); fuzzy c-means with seed 42. Returns out$tcl (the
+# page's tables), out$provenance, out$notes, out$k; or list(error).
+tcl_compute_tmt <- function(cache, cond_order, k = 6L,
+                            missing_mode = "omit", logger = message) {
+  out <- list(tcl = list(), notes = character(0))
+  pld <- tmt_protein_level_data(cache)
+  if (is.null(pld) || nrow(pld) == 0) {
+    return(list(error = "No protein data in TMT cache."))
+  }
+  pld$Protein      <- as.character(pld$Protein)
+  pld$Condition    <- as.character(pld$Condition)
+  # Channels per condition in the FULL annotation, counted before the
+  # !is.na(Abundance) filter below. Counting after it would shrink the
+  # denominator of the coverage rule and let a thin mean pass.
+  .tcl_chan_key <- if ("Run" %in% colnames(pld)) {
+    paste(pld$Condition, pld$BioReplicate, pld$Run, sep = "||")
+  } else {
+    paste(pld$Condition, pld$BioReplicate, sep = "||")
+  }
+  .tcl_cond_nchan <- tapply(.tcl_chan_key, pld$Condition,
+                            function(x) length(unique(x)))
+  pld <- pld[pld$Condition %in% cond_order & !is.na(pld$Abundance), ]
+  mat_cols <- intersect(cond_order, unique(pld$Condition))
+  if (length(mat_cols) < 3) {
+    return(list(error = "Need at least 3 conditions with data."))
+  }
+
+  # -- Plex batch correction (display only) --------------------------------
+  # Trend clusters was the only TMT display consumer that did not remove plex
+  # effects; the heatmap, the PCA and the PCA thumbnail all correct
+  # themselves. Condition-averaging cancels the offsets under a balanced
+  # design but not under an unbalanced one, and this is a general-purpose
+  # pipeline. Applied locally rather than in the shared ProteinLevelData
+  # cache, because the heatmap and the PCA read that same cache and would
+  # then be corrected twice. Mirrors the heatmap's TMT limma branch: same
+  # batch factor, same ~ factor(condition) design, same >=2 plex guard, same
+  # log-and-proceed on failure. Never used for testing.
+  tcl_batch_corrected <- FALSE
+  tcl_n_plexes        <- NA_integer_
+  tcl_n_bc_not_est    <- 0L
+  tcl_n_single_plex   <- 0L
+  if ("Run" %in% colnames(pld)) {
+    .run_v       <- as.character(pld$Run)
+    tcl_n_plexes <- length(unique(.run_v[!is.na(.run_v)]))
+    if (tcl_n_plexes >= 2 && requireNamespace("limma", quietly = TRUE)) {
+      .ck    <- paste(pld$Condition, pld$BioReplicate, .run_v, sep = "||")
+      .do_bc <- TRUE
+      if (anyNA(.run_v)) {
+        logger(paste0("TrendClusters [TMT]: plex membership could not be resolved ",
+                      "for every channel  -  batch correction skipped, ",
+                      "proceeding uncorrected."))
+        .do_bc <- FALSE
+      } else if (anyDuplicated(paste(pld$Protein, .ck)) > 0L) {
+        # Condition + BioReplicate + Run must identify a channel uniquely,
+        # otherwise the long-to-wide round-trip below would silently collapse
+        # two channels into one cell and write the same value back to both.
+        # Skip rather than corrupt the matrix.
+        logger(paste0("TrendClusters [TMT]: channel identity is not unique on ",
+                      "Condition/BioReplicate/Run  -  batch correction skipped, ",
+                      "proceeding uncorrected."))
+        .do_bc <- FALSE
+      } else if (!tmt_plex_correctable(.run_v[match(unique(.ck), .ck)])) {
+        # See tmt_plex_correctable(): a plex holding one channel cannot have its
+        # offset separated from that channel's own value.
+        logger(paste0("TrendClusters [TMT]: at least one plex holds a single ",
+                      "channel  -  batch correction skipped, proceeding uncorrected."))
+        .do_bc <- FALSE
+      }
+      if (isTRUE(.do_bc)) {
+        .rn   <- unique(pld$Protein)
+        .cn   <- unique(.ck)
+        .bm   <- matrix(NA_real_, nrow = length(.rn), ncol = length(.cn),
+                        dimnames = list(.rn, .cn))
+        .bm[cbind(match(pld$Protein, .rn), match(.ck, .cn))] <- pld$Abundance
+        .col_cond <- pld$Condition[match(.cn, .ck)]
+        .col_run  <- .run_v[match(.cn, .ck)]
+        .bm_c <- tryCatch(
+          limma::removeBatchEffect(
+            .bm,
+            batch  = factor(.col_run),
+            design = model.matrix(~ factor(.col_cond))
+          ),
+          error = function(e) {
+            logger(paste0("TrendClusters [TMT]: removeBatchEffect failed: ",
+                          e$message, "  -  proceeding uncorrected."))
+            NULL
+          }
+        )
+        if (!is.null(.bm_c)) {
+          # A protein seen in only one plex has no estimable plex
+          # coefficient and removeBatchEffect can return NA for its whole
+          # row; this route corrects before imputation, so such proteins
+          # were being silently lost. Restore them uncorrected.
+          .bc_lost <- rowSums(!is.na(.bm_c)) == 0L &
+                      rowSums(!is.na(.bm)) > 0L
+          tcl_n_bc_not_est <- sum(.bc_lost)
+          if (any(.bc_lost)) {
+            .bm_c[.bc_lost, ] <- .bm[.bc_lost, ]
+            logger(paste0("TrendClusters [TMT]: ", tcl_n_bc_not_est,
+                          " proteins were not estimable for the plex term ",
+                          "(present in a single plex) and are shown uncorrected."))
+          }
+          pld$Abundance       <- .bm_c[cbind(match(pld$Protein, .rn),
+                                             match(.ck, .cn))]
+          tcl_batch_corrected <- TRUE
+          # See .run_hm_tmt: a protein observed in fewer than two plexes has
+          # no between-plex contrast, so limma leaves it unadjusted rather
+          # than voiding it. Counted so the methods text does not imply the
+          # correction reached every protein.
+          .tcl_plex_n <- Reduce(`+`, lapply(
+            unique(.col_run[!is.na(.col_run)]),
+            function(px) as.integer(rowSums(
+              !is.na(.bm[, which(.col_run == px), drop = FALSE])) > 0L)))
+          tcl_n_single_plex <- sum(.tcl_plex_n < 2L)
+          if (tcl_n_single_plex > 0)
+            logger(paste0("TrendClusters [TMT]: ", tcl_n_single_plex,
+                          " proteins were observed in a single plex and ",
+                          "therefore carry no plex adjustment."))
+          logger(paste0("TrendClusters [TMT]: plex batch correction applied (",
+                        tcl_n_plexes, " plexes)."))
+        }
+      }
+    }
+  }
+
+  # Missing-data provenance counters. Initialised on both paths so the TMT
+  # trends methods text always gets its missing-data and protein-count
+  # sentences; render_tmt_trends_methods drops both when a key is absent.
+  tcl_n_input   <- NA_integer_
+  tcl_n_omitted <- 0L
+  tcl_n_imputed <- 0L
+  tcl_lod_value <- NA_real_
+  tcl_n_means_suppressed <- 0L
+  tcl_biorep_disambig    <- FALSE
+  .tcl_excluded <- character(0)
+  out$tcl["excluded_df"] <- list(NULL)
+
+  # A condition mean is only formed when at least 50% of that condition's
+  # channels are observed. Below that the mean is set NA rather than being
+  # built from one surviving replicate and treated as equal evidence.
+  # Matches the DIA route's .tcl_min_rep_frac. Shared by both missing modes.
+  .tcl_min_rep_frac <- 0.5
+
+  if (missing_mode == "lod") {
+    # Condition + BioReplicate must identify a channel uniquely, otherwise
+    # the long-to-wide reshape below silently collapses two channels into
+    # one column and every downstream count, floor and cluster is built on
+    # merged data. BioReplicate is commonly numbered within plex in TMT, so
+    # plex 1 replicate 1 and plex 2 replicate 1 both yield "C1_1". Same test
+    # as the batch-correction block above, but this branch disambiguates
+    # instead of skipping, since there is no uncorrected path to fall back
+    # to here.
+    if (anyDuplicated(paste(pld$Protein, pld$Condition, pld$BioReplicate)) > 0L) {
+      if ("Run" %in% colnames(pld) && !anyNA(pld$Run)) {
+        pld$BioRep_Label    <- paste0(pld$Condition, "_", pld$BioReplicate,
+                                      "_", as.character(pld$Run))
+        tcl_biorep_disambig <- TRUE
+        logger(paste0("TrendClusters [TMT]: channel identity is not unique on ",
+                      "Condition/BioReplicate  -  plex (Run) added to the ",
+                      "channel label so every channel keeps its own column."))
+      } else {
+        logger(paste0("TrendClusters [TMT]: channel identity is not unique on ",
+                      "Condition/BioReplicate and Run is unavailable  -  LOD ",
+                      "branch aborted rather than building a collapsed matrix."))
+        return(list(error = paste0("Channel identity is ambiguous: BioReplicate repeats within a ",
+                 "condition and plex (Run) is not available to separate them. ",
+                 "LOD mode cannot build the channel matrix without merging ",
+                 "channels. Use Omit-NA mode, or supply a Run column.")))
+      }
+    } else {
+      pld$BioRep_Label <- paste0(pld$Condition, "_", pld$BioReplicate)
+    }
+    wide_bio <- reshape(pld[, c("Protein", "BioRep_Label", "Abundance")],
+                        idvar = "Protein", timevar = "BioRep_Label",
+                        direction = "wide")
+    colnames(wide_bio) <- sub("^Abundance\\.", "", colnames(wide_bio))
+    all_proteins <- wide_bio$Protein
+    bio_cols <- setdiff(colnames(wide_bio), "Protein")
+    bio_mat  <- as.matrix(wide_bio[, bio_cols, drop = FALSE])
+    rownames(bio_mat) <- all_proteins
+
+    tcl_n_input <- nrow(bio_mat)
+
+    keep_rows <- rep(FALSE, nrow(bio_mat))
+    for (cond in mat_cols) {
+      cond_cols_bc <- bio_cols[startsWith(bio_cols, paste0(cond, "_"))]
+      if (length(cond_cols_bc) >= 2) {
+        keep_rows <- keep_rows | (rowSums(!is.na(bio_mat[, cond_cols_bc, drop = FALSE])) >= 2)
+      }
+    }
+    tcl_n_omitted <- sum(!keep_rows)
+    bio_mat      <- bio_mat[keep_rows, , drop = FALSE]
+    all_proteins <- all_proteins[keep_rows]
+
+    # Proteins with no supported mean in at least one condition are routed
+    # out of clustering rather than imputed into it. Every remaining cell
+    # would otherwise be filled at the detection floor, and the protein
+    # would z-score into a stereotyped step profile that clusters with
+    # every other on/off protein - a cluster produced by the substitution,
+    # not by biology. Same coverage rule as the omit branch, and the same
+    # treatment as the DIA route: reported descriptively, never tested.
+    .tcl_cond_nobs <- matrix(0L, nrow = nrow(bio_mat), ncol = length(mat_cols),
+                             dimnames = list(rownames(bio_mat), mat_cols))
+    .tcl_cond_reps <- setNames(integer(length(mat_cols)), mat_cols)
+    .tcl_supported <- matrix(FALSE, nrow = nrow(bio_mat), ncol = length(mat_cols),
+                             dimnames = list(rownames(bio_mat), mat_cols))
+    for (ci in seq_along(mat_cols)) {
+      cond_cols_bc <- bio_cols[startsWith(bio_cols, paste0(mat_cols[ci], "_"))]
+      .tcl_cond_reps[ci] <- length(cond_cols_bc)
+      if (length(cond_cols_bc) > 0) {
+        n_ok <- rowSums(!is.na(bio_mat[, cond_cols_bc, drop = FALSE]))
+        .tcl_cond_nobs[, ci] <- n_ok
+        .tcl_supported[, ci] <- (n_ok / length(cond_cols_bc)) >= .tcl_min_rep_frac
+      }
+    }
+    .tcl_excluded <- rownames(bio_mat)[rowSums(!.tcl_supported) > 0]
+
+    if (length(.tcl_excluded) > 0) {
+      .exc_gene <- tmt_cache_gene_labels(cache, .tcl_excluded)
+      .exc_df <- data.frame(Accession = .tcl_excluded, Gene = as.character(.exc_gene),
+                            stringsAsFactors = FALSE)
+      for (ci in seq_along(mat_cols))
+        .exc_df[[paste0("Detected_", mat_cols[ci])]] <-
+          paste0(.tcl_cond_nobs[.tcl_excluded, ci], "/", .tcl_cond_reps[ci])
+      .exc_df$n_conditions_supported <-
+        rowSums(.tcl_supported[.tcl_excluded, , drop = FALSE])
+      rownames(.exc_df) <- NULL
+      out$tcl$excluded_df <- .exc_df
+
+      .keep_cl     <- !(rownames(bio_mat) %in% .tcl_excluded)
+      bio_mat      <- bio_mat[.keep_cl, , drop = FALSE]
+      all_proteins <- all_proteins[.keep_cl]
+    }
+    logger(paste0("TrendClusters [TMT]: ", length(.tcl_excluded),
+                  " proteins routed out of clustering (no supported mean in ",
+                  "every condition); ", nrow(bio_mat), " retained."))
+    if (nrow(bio_mat) < 2) {
+      return(list(error = paste0("All proteins lack a supported mean in at least one condition ",
+               "(>=", round(.tcl_min_rep_frac * 100), "% of channels observed). ",
+               "Nothing left to cluster.")))
+    }
+    # Per-COLUMN (per-channel) 1st-percentile substitution, mirroring the
+    # DIA route and the TMT heatmap. See .run_hm_tmt for the rationale.
+    tcl_n_imputed <- sum(is.na(bio_mat))
+    lod_vec       <- apply(bio_mat, 2, quantile, probs = 0.01, na.rm = TRUE)
+    names(lod_vec) <- colnames(bio_mat)
+    if (any(!is.finite(lod_vec)))
+      lod_vec[!is.finite(lod_vec)] <- median(lod_vec[is.finite(lod_vec)])
+    for (ci in seq_len(ncol(bio_mat))) {
+      na_m <- is.na(bio_mat[, ci])
+      if (any(na_m)) bio_mat[na_m, ci] <- lod_vec[ci]
+    }
+    lod_value     <- median(lod_vec)
+    tcl_lod_value <- as.numeric(lod_value)
+    logger(paste0("TrendClusters [TMT]: per-sample LOD floors  -  min=",
+                  round(min(lod_vec), 3), ", median=", round(median(lod_vec), 3),
+                  ", max=", round(max(lod_vec), 3), ", max-min=",
+                  round(max(lod_vec) - min(lod_vec), 3), " log2 units (ratio=",
+                  round(max(lod_vec) / min(lod_vec), 4), ")"))
+
+    .tcl_empty_conds <- character(0)
+    cond_avg_list <- lapply(mat_cols, function(cond) {
+      cond_cols_bc <- bio_cols[startsWith(bio_cols, paste0(cond, "_"))]
+      if (length(cond_cols_bc) == 0) {
+        # Filling the whole condition at the detection floor fabricates a
+        # timepoint. Return NA and let complete.cases() on the z-score
+        # matrix decide instead.
+        .tcl_empty_conds <<- c(.tcl_empty_conds, cond)
+        logger(paste0("TrendClusters [TMT]: condition '", cond,
+                      "' has no replicate columns  -  left missing rather ",
+                      "than filled at the detection floor."))
+        rep(NA_real_, nrow(bio_mat))
+      }
+      else rowMeans(bio_mat[, cond_cols_bc, drop = FALSE])
+    })
+    if (length(.tcl_empty_conds) > 0) {
+      # Every protein would now be dropped by the z-score complete.cases,
+      # so say why instead of reporting "too few proteins" further down.
+      return(list(error = paste0("No replicate columns for condition(s): ",
+               paste(.tcl_empty_conds, collapse = ", "),
+               ". No protein can be clustered across the selected ",
+               "conditions - deselect these and re-run.")))
+    }
+    abund_mat <- do.call(cbind, cond_avg_list)
+    colnames(abund_mat) <- mat_cols; rownames(abund_mat) <- all_proteins
+    proteins <- all_proteins
+  } else {
+    avg_df  <- aggregate(Abundance ~ Protein + Condition, data = pld, FUN = mean, na.rm = TRUE)
+    # Suppress means built from too few observed channels (see
+    # .tcl_min_rep_frac above); the complete.cases() at the end of this
+    # branch then drops those proteins, as on the DIA route.
+    .nobs_df <- aggregate(Abundance ~ Protein + Condition, data = pld, FUN = length)
+    names(.nobs_df)[names(.nobs_df) == "Abundance"] <- "NObs"
+    avg_df   <- merge(avg_df, .nobs_df, by = c("Protein", "Condition"),
+                      sort = FALSE)
+    .cond_tot <- as.numeric(.tcl_cond_nchan[avg_df$Condition])
+    .suppress <- !is.na(.cond_tot) & .cond_tot > 0 &
+                 (avg_df$NObs / .cond_tot) < .tcl_min_rep_frac
+    tcl_n_means_suppressed <- sum(.suppress)
+    avg_df$Abundance[.suppress] <- NA_real_
+    avg_df   <- avg_df[, c("Protein", "Condition", "Abundance")]
+    if (tcl_n_means_suppressed > 0)
+      logger(paste0("TrendClusters [TMT]: ", tcl_n_means_suppressed,
+                    " condition means suppressed for coverage below ",
+                    round(.tcl_min_rep_frac * 100), "% of that condition's channels."))
+    wide_df <- reshape(avg_df, idvar = "Protein", timevar = "Condition", direction = "wide")
+    colnames(wide_df) <- sub("^Abundance\\.", "", colnames(wide_df))
+    proteins  <- wide_df$Protein
+    abund_mat <- as.matrix(wide_df[, mat_cols, drop = FALSE])
+    rownames(abund_mat) <- proteins
+    tcl_n_input <- nrow(abund_mat)
+    ok        <- complete.cases(abund_mat)
+    tcl_n_omitted <- sum(!ok)
+    abund_mat <- abund_mat[ok, , drop = FALSE]; proteins <- proteins[ok]
+  }
+
+  row_var <- apply(abund_mat, 1, var, na.rm = TRUE); row_var[is.na(row_var)] <- 0
+  abund_mat <- abund_mat[row_var > 0, , drop = FALSE]
+  proteins  <- proteins[row_var > 0]
+  zscore_mat <- t(apply(abund_mat, 1, function(r) { m <- mean(r); s <- sd(r); (r - m)/s }))
+  colnames(zscore_mat) <- mat_cols
+  zscore_mat <- zscore_mat[complete.cases(zscore_mat), , drop = FALSE]
+  abund_mat  <- abund_mat[rownames(zscore_mat), , drop = FALSE]
+  # abund_mat has already been subset to rownames(zscore_mat) on the line
+  # above, so match() returned 1:n while `proteins` was still the pre-filter
+  # vector: any row dropped by complete.cases() reassigned accessions to the
+  # wrong z-score profiles. Row names are the accessions by construction.
+  proteins   <- rownames(zscore_mat)
+
+  if (nrow(zscore_mat) < 2) {
+    return(list(error = "Too few proteins after z-scoring."))
+  }
+  if (nrow(zscore_mat) <= k) k <- max(2L, nrow(zscore_mat) - 1L)
+
+  N <- nrow(zscore_mat); D <- ncol(zscore_mat)
+  m_est <- 1 + (1418/N + 22.05) * D^(-2) +
+            (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+  # cmeans picks initial centres at random from the data rows. Seed it so a
+  # given dataset always yields the same partition and the same cluster IDs.
+  .tcl_seed <- 42L
+  set.seed(.tcl_seed)
+  cl <- tryCatch(
+    e1071::cmeans(zscore_mat, centers = k, iter.max = 200, m = m_est,
+                  method = "cmeans", dist = "euclidean"),
+    error = function(e) e
+  )
+  if (inherits(cl, "error")) return(list(error = paste0("Clustering failed: ", conditionMessage(cl))))
+
+  # Same gene map DE and Heatmap use: built at summarization time and
+  # restored with saved experiments, so it never depends on the raw files.
+  gene_names_v <- tmt_cache_gene_labels(cache, proteins)
+  result <- build_cluster_long_df(zscore_mat, proteins, gene_names_v,
+                                   mat_cols, cl$cluster, cl$membership)
+  zscore_wide <- as.data.frame(zscore_mat)
+  colnames(zscore_wide) <- paste0("ZScore_", mat_cols)
+  zscore_wide$Accession <- proteins; zscore_wide$GeneName <- gene_names_v
+  zscore_wide$Cluster   <- result$cluster_map[as.character(cl$cluster)]
+  zscore_wide$MaxMembership <- apply(cl$membership, 1, max)
+
+  avg_wide <- as.data.frame(abund_mat)
+  colnames(avg_wide) <- paste0("Log2_", mat_cols)
+  prot_df_v <- data.frame(Accession = proteins, Gene = gene_names_v, stringsAsFactors = FALSE)
+  for (ci in seq_along(mat_cols))
+    prot_df_v[[paste0("Mean_", mat_cols[ci])]] <- round(abund_mat[, ci], 3)
+
+  out$tcl$zscore_df     <- result$long_df
+  out$tcl$cluster_means <- result$cluster_means
+  out$tcl$cluster_info  <- result$cluster_info
+  out$tcl$protein_df    <- prot_df_v
+  out$tcl$col_labels    <- mat_cols
+  out$tcl$zscore_wide   <- zscore_wide
+  out$tcl$avg_wide      <- avg_wide
+  out$tcl$memberships   <- result$memberships
+  out$tcl$acc_to_gene   <- setNames(gene_names_v, proteins)
+  out$tcl$pipeline      <- "tmt"
+
+  out$provenance <- list(
+    source               = "tmt",
+    pipeline             = "tmt",
+    pipeline_label       = "TMT quantitative proteomics pipeline",
+    missing_mode         = missing_mode,
+    n_proteins_input     = tcl_n_input,
+    n_omitted            = tcl_n_omitted,
+    n_imputed            = tcl_n_imputed,
+    lod_value            = tcl_lod_value,
+    lod_scope            = if (missing_mode == "lod") "per_sample_1st_percentile" else NA_character_,
+    min_replicate_frac   = .tcl_min_rep_frac,
+    n_condition_means_suppressed = tcl_n_means_suppressed,
+    bioreplicate_disambiguated = tcl_biorep_disambig,
+    n_proteins_routed_out = length(.tcl_excluded),
+    inclusion_rule       = paste0(
+      "a condition mean requires >=", round(.tcl_min_rep_frac * 100),
+      "% valid replicates; clustering requires a supported mean in every condition"),
+    zscore_transform     = TRUE,
+    n_proteins_clustered = nrow(zscore_mat),
+    n_clusters           = k,
+    clustering_method    = "fuzzy c-means (e1071::cmeans)",
+    rng_seed             = .tcl_seed,
+    fuzzifier            = round(m_est, 3),
+    condition_names      = mat_cols,
+    batch_corrected      = tcl_batch_corrected,
+    n_proteins_batch_not_estimable = tcl_n_bc_not_est,
+    n_proteins_single_plex = tcl_n_single_plex,
+    n_plexes             = tcl_n_plexes,
+    software_used        = "e1071"
+  )
+  out$k <- k
+  out
+}
+
+# Trend Clusters on DIA proteins (moved unchanged from the page). A condition
+# mean needs >= 50% of its replicates; clustering needs a mean in every
+# condition; optional SD prefilter (min_sd, log2); fuzzy c-means, seed 42, and
+# a Xie-Beni scan of k = 2..10 that is reported only.
+tcl_compute_dia <- function(cache, cond_groups, cond_order = NULL, k = 6L,
+                            min_sd = 0, logger = message) {
+  out <- list(tcl = list(), notes = character(0))
+  grps        <- cond_groups
+  mat         <- cache$protein_matrix
+  acc_to_gene <- cache$acc_to_gene %||% character(0)
+  # Build condition means matrix (respect custom order if set)
+  default_labels <- names(grps)
+  cond_labels <- if (!is.null(cond_order) && length(cond_order) >= 3) {
+    intersect(cond_order, default_labels)
+  } else {
+    default_labels
+  }
+  if (length(cond_labels) < 3L) cond_labels <- default_labels
+  all_prots   <- rownames(mat)
+  cond_mat    <- matrix(NA_real_, nrow = length(all_prots), ncol = length(cond_labels),
+                        dimnames = list(all_prots, cond_labels))
+  # A condition mean is only formed when at least 50% of that condition's
+  # replicates are observed. Below that the mean is set NA rather than being
+  # built from one surviving replicate and treated as equal evidence.
+  .tcl_min_rep_frac <- 0.5
+  cond_nobs <- matrix(0L, nrow = length(all_prots), ncol = length(cond_labels),
+                      dimnames = list(all_prots, cond_labels))
+  for (cond in cond_labels) {
+    samps <- intersect(grps[[cond]], colnames(mat))
+    if (length(samps) > 0) {
+      sub_c <- mat[, samps, drop = FALSE]
+      n_ok  <- rowSums(!is.na(sub_c))
+      mu_c  <- rowMeans(sub_c, na.rm = TRUE)
+      mu_c[(n_ok / length(samps)) < .tcl_min_rep_frac] <- NA_real_
+      cond_mat[, cond]  <- mu_c
+      cond_nobs[, cond] <- n_ok
+    }
+  }
+
+  n_valid   <- apply(cond_mat, 1, function(r) sum(!is.na(r)))
+  cond_mat_f <- cond_mat[n_valid >= 2L, , drop = FALSE]
+  if (nrow(cond_mat_f) == 0) {
+    return(list(error = "No proteins with >=2 valid conditions."))
+  }
+
+  zres       <- rowwise_zscore(cond_mat_f, cond_labels)
+  zscore_mat <- zres$z
+  cond_mat_f <- cond_mat_f[zres$kept_idx, , drop = FALSE]
+  if (nrow(zscore_mat) == 0) {
+    return(list(error = "No proteins remain after z-scoring."))
+  }
+
+  # cmeans requires a fully complete matrix  -" drop proteins with residual NAs
+  # (rowwise_zscore retains rows with ≥2 non-NA z-scores, but partial NAs
+  #  remain for proteins missing in some conditions)
+  complete_r <- rowSums(is.na(zscore_mat)) == 0
+  if (any(!complete_r)) {
+    logger(paste0("TrendClusters [DIA]: dropping ", sum(!complete_r),
+                  " proteins with residual NAs before cmeans"))
+    zscore_mat <- zscore_mat[complete_r, , drop = FALSE]
+    cond_mat_f <- cond_mat_f[complete_r, , drop = FALSE]
+  }
+  if (nrow(zscore_mat) == 0) {
+    return(list(error = "No complete-case proteins for clustering."))
+  }
+
+  # Proteins excluded from clustering because they lack a supported mean in
+  # every condition. These are not imputed into the clustering: on/off
+  # proteins would otherwise be forced to an extreme z-score and pile into
+  # one cluster purely from the substitution. Reported descriptively instead.
+  .tcl_excluded <- setdiff(rownames(cond_mat), rownames(zscore_mat))
+  if (length(.tcl_excluded) > 0) {
+    .exc_nobs <- cond_nobs[.tcl_excluded, , drop = FALSE]
+    .exc_reps <- vapply(cond_labels, function(cd)
+      length(intersect(grps[[cd]], colnames(mat))), integer(1))
+    .exc_gene <- acc_to_gene[.tcl_excluded]
+    .exc_gene[is.na(.exc_gene)] <- .tcl_excluded[is.na(.exc_gene)]
+    .exc_df <- data.frame(Accession = .tcl_excluded, Gene = .exc_gene,
+                          stringsAsFactors = FALSE)
+    for (ci in seq_along(cond_labels))
+      .exc_df[[paste0("Detected_", cond_labels[ci])]] <-
+        paste0(.exc_nobs[, ci], "/", .exc_reps[ci])
+    .exc_df$n_conditions_supported <-
+      rowSums(!is.na(cond_mat[.tcl_excluded, , drop = FALSE]))
+    rownames(.exc_df) <- NULL
+    out$tcl$excluded_df <- .exc_df
+  } else {
+    out$tcl["excluded_df"] <- list(NULL)
+  }
+  logger(paste0("TrendClusters [DIA]: ", length(.tcl_excluded),
+                " proteins routed out of clustering (no supported mean in ",
+                "every condition); ", nrow(zscore_mat), " clustered."))
+
+  # Optional variability prefilter on the condition-mean matrix (log2 units).
+  # Defaults to 0 (no filtering) until a UI control supplies a threshold.
+  .tcl_min_sd <- suppressWarnings(as.numeric(min_sd %||% 0))
+  if (!is.finite(.tcl_min_sd)) .tcl_min_sd <- 0
+  .tcl_n_lowsd <- 0L
+  if (.tcl_min_sd > 0) {
+    .sd_row <- apply(cond_mat_f, 1, sd, na.rm = TRUE)
+    .sd_keep <- is.finite(.sd_row) & .sd_row >= .tcl_min_sd
+    .tcl_n_lowsd <- sum(!.sd_keep)
+    zscore_mat <- zscore_mat[.sd_keep, , drop = FALSE]
+    cond_mat_f <- cond_mat_f[.sd_keep, , drop = FALSE]
+    logger(paste0("TrendClusters [DIA]: SD prefilter (>= ", .tcl_min_sd,
+                  " log2) removed ", .tcl_n_lowsd, " proteins."))
+    if (nrow(zscore_mat) < 2) {
+      return(list(error = "SD prefilter left fewer than 2 proteins."))
+    }
+  }
+
+  if (nrow(zscore_mat) <= k) k <- max(2L, nrow(zscore_mat) - 1L)
+  # Schwaemmle & Jensen fuzzifier estimator, matching the TMT, LF-cache and
+  # Single-Shot routes. Replaces a route-specific ad hoc formula.
+  N     <- nrow(zscore_mat); D <- ncol(zscore_mat)
+  m_est <- 1 + (1418/N + 22.05) * D^(-2) +
+    (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+
+  # cmeans picks initial centres at random from the data rows. Seed it so a
+  # given dataset always yields the same partition and the same cluster IDs.
+  .tcl_seed <- 42L
+  set.seed(.tcl_seed)
+  cl <- tryCatch(
+    e1071::cmeans(zscore_mat, centers = k, iter.max = 200,
+                  m = m_est, method = "cmeans", dist = "euclidean"),
+    error = function(e) e
+  )
+  if (inherits(cl, "error")) return(list(error = paste0("Clustering failed: ", conditionMessage(cl))))
+
+  # Xie-Beni validity scan. Reported only: k is not changed.
+  .tcl_xb_fun <- function(x, cen, u, m) {
+    d2 <- outer(rowSums(x^2), rowSums(cen^2), "+") - 2 * tcrossprod(x, cen)
+    d2[d2 < 0] <- 0
+    cd <- as.matrix(dist(cen))^2
+    diag(cd) <- Inf
+    sum((u^m) * d2) / (nrow(x) * min(cd))
+  }
+  .tcl_k_scan <- NULL
+  .tcl_k_best <- NA_integer_
+  if (nrow(zscore_mat) <= 20000L) {
+    .k_range <- 2:10
+    .xb <- vapply(.k_range, function(kk) {
+      set.seed(.tcl_seed)
+      fit <- tryCatch(
+        e1071::cmeans(zscore_mat, centers = kk, iter.max = 100,
+                      m = m_est, method = "cmeans", dist = "euclidean"),
+        error = function(e) NULL)
+      if (is.null(fit)) NA_real_
+      else .tcl_xb_fun(zscore_mat, fit$centers, fit$membership, m_est)
+    }, numeric(1))
+    .tcl_k_scan <- setNames(round(.xb, 4), paste0("k", .k_range))
+    if (any(is.finite(.xb))) .tcl_k_best <- .k_range[which.min(.xb)]
+    logger(paste0("TrendClusters [DIA]: Xie-Beni  -  ",
+                  paste(paste0(names(.tcl_k_scan), "=", .tcl_k_scan),
+                        collapse = ", "),
+                  "; minimum at k=", .tcl_k_best,
+                  " (k used = ", k, ", unchanged)"))
+  }
+
+  accessions    <- rownames(zscore_mat)
+  gene_names_v  <- acc_to_gene[accessions]
+  gene_names_v[is.na(gene_names_v)] <- accessions[is.na(gene_names_v)]
+
+  result <- build_cluster_long_df(zscore_mat, accessions, gene_names_v,
+                                   cond_labels, cl$cluster, cl$membership)
+  zscore_wide <- as.data.frame(zscore_mat)
+  colnames(zscore_wide) <- paste0("ZScore_", cond_labels)
+  zscore_wide$Accession     <- accessions
+  zscore_wide$GeneName      <- gene_names_v
+  zscore_wide$Cluster       <- result$cluster_map[as.character(cl$cluster)]
+  zscore_wide$MaxMembership <- apply(cl$membership, 1, max)
+
+  avg_wide <- as.data.frame(cond_mat_f)
+  colnames(avg_wide) <- paste0("Log2_", cond_labels)
+  prot_df_v <- data.frame(Accession = accessions, Gene = gene_names_v,
+                           stringsAsFactors = FALSE)
+  for (ci in seq_along(cond_labels))
+    prot_df_v[[paste0("Mean_", cond_labels[ci])]] <- round(cond_mat_f[, ci], 3)
+
+  out$tcl$zscore_df     <- result$long_df
+  out$tcl$cluster_means <- result$cluster_means
+  out$tcl$cluster_info  <- result$cluster_info
+  out$tcl$protein_df    <- prot_df_v
+  out$tcl$col_labels    <- cond_labels
+  out$tcl$zscore_wide   <- zscore_wide
+  out$tcl$avg_wide      <- avg_wide
+  out$tcl$memberships   <- result$memberships
+  out$tcl$acc_to_gene   <- setNames(gene_names_v, accessions)
+  out$tcl$pipeline      <- "dia"
+
+  # Membership diagnostics. Recorded only: nothing is filtered or refitted
+  # on the basis of these numbers.
+  .tcl_maxmem   <- apply(cl$membership, 1, max)
+  .tcl_mem_med  <- round(median(.tcl_maxmem), 3)
+  .tcl_mem_frac <- round(mean(.tcl_maxmem >= 0.5), 3)
+  logger(paste0("TrendClusters [DIA]: median max-membership = ", .tcl_mem_med,
+                "; fraction >= 0.5 = ", .tcl_mem_frac,
+                "; fuzzifier = ", round(m_est, 3)))
+
+  out$provenance <- list(
+    source               = "dia",
+    n_proteins_input     = nrow(cond_mat),
+    n_proteins_clustered = nrow(zscore_mat),
+    min_replicate_frac   = .tcl_min_rep_frac,
+    sd_prefilter         = .tcl_min_sd,
+    n_removed_low_sd     = .tcl_n_lowsd,
+    n_proteins_routed_out = length(.tcl_excluded),
+    inclusion_rule       = paste0(
+      "a condition mean requires >=", round(.tcl_min_rep_frac * 100),
+      "% valid replicates; clustering requires a supported mean in every condition"),
+    n_clusters           = k,
+    clustering_method    = "fuzzy c-means (e1071::cmeans)",
+    rng_seed             = .tcl_seed,
+    fuzzifier            = round(m_est, 3),
+    zscore_transform     = TRUE,
+    k_validity_index     = "Xie-Beni",
+    k_validity_scan      = .tcl_k_scan,
+    k_validity_min_at    = .tcl_k_best,
+    membership_max_median = .tcl_mem_med,
+    membership_frac_above_half = .tcl_mem_frac,
+    condition_names      = cond_labels,
+    software_used        = "e1071"
+  )
+  out$k <- k
+  out
+}
+
+# Trend Clusters on label-free proteins (summary of the upload wizard; moved
+# from the page). Condition means of the protein-level values, z-scored;
+# fuzzy c-means with seed 42 (OSMSS 4.0: the label-free route was unseeded).
+tcl_compute_lf <- function(cache, cond_groups, k = 6L,
+                           pipeline = NULL, ip_sub = NULL, igg_conditions = character(0),
+                           logger = message) {
+  out <- list(tcl = list(), notes = character(0))
+  processed   <- cache$processed
+  acc_to_gene <- cache$acc_to_gene
+  pld         <- processed$ProteinLevelData
+  cond_names  <- names(cond_groups)
+  n_conds     <- length(cond_names)
+  pipeline_label <- cache$pipeline_label %||% pipeline
+
+  pld_wide <- tryCatch(
+    tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
+                       names_from = "RUN", values_from = "LogIntensities"),
+    error = function(e) NULL
+  )
+  if (is.null(pld_wide)) {
+    return(list(error = "Cache pivot failed  -  try re-summarizing."))
+  }
+
+  proteins_v <- as.character(pld_wide$Protein)
+  mat        <- as.matrix(pld_wide[, -1]); rownames(mat) <- proteins_v
+  # Build condition means matrix (one row per protein, one col per condition)
+  # Pivot by RUN gives a true protein × sample matrix; map RUN → GROUP for aggregation
+  run_to_cond_map <- setNames(as.character(pld$GROUP), as.character(pld$RUN))
+  run_to_cond_map <- run_to_cond_map[!duplicated(names(run_to_cond_map))]
+  cn_mat          <- colnames(mat)
+  cond_of_col     <- run_to_cond_map[cn_mat]
+  cond_of_col[is.na(cond_of_col)] <- "Unknown"
+
+  cond_mean_list <- lapply(cond_names, function(cname) {
+    cols <- cn_mat[cond_of_col == cname]
+    if (length(cols) == 0) return(rep(NA_real_, nrow(mat)))
+    rowMeans(mat[, cols, drop = FALSE], na.rm = TRUE)
+  })
+  cond_mat <- do.call(cbind, cond_mean_list)
+  colnames(cond_mat) <- cond_names; rownames(cond_mat) <- proteins_v
+
+  # Filter rows with all-NA or insufficient values
+  valid_r <- rowSums(!is.na(cond_mat) & is.finite(cond_mat)) >= 2
+  cond_mat_f <- cond_mat[valid_r, , drop = FALSE]
+  if (nrow(cond_mat_f) < 5) {
+    return(list(error = "Too few proteins with valid values across conditions."))
+  }
+  zs_result  <- rowwise_zscore(cond_mat_f, cond_names)
+  zscore_mat <- zs_result$z
+  kept_idx   <- zs_result$kept_idx
+  prot_accessions <- rownames(cond_mat_f)[kept_idx]
+  gene_names_v    <- acc_to_gene[prot_accessions]
+  gene_names_v[is.na(gene_names_v) | gene_names_v == ""] <-
+    prot_accessions[is.na(gene_names_v) | gene_names_v == ""]
+  cond_mat_f <- cond_mat_f[kept_idx, , drop = FALSE]
+
+  if (nrow(zscore_mat) < 2) {
+    return(list(error = "Fewer than 2 proteins with non-zero variance  -  cannot cluster."))
+  }
+  if (nrow(zscore_mat) <= k) {
+    k <- max(2L, nrow(zscore_mat) - 1L)
+    out$notes <- c(out$notes, paste0("Too few proteins after variance filter. Auto-reduced to k=", k, "."))
+  }
+  rownames(zscore_mat) <- prot_accessions
+
+  # cmeans requires a fully complete matrix  -" drop any rows with residual NAs
+  # (rowwise_zscore retains rows with ≥2 non-NA z-scores, but partial NAs
+  #  remain for proteins missing in some conditions)
+  complete_r      <- rowSums(is.na(zscore_mat)) == 0
+  n_incomplete    <- sum(!complete_r)
+  if (n_incomplete > 0) {
+    logger(paste0("TrendClusters [Cache]: dropping ", n_incomplete,
+                  " proteins with residual NAs before cmeans"))
+    zscore_mat      <- zscore_mat[complete_r, , drop = FALSE]
+    prot_accessions <- prot_accessions[complete_r]
+    gene_names_v    <- gene_names_v[complete_r]
+    cond_mat_f      <- cond_mat_f[complete_r, , drop = FALSE]
+  }
+
+  if (nrow(zscore_mat) < 2) {
+    return(list(error = "Fewer than 2 complete-case proteins for clustering."))
+  }
+  if (nrow(zscore_mat) <= k) {
+    k <- max(2L, nrow(zscore_mat) - 1L)
+    out$notes <- c(out$notes, paste0("Auto-reduced k=", k, " (too few complete proteins)."))
+  }
+
+  N <- nrow(zscore_mat); D <- ncol(zscore_mat)
+  m_est <- 1 + (1418/N + 22.05) * D^(-2) +
+    (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+  # OSMSS 4.0: seeded like the DIA and TMT routes, so a rerun (and the
+  # script) gives the same clusters
+  set.seed(42L)
+  cl <- tryCatch({
+    e1071::cmeans(zscore_mat, centers = k, m = m_est,
+                  method = "cmeans", dist = "euclidean")
+  }, error = function(e) e)
+  if (inherits(cl, "error")) {
+    logger(paste0("TrendClusters [Cache]: cmeans error: ", conditionMessage(cl)))
+    return(list(error = paste0("Clustering failed: ", conditionMessage(cl))))
+  }
+  clusters    <- cl$cluster
+  memberships <- cl$membership
+  result <- build_cluster_long_df(zscore_mat, prot_accessions, gene_names_v,
+                                   cond_names, clusters, memberships)
+  long_df       <- result$long_df
+  cluster_means <- result$cluster_means
+  cluster_info  <- result$cluster_info
+  cluster_map   <- result$cluster_map
+  memberships   <- result$memberships
+
+  if (is.null(long_df) || nrow(long_df) == 0) {
+    return(list(error = "Clustering produced no results."))
+  }
+
+  # Wide-form Z-score for CSV export
+  zscore_wide <- as.data.frame(zscore_mat)
+  colnames(zscore_wide) <- paste0("ZScore_", cond_names)
+  zscore_wide$Accession <- prot_accessions
+  zscore_wide$GeneName  <- gene_names_v
+  zscore_wide$Cluster   <- clusters
+  zscore_wide$Cluster   <- cluster_map[as.character(zscore_wide$Cluster)]
+  zscore_wide$MaxMembership <- apply(memberships, 1, max)
+
+  avg_wide <- as.data.frame(cond_mat_f)
+  colnames(avg_wide) <- paste0("Log2_", cond_names)
+
+  # Mean intensities per condition per protein
+  prot_df_v <- data.frame(
+    Accession = prot_accessions,
+    Gene      = gene_names_v,
+    stringsAsFactors = FALSE
+  )
+  for (ci in seq_along(cond_names)) {
+    prot_df_v[[paste0("Mean_", cond_names[ci])]] <- round(cond_mat_f[, ci], 3)
+  }
+
+  out$tcl$zscore_df     <- long_df
+  out$tcl$cluster_means <- cluster_means
+  out$tcl$cluster_info  <- cluster_info
+  out$tcl$protein_df    <- prot_df_v
+  out$tcl$col_labels    <- cond_names
+  out$tcl$zscore_wide   <- zscore_wide
+  out$tcl$avg_wide      <- avg_wide
+  out$tcl$memberships   <- memberships
+  out$tcl$acc_to_gene   <- acc_to_gene
+
+  # Provenance
+  out$provenance <- list(
+    pipeline           = pipeline, ip_sub = ip_sub,
+    pipeline_label     = pipeline_label,
+    n_clusters         = k,
+    n_proteins         = nrow(zscore_mat),
+    n_proteins_input   = nrow(cond_mat),
+    n_conditions       = n_conds,
+    condition_names    = cond_names,
+    zscore_transform   = TRUE,
+    ebn_ref_proteins   = cache$ebn_ref_vector %||% character(0),
+    lod_n_imputed      = cache$lod_n_imputed %||% 0L,
+    igg_conditions     = igg_conditions %||% character(0),
+    clustering_method  = "fuzzy c-means (e1071::cmeans)",
+    fuzzifier          = round(m_est, 3),
+    rng_seed           = 42L,
+    software_used      = "e1071",
+    from_cache         = TRUE
+  )
+  out$k <- k
+  out
+}
+
+# Row scaling and row / column order of a heatmap matrix (OSMSS 4.0, A8: moved
+# out of build_heatmap_plotly so the Script tab can give it without the plot).
+# Returns list(z_mat, row_clustering_applied, col_clustering_applied), or NULL
+# when fewer than two rows or columns remain.
+heatmap_order_matrix <- function(mat, col_order_mode = "cluster", col_groups = NULL,
+                                 scale_mode = "zscore", na_display = "zero", log_fn = message) {
   if (is.null(mat) || nrow(mat) < 2 || ncol(mat) < 2) return(NULL)
 
   is_zscore_display <- scale_mode %in% c("zscore", "zscore_pre")
@@ -3605,7 +5438,8 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
     if ("Ungrouped" %in% matched_groups && !"Ungrouped" %in% group_levels) {
       group_levels <- c(group_levels, "Ungrouped")
     }
-    col_order <- order(match(matched_groups, group_levels))
+    # Stable: samples keep their original order within each condition.
+    col_order <- order(match(matched_groups, group_levels), seq_along(matched_groups))
     z_mat <- z_mat[, col_order, drop = FALSE]
   } else {
     z_col <- t(z_mat)
@@ -3621,6 +5455,22 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
       })
     }
   }
+
+  list(z_mat = z_mat, row_clustering_applied = row_clustering_applied,
+       col_clustering_applied = col_clustering_applied)
+}
+
+build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
+                                 col_order_mode = "cluster", col_groups = NULL,
+                                 scale_mode = "zscore", na_display = "zero",
+                                 log_fn = message, ordered = NULL) {
+  # ordered: heatmap_order_matrix()'s result for this matrix, when already made
+  ho <- ordered %||% heatmap_order_matrix(mat, col_order_mode, col_groups, scale_mode, na_display, log_fn)
+  if (is.null(ho)) return(NULL)
+  is_zscore_display <- scale_mode %in% c("zscore", "zscore_pre")
+  z_mat <- ho$z_mat
+  row_clustering_applied <- ho$row_clustering_applied
+  col_clustering_applied <- ho$col_clustering_applied
 
   # Hover text
   hover_mat <- matrix("", nrow = nrow(z_mat), ncol = ncol(z_mat))
@@ -3668,6 +5518,16 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
 
   calc_height <- max(500, min(8000, 80 + nrow(z_mat) * 16))
 
+  # Condition strip and separators (sample columns only).
+  ann <- heatmap_condition_annotation(colnames(z_mat), col_groups)
+  if (!is.null(ann)) {
+    hover_mat[] <- paste0(hover_mat, "<br>Condition: ", rep(ann$groups, each = nrow(hover_mat)))
+    # Clustered order: a colour key in the subtitle. Grouped order: the strip
+    # already carries each condition's name over its block.
+    if (!isTRUE(ann$contiguous))
+      title_txt <- paste0(title_txt, "<br><sub>", ann$legend_html, "</sub>")
+  }
+
   p <- plot_ly(
     z = z_mat,
     x = colnames(z_mat),
@@ -3682,14 +5542,58 @@ build_heatmap_plotly <- function(mat, title_txt = "Heatmap", mode_label = "",
     title = list(text = title_txt, font = list(size = 15)),
     xaxis = list(title = "", tickangle = -45, tickfont = list(size = 10)),
     yaxis = list(title = "", tickfont = list(size = 9), autorange = "reversed"),
-    margin = list(l = 160, b = 130, t = 60)
+    margin = list(l = 160, b = 130, t = if (is.null(ann)) 60 else 110),
+    shapes = if (is.null(ann)) list() else ann$shapes,
+    annotations = if (is.null(ann)) list() else ann$annotations
   )
 
   list(plot = p, height = calc_height,
+       groups_contiguous = !is.null(ann) && isTRUE(ann$contiguous),
        n_genes = nrow(z_mat), n_samples = ncol(z_mat),
        mode = mode_label,
        row_clustering_applied = row_clustering_applied,
        col_clustering_applied = col_clustering_applied)
+}
+
+#' Condition strip above a heatmap, plus separators between condition blocks.
+#' @param cols Column names in display order.
+#' @param col_groups Named character vector (column_name -> condition).
+#' @return NULL when fewer than 2 columns match a condition (e.g. averaged view);
+#'   else list(groups, shapes, annotations, legend_html, contiguous).
+heatmap_condition_annotation <- function(cols, col_groups) {
+  if (is.null(col_groups) || length(col_groups) == 0) return(NULL)
+  g <- unname(as.character(col_groups[cols]))
+  if (sum(!is.na(g)) < 2) return(NULL)
+  g[is.na(g)] <- "Ungrouped"
+  lv   <- unique(as.character(col_groups)); lv <- c(lv[lv %in% g], setdiff(unique(g), lv))
+  if (length(lv) < 2) return(NULL)
+  pal  <- setNames(rep_len(OSMSS_GROUP_COLORS, length(lv)), lv)
+  n    <- length(g)
+  runs <- rle(g)
+  contiguous <- !anyDuplicated(runs$values)
+  # Strip: one coloured box per column, just above the plot area.
+  shapes <- lapply(seq_len(n), function(i) list(
+    type = "rect", xref = "x", yref = "paper", x0 = i - 1.5, x1 = i - 0.5,
+    y0 = 1.005, y1 = 1.035, fillcolor = pal[[g[i]]], line = list(width = 0)))
+  annotations <- list()
+  if (contiguous) {
+    ends   <- cumsum(runs$lengths)
+    starts <- ends - runs$lengths + 1
+    # Separator lines between condition blocks.
+    for (b in ends[-length(ends)])
+      shapes[[length(shapes) + 1]] <- list(
+        type = "line", xref = "x", yref = "paper", x0 = b - 0.5, x1 = b - 0.5,
+        y0 = 0, y1 = 1.035, line = list(color = "#222222", width = 2))
+    # Condition names over their blocks.
+    annotations <- lapply(seq_along(runs$values), function(k) list(
+      x = (starts[k] + ends[k]) / 2 - 1, y = 1.04, xref = "x", yref = "paper",
+      yanchor = "bottom", showarrow = FALSE, text = runs$values[k],
+      font = list(size = 11, color = pal[[runs$values[k]]])))
+  }
+  legend_html <- paste0(vapply(lv, function(x) sprintf(
+    "<span style='color:%s'>\u25A0</span> %s", pal[[x]], x), ""), collapse = "  ")
+  list(groups = g, shapes = shapes, annotations = annotations,
+       legend_html = legend_html, contiguous = contiguous)
 }
 
 #' Collapse replicate columns by group mean.
@@ -4888,10 +6792,12 @@ qf_summarize_to_protein_matrix <- function(input_df,
   # normalised values rather than raw ones.
   # Default is FALSE to preserve existing behaviour for callers (e.g. TMT)
   # that apply their own normalisation after aggregation.
+  peptide_centering_shift <- NULL
   if (isTRUE(normalize_peptide_level)) {
     col_medians   <- apply(int_mat, 2, median, na.rm = TRUE)
     global_median <- median(col_medians, na.rm = TRUE)
     int_mat       <- sweep(int_mat, 2, col_medians - global_median)
+    peptide_centering_shift <- col_medians - global_median
     logger("qf_summarize: column-wise median centering applied at feature level (before aggregation)")
   }
 
@@ -5073,6 +6979,11 @@ qf_summarize_to_protein_matrix <- function(input_df,
 
   list(
     protein_matrix        = protein_matrix,
+    # Per-column constant subtracted at the peptide level (NULL when no
+    # centering): robustSummary, the column-mean fallback and singletons all
+    # shift a column's output by exactly a constant added to that column, so
+    # protein_matrix + this shift is the protein matrix without centering.
+    peptide_centering_shift = peptide_centering_shift,
     zero_origin_mask      = zero_origin_mask,
     acc_to_gene           = acc_to_gene,
     genes_from_data       = genes_from_data,
@@ -5103,17 +7014,33 @@ qf_summarize_to_protein_matrix <- function(input_df,
 # like and what is accepted.
 # =============================================================================
 
-# Header row of a delimited text file (comma or tab, whichever is more common
-# on the first line). character(0) when the file cannot be read.
+# Separator of a header line: "\t", ";" or ",". Characters inside double
+# quotes are ignored. A line with 2 or more tabs is tab-delimited even when its
+# names hold commas (Proteome Discoverer TMT channels); otherwise the more
+# common of semicolon (Excel with a decimal comma) and comma.
+header_separator <- function(first) {
+  first <- sub("^\ufeff", "", first[1] %||% "")
+  bare  <- gsub('"[^"]*"', "", first)
+  .n <- function(d) lengths(regmatches(bare, gregexpr(d, bare, fixed = TRUE)))
+  n_tab <- .n("\t"); n_com <- .n(","); n_sem <- .n(";")
+  if (n_tab >= 2L || n_tab > n_com) "\t" else if (n_sem > n_com) ";" else ","
+}
+
+# Header row of a delimited text file (separator by header_separator()).
+# character(0) when the file cannot be read.
 lf_read_header <- function(path) {
   first <- tryCatch(readLines(path, n = 1L, warn = FALSE, encoding = "UTF-8"),
                     error = function(e) character(0))
   if (length(first) == 0L) return(character(0))
   first <- sub("^\ufeff", "", first)   # byte-order mark
-  n_tab <- lengths(regmatches(first, gregexpr("\t", first, fixed = TRUE)))
-  n_com <- lengths(regmatches(first, gregexpr(",",  first, fixed = TRUE)))
-  hdr <- if (n_tab > n_com) {
+  .sep <- header_separator(first)
+  hdr <- if (identical(.sep, "\t")) {
     strsplit(first, "\t", fixed = TRUE)[[1]]
+  } else if (identical(.sep, ";")) {
+    # semicolon CSV (Excel in locales with a decimal comma)
+    tryCatch(as.character(utils::read.csv(text = first, header = FALSE, sep = ";",
+                                          stringsAsFactors = FALSE, check.names = FALSE)),
+             error = function(e) character(0))
   } else {
     tryCatch(as.character(utils::read.csv(text = first, header = FALSE,
                                           stringsAsFactors = FALSE, check.names = FALSE)),
@@ -5122,6 +7049,19 @@ lf_read_header <- function(path) {
   hdr <- trimws(gsub('^"|"$', "", hdr))
   hdr[!is.na(hdr) & nzchar(hdr)]
 }
+
+# Proteome Discoverer's "To Text (Tab Delimited)" export: flat tables, no nested
+# peptides. OSMSS reads the comma-separated export with peptides nested under
+# proteins. TRUE when the first line holds 2 or more tabs: a CSV header never
+# does, while TMT channel names put commas inside a tab-delimited header.
+pd_is_tab_text <- function(first_line) {
+  first_line <- gsub('"[^"]*"', "", sub("^\ufeff", "", first_line[1] %||% ""))
+  lengths(regmatches(first_line, gregexpr("\t", first_line, fixed = TRUE))) >= 2L
+}
+PD_TAB_TEXT_MESSAGE <- paste0(
+  "This is Proteome Discoverer's tab-delimited text export, which OSMSS does not read. ",
+  "Export the Proteins table with the peptides nested under it: File > Export > To Microsoft Excel, ",
+  "Level 1 Proteins, Level 2 Peptide Groups; then save the workbook in Excel as CSV (Comma delimited).")
 
 # Returns list(kind, message, headers).
 #   kind: "pd_nested" | "mq_proteingroups" | "mq_evidence" | "fp_combined_protein" |
@@ -5168,6 +7108,9 @@ detect_lf_upload_type <- function(path) {
     return(.out("unsupported", paste("This looks like MaxQuant peptides.txt.", accepted)))
 
   # Proteome Discoverer
+  if ("Accession" %in% hdr && hasr("FDR Confidence|^Abundances?[ :(]") &&
+      pd_is_tab_text(tryCatch(readLines(path, n = 1L, warn = FALSE), error = function(e) "")))
+    return(.out("unsupported", PD_TAB_TEXT_MESSAGE))
   if ("Accession" %in% hdr && hasr("FDR Confidence|^Abundances?[ :(]")) {
     # TMT reporter channels are labelled by tag: "Abundance: F1: 126, ..."
     if (hasr("^Abundances?( \\([^)]*\\))?: F[0-9]+: (1[23][0-9][NC]?|TMT[^,]*),"))
@@ -5245,6 +7188,550 @@ mq_resolve_quant_col <- function(raw_file_name, raw_to_exp, cn_norm) {
 #   cond_groups   -" named list: group_name → c(col1, col2, ...)
 #   logger        -" logging function
 # =============================================================================
+# --- Label-free input as logged steps (OSMSS 4.0, A8) ------------------------
+# lf_read_input() reads the file(s) as the label-free upload does (server.R)
+# and returns the fields build_proda_protein_matrix() reads;
+# lf_input_choices() adds the wizard's answers that change how they are read.
+# The wizard summarizes from these, so the app and its script take one path.
+
+# MaxQuant evidence.txt: run -> experiment map and match-between-runs counts.
+mq_evidence_info <- function(evidence_path) {
+  hdrs_orig <- colnames(data.table::fread(evidence_path, nrows = 0, data.table = FALSE))
+  hdrs      <- make.names(hdrs_orig, unique = TRUE)
+  raw_col   <- which(hdrs == "Raw.file")
+  raw_files <- unique(as.character(data.table::fread(evidence_path, select = raw_col, data.table = FALSE)[[1]]))
+  raw_to_exp <- NULL
+  if ("Experiment" %in% hdrs) {
+    pairs <- unique(data.table::fread(evidence_path, select = c(raw_col, which(hdrs == "Experiment")), data.table = FALSE))
+    raw_to_exp <- stats::setNames(as.character(pairs[[2]]), as.character(pairs[[1]]))
+  }
+  mbr <- list(on = NULL, n_match = NULL, n_evidence = NULL)
+  mcols <- intersect(c("Type", "Match.score", "Match.time.difference"), hdrs)
+  if (length(mcols)) {
+    mb <- data.table::fread(evidence_path, select = match(mcols, hdrs), data.table = FALSE)
+    names(mb) <- hdrs[match(mcols, hdrs)]
+    is_match <- rep(FALSE, nrow(mb))
+    if ("Type" %in% names(mb)) is_match <- is_match | grepl("MATCH", mb$Type, fixed = TRUE)
+    for (mc in intersect(c("Match.score", "Match.time.difference"), names(mb)))
+      is_match <- is_match | (!is.na(mb[[mc]]) & nzchar(as.character(mb[[mc]])))
+    mbr <- list(on = any(is_match), n_match = sum(is_match), n_evidence = nrow(mb))
+  }
+  list(headers = hdrs, raw_files = raw_files, raw_to_exp = raw_to_exp, mbr = mbr)
+}
+
+lf_read_input <- function(file_path, program = c("pd", "fragpipe", "maxquant"),
+                          evidence_path = NULL, logger = message) {
+  program <- match.arg(program)
+  if (identical(program, "maxquant")) {
+    if (is.null(evidence_path)) stop("MaxQuant input needs evidence.txt as well as proteinGroups.txt.")
+    ev <- mq_evidence_info(evidence_path)
+    return(list(wizard_search_program = "maxquant", wizard_data_types = "maxquant",
+                lf_input_mode = "maxquant", lf_input_format = "maxquant",
+                mq_proteingroups_path = file_path, mq_rawfile_to_experiment = ev$raw_to_exp,
+                mq_mbr_on = ev$mbr$on, mq_n_match_features = ev$mbr$n_match,
+                mq_n_evidence_features = ev$mbr$n_evidence))
+  }
+  if (identical(program, "fragpipe")) {
+    cv <- fp_combined_protein_to_pd(file_path)
+    if (!is.null(cv$error)) stop(cv$error)
+    return(list(wizard_search_program = "fragpipe", wizard_data_types = "protein",
+                lf_input_mode = "peptide", lf_input_format = "pd_nested",
+                pd_raw_lines = cv$lines, pd_protein_line_idx = cv$protein_idx,
+                pd_has_gn = FALSE, pd_gene_col = if (isTRUE(cv$has_gene)) "Gene Symbol" else NULL))
+  }
+  # Proteome Discoverer: same steps as parse_pd_csv() (server.R)
+  lines <- collapse_multiline_csv(readLines(file_path, warn = FALSE))
+  cf    <- pd_filter_high_confidence(lines)
+  lines <- cf$lines
+  hdr   <- lines[1]
+  headers <- as.character(utils::read.csv(text = hdr, header = FALSE, stringsAsFactors = FALSE, check.names = FALSE))
+  headers <- headers[!is.na(headers) & nchar(trimws(headers)) > 0]
+  pidx  <- pd_protein_row_idx(lines, hdr)
+  smp   <- tryCatch(utils::read.csv(text = paste(c(hdr, lines[pidx[seq_len(min(50, length(pidx)))]]), collapse = "\n"),
+                                    header = TRUE, stringsAsFactors = FALSE, check.names = FALSE,
+                                    na.strings = c("", "NA")), error = function(e) NULL)
+  gd    <- detect_gene_column(headers, sample_df = smp, logger = logger)
+  list(wizard_search_program = "pd", wizard_data_types = if (length(pidx)) "protein" else "peptide",
+       lf_input_mode = "peptide", lf_input_format = "pd_nested",
+       pd_raw_lines = lines, pd_protein_line_idx = pidx,
+       pd_has_gn = identical(gd$source, "gn"),
+       pd_gene_col = if (identical(gd$source, "column")) gd$column else NULL)
+}
+
+# N=1 pages (Rank Fold Change, Trends Analysis): the protein table of a
+# Proteome Discoverer export as read by lf_read_input(), with gene names from
+# the GN= tags in Description or from gene_col.
+ss_protein_table <- function(input, has_gn = TRUE, gene_col = NULL) {
+  lines <- input$pd_raw_lines
+  df <- utils::read.csv(text = paste(c(lines[1], lines[input$pd_protein_line_idx]), collapse = "\n"),
+                        header = TRUE, stringsAsFactors = FALSE, check.names = FALSE, na.strings = c("", "NA"))
+  if (!isTRUE(has_gn) && !is.null(gene_col) && gene_col %in% colnames(df)) {
+    g <- as.character(df[[gene_col]])
+  } else {
+    g <- stringr::str_replace(stringr::str_extract(df[["Description"]], "GN=([^ ]+)"), "^GN=", "")
+  }
+  g[is.na(g)] <- ""
+  list(protein_df = df, gene_names = g)
+}
+
+# N=1 Rank Fold Change: two abundance columns (A, B), zero or negative values
+# missing, log2, optional Perseus-style fill of missing values (seed 42: mean
+# minus downshift x SD, width x SD), log2(B/A), M-A average, z-scores of the
+# two values, rank by |log2 FC|. Proteins without both values are left out.
+rank_fc_compute <- function(input, col_a, col_b, has_gn = TRUE, gene_col = NULL,
+                            impute = FALSE, downshift = 1.8, width = 0.3, logger = message) {
+  pt <- tryCatch(ss_protein_table(input, has_gn, gene_col), error = function(e) e)
+  if (inherits(pt, "error")) return(list(error = paste("CSV parse error:", conditionMessage(pt))))
+  protein_df <- pt$protein_df; gene_names <- pt$gene_names
+  accessions <- protein_df[["Accession"]]
+  abund_a <- suppressWarnings(as.numeric(as.character(protein_df[[col_a]])))
+  abund_b <- suppressWarnings(as.numeric(as.character(protein_df[[col_b]])))
+  abund_a[!is.na(abund_a) & abund_a <= 0] <- NA
+  abund_b[!is.na(abund_b) & abund_b <= 0] <- NA
+  log2_a <- log2(abund_a); log2_b <- log2(abund_b)
+  was_imputed <- rep(FALSE, length(log2_a))
+  n_na <- c(A = 0L, B = 0L)
+  if (isTRUE(impute)) {
+    set.seed(42)
+    fill <- function(v, lbl) {
+      na <- is.na(v); obs <- v[!na]
+      if (sum(na) > 0) {
+        if (length(obs) >= 3) {
+          mu <- mean(obs); sdv <- sd(obs)
+          if (is.na(sdv) || sdv < 0.1) sdv <- 0.5
+          v[na] <- rnorm(sum(na), mean = mu - downshift * sdv, sd = width * sdv)
+          was_imputed[na] <<- TRUE
+        } else logger(paste0("RankFC: Skipping imputation for column ", lbl, " (fewer than 3 observed values)"))
+      }
+      v
+    }
+    n_na <- c(A = sum(is.na(log2_a)), B = sum(is.na(log2_b)))
+    log2_a <- fill(log2_a, "A")
+    log2_b <- fill(log2_b, "B")
+    logger(paste0("RankFC: Imputed ", sum(was_imputed), " proteins (", n_na[["A"]], " in A, ", n_na[["B"]],
+                  " in B) \u2014 downshift=", downshift, " width=", width))
+  }
+  log2_fc  <- log2_b - log2_a
+  row_mean <- (log2_a + log2_b) / 2
+  row_sd   <- abs(log2_a - log2_b) / sqrt(2)
+  row_sd[row_sd == 0] <- NA
+  plot_df <- data.frame(Accession = accessions, GeneName = gene_names, Abundance_A = abund_a, Abundance_B = abund_b,
+                        Log2_A = log2_a, Log2_B = log2_b, Log2FC = log2_fc, AvgIntensity = (log2_a + log2_b) / 2,
+                        ZScore_A = (log2_a - row_mean) / row_sd, ZScore_B = (log2_b - row_mean) / row_sd,
+                        AbsLog2FC = abs(log2_fc), IsImputed = was_imputed, stringsAsFactors = FALSE)
+  valid <- !is.na(plot_df$Log2_A) & is.finite(plot_df$Log2_A) & !is.na(plot_df$Log2_B) & is.finite(plot_df$Log2_B) &
+           !is.na(plot_df$Log2FC) & is.finite(plot_df$Log2FC)
+  plot_df <- plot_df[valid, ]
+  plot_df$FC_Rank <- rank(-plot_df$AbsLog2FC, ties.method = "min")
+  list(plot_df = plot_df, protein_df = protein_df, n_proteins_input = nrow(protein_df),
+       n_imputed = sum(was_imputed, na.rm = TRUE))
+}
+
+# N=1 Trends Analysis: chosen abundance columns, log2, proteins with every
+# value finite, row z-scores (zero-variance rows dropped), fuzzy c-means
+# (euclidean; fuzzifier Schwaemmle-Jensen estimate; seed 42), k reduced when
+# there are too few proteins.
+ss_trends_compute <- function(input, sel_cols, k = 6L, has_gn = TRUE, gene_col = NULL, logger = message) {
+  if (!requireNamespace("e1071", quietly = TRUE))
+    return(list(error = "Package 'e1071' is required for fuzzy c-means clustering but is not installed."))
+  pt <- tryCatch(ss_protein_table(input, has_gn, gene_col), error = function(e) e)
+  if (inherits(pt, "error")) return(list(error = paste("CSV parse error:", conditionMessage(pt))))
+  protein_df <- pt$protein_df; gene_names <- pt$gene_names; accessions <- protein_df[["Accession"]]
+  warnings <- character(0)
+  abund_mat <- as.data.frame(lapply(sel_cols, function(col) as.numeric(protein_df[[col]])))
+  colnames(abund_mat) <- sel_cols
+  log2_mat <- log2(abund_mat)
+  valid_rows <- apply(log2_mat, 1, function(r) all(is.finite(r)))
+  log2_mat <- log2_mat[valid_rows, ]; accessions <- accessions[valid_rows]; gene_names <- gene_names[valid_rows]
+  protein_df_valid <- protein_df[valid_rows, ]
+  if (nrow(log2_mat) < 2) return(list(error = "Fewer than 2 proteins \u2014 cannot cluster."))
+  if (nrow(log2_mat) <= k) {
+    k <- max(2L, nrow(log2_mat) - 1L)
+    warnings <- c(warnings, paste0("Too few proteins for requested k. Auto-reduced to k=", k, "."))
+  }
+  zs <- rowwise_zscore(log2_mat, sel_cols)
+  zscore_mat <- zs$z; kept <- zs$kept_idx
+  accessions <- accessions[kept]; gene_names <- gene_names[kept]; protein_df_valid <- protein_df_valid[kept, ]
+  if (nrow(zscore_mat) < 2) return(list(error = "Fewer than 2 proteins with non-zero variance \u2014 cannot cluster."))
+  if (nrow(zscore_mat) <= k) {
+    k <- max(2L, nrow(zscore_mat) - 1L)
+    warnings <- c(warnings, paste0("Too few proteins after variance filter. Auto-reduced to k=", k, "."))
+  }
+  N <- nrow(zscore_mat); D <- ncol(zscore_mat)
+  m_est <- 1 + (1418/N + 22.05) * D^(-2) + (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+  # cmeans starts from random centres: seeded so a rerun gives the same clusters
+  set.seed(42L)
+  cl <- tryCatch(e1071::cmeans(zscore_mat, centers = k, m = m_est, method = "cmeans", dist = "euclidean"),
+                 error = function(e) e)
+  if (inherits(cl, "error")) {
+    logger(paste0("Trends: cmeans failed: ", conditionMessage(cl)))
+    return(list(error = paste0("Fuzzy c-means clustering failed: ", conditionMessage(cl))))
+  }
+  logger(paste0("Trends: Fuzzy c-means complete (m=", round(m_est, 2), ", k=", k, ")"))
+  col_labels <- trimws(sub("^Abundance:\\s*", "", sub("^Abundance:\\s*F\\d+:\\s*Sample,\\s*n/a,\\s*", "", sel_cols)))
+  if (any(nchar(col_labels) > 30)) col_labels <- substr(col_labels, 1, 30)
+  res <- build_cluster_long_df(zscore_mat, accessions, gene_names, col_labels, cl$cluster, cl$membership)
+  zw <- as.data.frame(zscore_mat)
+  colnames(zw) <- paste0("ZScore_", col_labels)
+  zw$Accession <- accessions; zw$GeneName <- gene_names
+  zw$Cluster <- res$cluster_map[as.character(cl$cluster)]
+  list(zscore_df = res$long_df, cluster_means = res$cluster_means, cluster_info = res$cluster_info,
+       protein_df = protein_df_valid, col_labels = col_labels, zscore_wide = zw, k = k, fuzzifier = m_est,
+       n_proteins_input = nrow(protein_df), n_proteins_clustered = nrow(zscore_mat), warnings = warnings)
+}
+
+# The wizard's answers that change how the input is read: PD protein or
+# peptide level, the gene-name column, MaxQuant contaminants, and the route
+# (engine, normalization) that decides whether peptides are normalized.
+lf_input_choices <- function(input, data_types = NULL, has_gn = NULL, gene_col = NULL,
+                             remove_contaminants = NULL, de_engine = NULL, ip_sub = NULL,
+                             apply_normalization = NULL) {
+  if (!is.null(data_types))          input$wizard_data_types     <- data_types
+  if (!is.null(has_gn))              input$pd_has_gn             <- has_gn
+  if (!is.null(gene_col))            input$pd_gene_col           <- gene_col
+  if (!is.null(remove_contaminants)) input$mq_remove_contaminants <- remove_contaminants
+  if (!is.null(de_engine))           input$lf_de_engine          <- de_engine
+  if (!is.null(ip_sub))              input$lf_ip_sub             <- ip_sub
+  if (!is.null(apply_normalization)) input$lf_apply_normalization <- apply_normalization
+  input
+}
+
+# What the wizard does to a fresh label-free summary: attach covariates, apply
+# the advanced settings, and keep the matrix build's route details.
+lf_finish_summary <- function(summary, covariates = NULL, advanced = NULL,
+                              shared_peptide_stats = NULL, build_meta = list(), logger = message) {
+  cache <- summary
+  cache$covariates <- covariates_for_cache(covariates, summary$design_df)
+  cache <- advanced_apply(cache, advanced, logger)
+  cache$shared_peptide_stats <- shared_peptide_stats
+  for (bm in names(build_meta))
+    if (is.null(cache[[bm]]) && !is.null(build_meta[[bm]])) cache[[bm]] <- build_meta[[bm]]
+  cache
+}
+
+# Gene names looked up at UniProt for a summary without them (asks UniProt
+# over the internet, as the app did).
+lf_lookup_gene_names <- function(cache, logger = message) {
+  a2g <- lookup_gene_names_uniprot(names(cache$acc_to_gene), logger = logger)
+  if (is.null(a2g)) return(list(error = "UniProt returned no gene names."))
+  cache$acc_to_gene <- a2g
+  # the protein-level table carries the gene names too (used by later pages)
+  pld <- cache$processed$ProteinLevelData
+  if (!is.null(pld)) {
+    pld$Gene <- a2g[pld$Protein]
+    pld$Gene[is.na(pld$Gene)] <- pld$Protein[is.na(pld$Gene)]
+    cache$processed$ProteinLevelData <- pld
+  }
+  cache
+}
+
+# The label-free protein matrix, for the wizard and for Differential Expression.
+# OSMSS 4.0 (A8): the input is read again from the uploaded file(s) as the first
+# logged step, the wizard's answers are applied as the second, and the matrix
+# is built from that (not from the session), so the Script tab gives what ran.
+# When the file cannot be found (e.g. an analysis reopened from a save), the
+# matrix is built from the session as before and the log is cleared.
+lf_build_matrix_logged <- function(rv, cond_groups, logger = message) {
+  sp <- rv$lf_shared_peptides
+  sp <- if (length(sp) != 1L || is.na(sp) || !nzchar(sp)) "unique_only" else sp
+  prog <- rv$wizard_search_program %||% ""
+  path <- if (identical(prog, "maxquant")) rv$mq_proteingroups_path else rv$lf_input_path
+  ev   <- rv$mq_evidence_path
+  logged <- prog %in% c("pd", "fragpipe", "maxquant") && length(path) == 1L && file.exists(path) &&
+            (!identical(prog, "maxquant") || (length(ev) == 1L && file.exists(ev)))
+  if (!logged) {
+    rv$lf_step_log <- NULL
+    return(build_proda_protein_matrix(rv, cond_groups, shared_peptides = sp, logger = logger))
+  }
+  rd <- tryCatch(osmss_run_read(id = "read", fn = "lf_read_input", path = path,
+      role = switch(prog, pd = "Proteome Discoverer proteins with nested peptides (.csv)",
+                    fragpipe = "FragPipe combined protein table (.tsv)",
+                    maxquant = "MaxQuant protein groups table (.txt)"),
+      args = list(program = prog),
+      more_files = if (identical(prog, "maxquant"))
+        list(evidence_path = list(path = ev, role = "MaxQuant evidence table (.txt)")) else list(),
+      logger = logger), error = function(e) {
+        logger(paste0("[Step log] the input file could not be read again (", conditionMessage(e),
+                      "): summarizing from the session's data, without a script."))
+        NULL })
+  # Without a re-read, the summary is built from the data read at upload, as
+  # before 4.0 (no step log, so no script).
+  if (is.null(rd)) {
+    rv$lf_step_log <- NULL
+    return(build_proda_protein_matrix(rv, cond_groups, shared_peptides = sp, logger = logger))
+  }
+  tryCatch({
+    rv$lf_step_log <- rd$log
+    inp <- osmss_step(rv, "lf_step_log", "wizard choices", "lf_input_choices",
+      args = list(input = rd$result, data_types = rv$wizard_data_types, has_gn = rv$pd_has_gn,
+                  gene_col = rv$pd_gene_col, remove_contaminants = rv$mq_remove_contaminants,
+                  de_engine = rv$lf_de_engine, ip_sub = rv$lf_ip_sub,
+                  apply_normalization = rv$lf_apply_normalization),
+      from = list(input = osmss_ref("read")), logger = logger)
+    osmss_step(rv, "lf_step_log", "protein matrix", "build_proda_protein_matrix",
+      args = list(rv = inp, cond_groups = cond_groups, shared_peptides = sp),
+      from = list(rv = osmss_ref("wizard choices")), logger = logger)
+  }, error = function(e) {
+    rv$lf_step_log <- NULL
+    list(error = conditionMessage(e))
+  })
+}
+
+# Shared-peptide provenance from a matrix build; NULL on routes that aggregate
+# no peptides, so the methods text stays silent there.
+# Peptide-level background Z-test (Proteome Discoverer's "t-test (Background
+# Based)" design), used when a replicate is too poor for proDA or SAINT:
+# per-peptide log2 fold changes (both groups observed, no imputation), a global
+# background SD by iterative 3-sigma clipping, roll-up to proteins
+# (z = mean peptide log2FC * sqrt(N peptides) / background SD), BH correction.
+# pd_lines: the nested Proteome Discoverer export's lines (with peptide rows).
+# Moved here unchanged from the Differential Expression page (OSMSS 4.0, A8).
+# SD by iterative sigma clipping (background Z-test).
+.calc_sigma_clip_sd <- function(x, sigma = 3, max_iter = 10) {
+  x  <- x[!is.na(x)]
+  mu <- median(x)
+  s  <- sd(x)
+  for (i in seq_len(max_iter)) {
+    keep <- abs(x - mu) < sigma * s
+    ns   <- sd(x[keep])
+    nm   <- median(x[keep])
+    if (abs(s - ns) < 1e-4) { s <- ns; break }
+    s  <- ns
+    mu <- nm
+  }
+  s
+}
+
+lf_background_ztest <- function(cache, pd_lines, ctrl_label, cond_label, logger = message) {
+  design_df      <- cache$design_df
+  protein_matrix <- cache$protein_matrix
+  acc_to_gene    <- cache$acc_to_gene
+  all_lines      <- pd_lines %||% character(0)
+  pep_hdr_idx    <- grep("^,.*Annotated Sequence", all_lines)
+  if (!length(pep_hdr_idx))
+    return(list(success = FALSE, error = "The input has no nested peptide rows."))
+
+  ctrl_samps <- design_df$sample_name[design_df$condition == ctrl_label]
+  cond_samps <- design_df$sample_name[design_df$condition == cond_label]
+  ctrl_samps <- intersect(ctrl_samps, colnames(protein_matrix))
+  cond_samps <- intersect(cond_samps, colnames(protein_matrix))
+
+  ctrl_mat <- protein_matrix[, ctrl_samps, drop = FALSE]  # log2 normalized values
+  cond_mat <- protein_matrix[, cond_samps, drop = FALSE]
+  proteins   <- rownames(protein_matrix)
+  n_proteins <- length(proteins)
+
+  logger(paste0("[BgZ] Parsing peptides from nested CSV (",
+                length(all_lines), " lines)"))
+
+  # ── Parse peptide table from nested PD CSV ──────────────────────────────
+  all_nested_idx <- grep("^,", all_lines)
+  pep_data_idx   <- setdiff(all_nested_idx, pep_hdr_idx)
+  pep_block      <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]),
+                          collapse = "\n")
+  pep_df <- tryCatch(
+    read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
+             check.names = FALSE, na.strings = c("", "NA")),
+    error = function(e) { logger(paste0("[BgZ] Peptide parse error: ", e$message)); NULL }
+  )
+  if (is.null(pep_df) || nrow(pep_df) < 5)
+    return(list(success = FALSE, error = "Peptide data parse error."))
+  logger(paste0("[BgZ] Parsed ", nrow(pep_df), " peptides"))
+
+  # ── Map peptide abundance columns to ctrl/cond ──────────────────────────
+  pep_cn       <- colnames(pep_df)
+  master_col   <- grep("Master Protein Accessions", pep_cn, value = TRUE)[1]
+  # Match by sample name (ctrl_samps/cond_samps are column names in protein_matrix
+  # which use short names; peptide CSV uses full "Abundance: F1: ..." style)
+  # Strategy: match any column whose name contains the sample name as a substring
+  find_pep_cols <- function(samp_names) {
+    cols <- character(0)
+    for (sn in samp_names) {
+      # exact match first, then substring
+      m <- pep_cn[pep_cn == sn]
+      if (!length(m)) m <- pep_cn[grep(sn, pep_cn, fixed = TRUE)]
+      if (!length(m)) m <- pep_cn[grep(paste0("\\b", sn, "\\b"), pep_cn)]
+      if (length(m)) cols <- c(cols, m[1])
+    }
+    cols
+  }
+  # Also try matching by "F<n>" run tag embedded in column names
+  design_ctrl <- design_df[design_df$condition == ctrl_label, ]
+  design_cond <- design_df[design_df$condition == cond_label, ]
+
+  # Extract run IDs from design (e.g. "F1", "F3", "F5")
+  run_tag_ctrl <- design_ctrl$run_id %||% design_ctrl$sample_name
+  run_tag_cond <- design_cond$run_id %||% design_cond$sample_name
+
+  # Build ctrl/cond abundance columns in peptide data
+  build_pep_abund_cols <- function(run_tags) {
+    abund_pep_all <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
+    abund_pep_all <- abund_pep_all[!grepl("ratio|p-value|variability|normalized|grouped|count",
+                                           abund_pep_all, ignore.case = TRUE)]
+    matched <- character(0)
+    for (tag in run_tags) {
+      m <- abund_pep_all[grep(paste0("\\b", tag, "\\b"), abund_pep_all)]
+      if (!length(m)) m <- abund_pep_all[grep(tag, abund_pep_all, fixed = TRUE)]
+      if (length(m)) matched <- c(matched, m[1])
+    }
+    matched
+  }
+
+  ctrl_cols_pep <- build_pep_abund_cols(run_tag_ctrl)
+  cond_cols_pep <- build_pep_abund_cols(run_tag_cond)
+
+  # Fallback: use protein matrix column names directly if they exist in peptide CSV
+  if (!length(ctrl_cols_pep)) ctrl_cols_pep <- find_pep_cols(ctrl_samps)
+  if (!length(cond_cols_pep)) cond_cols_pep <- find_pep_cols(cond_samps)
+
+  if (!length(ctrl_cols_pep) || !length(cond_cols_pep)) {
+    # Last-resort: auto-assign first n_ctrl / n_cond abundance cols in peptide CSV
+    abund_fallback <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
+    abund_fallback <- abund_fallback[!grepl("ratio|p-value|variability|normalized|grouped|count",
+                                            abund_fallback, ignore.case = TRUE)]
+    if (length(abund_fallback) >= length(ctrl_samps) + length(cond_samps)) {
+      ctrl_cols_pep <- abund_fallback[seq_len(length(ctrl_samps))]
+      cond_cols_pep <- abund_fallback[seq_len(length(cond_samps)) + length(ctrl_samps)]
+      logger("[BgZ] Peptide column fallback: using positional assignment")
+    } else {
+      return(list(success = FALSE,
+        error = "Cannot map condition groups to peptide abundance columns. Upload a full PD nested export."))
+    }
+  }
+
+  logger(paste0("[BgZ] Peptide ctrl cols: ", paste(ctrl_cols_pep, collapse = ", ")))
+  logger(paste0("[BgZ] Peptide cond cols: ", paste(cond_cols_pep, collapse = ", ")))
+
+
+  # ── Per-peptide log2 FC (valid pairs only  -" no imputation) ──────────────
+  pep_ctrl_mat <- log2(matrix(as.numeric(unlist(pep_df[, ctrl_cols_pep, drop = FALSE])),
+                              ncol = length(ctrl_cols_pep)))
+  pep_cond_mat <- log2(matrix(as.numeric(unlist(pep_df[, cond_cols_pep, drop = FALSE])),
+                              ncol = length(cond_cols_pep)))
+
+  pep_ctrl_mean <- rowMeans(pep_ctrl_mat, na.rm = TRUE)
+  pep_cond_mean <- rowMeans(pep_cond_mat, na.rm = TRUE)
+  pep_ctrl_mean[rowSums(!is.na(pep_ctrl_mat)) == 0] <- NA
+  pep_cond_mean[rowSums(!is.na(pep_cond_mat)) == 0] <- NA
+
+  # Valid peptide: must have at least 1 obs in BOTH groups
+  pep_log2fc <- pep_cond_mean - pep_ctrl_mean
+  valid_pep  <- !is.na(pep_log2fc)
+  logger(paste0("[BgZ] Valid paired peptides: ", sum(valid_pep), " / ", nrow(pep_df)))
+
+  if (sum(valid_pep) < 20) {
+    return(list(success = FALSE,
+      error = paste0("Only ", sum(valid_pep), " peptides have valid observations in both groups. ",
+                     "Background z-test requires \u226520 paired peptides.")))
+  }
+
+  # ── Background SD via iterative 3σ clipping ─────────────────────────────
+  bg_sd <- .calc_sigma_clip_sd(pep_log2fc[valid_pep], sigma = 3)
+  logger(paste0("[BgZ] Background SD (3\u03c3 clipped): ", round(bg_sd, 4)))
+
+  # ── Roll up to protein level ─────────────────────────────────────────────
+  pep_protein <- sub(";.*", "", trimws(pep_df[[master_col]]))
+
+  n_pep_valid  <- integer(n_proteins)
+  log2fc_vec   <- rep(NA_real_, n_proteins)
+  for (i in seq_len(n_proteins)) {
+    rows <- pep_protein == proteins[i] & valid_pep
+    n_pep_valid[i] <- sum(rows)
+    if (n_pep_valid[i] > 0)
+      log2fc_vec[i] <- mean(pep_log2fc[rows], na.rm = TRUE)
+  }
+
+  # ── Z-test and BH correction ─────────────────────────────────────────────
+  se_vec   <- bg_sd / sqrt(pmax(n_pep_valid, 1L))
+  z_vec    <- log2fc_vec / se_vec
+  pval_vec <- 2 * pnorm(-abs(z_vec))
+  pval_vec[n_pep_valid == 0] <- NA
+
+  adj_pval_vec <- rep(NA_real_, n_proteins)
+  valid_p      <- which(!is.na(pval_vec))
+  if (length(valid_p) > 0)
+    adj_pval_vec[valid_p] <- p.adjust(pval_vec[valid_p], method = "BH")
+
+  # For protein-level FC display: also compute directly from protein matrix
+  # (normalized, use as a consistent FC estimate for the volcano)
+  ctrl_mean_vec <- rowMeans(ctrl_mat, na.rm = TRUE)
+  cond_mean_vec <- rowMeans(cond_mat, na.rm = TRUE)
+  ctrl_n_vec    <- rowSums(!is.na(ctrl_mat))
+  cond_n_vec    <- rowSums(!is.na(cond_mat))
+  # Prefer peptide-level FC (more observations), fall back to protein-level
+  log2fc_vec    <- ifelse(!is.na(log2fc_vec), log2fc_vec,
+                          cond_mean_vec - ctrl_mean_vec)
+
+
+  avg_intensity <- rowMeans(cbind(ctrl_mat, cond_mat), na.rm = TRUE)
+  gene_vec      <- acc_to_gene[proteins]
+  gene_vec[is.na(gene_vec)] <- proteins[is.na(gene_vec)]
+
+  ctrl_rep_df <- as.data.frame(ctrl_mat)
+  colnames(ctrl_rep_df) <- paste0("Ctrl_Rep", seq_len(ncol(ctrl_rep_df)))
+  ctrl_rep_df$Accession <- proteins
+  cond_rep_df <- as.data.frame(cond_mat)
+  colnames(cond_rep_df) <- paste0("Cond_Rep", seq_len(ncol(cond_rep_df)))
+  cond_rep_df$Accession <- proteins
+
+  result_df <- data.frame(
+    GeneName     = gene_vec,
+    Accession    = proteins,
+    AvgIntensity = round(avg_intensity, 3),
+    Log2FC       = round(log2fc_vec, 4),
+    NPeptides    = n_pep_valid,
+    CtrlDetected = paste0(ctrl_n_vec, "/", length(ctrl_samps)),
+    CondDetected = paste0(cond_n_vec, "/", length(cond_samps)),
+    AdjPvalue    = round(adj_pval_vec, 6),
+    RawPvalue    = round(pval_vec, 6),
+    stringsAsFactors = FALSE
+  )
+
+  result_df <- merge(result_df, ctrl_rep_df, by = "Accession", all.x = TRUE)
+  result_df <- merge(result_df, cond_rep_df, by = "Accession", all.x = TRUE)
+
+  col_order <- c("GeneName", "Accession", "AvgIntensity", "Log2FC", "NPeptides",
+                 sort(grep("^Ctrl_Rep|^Cond_Rep", colnames(result_df), value = TRUE)),
+                 "CtrlDetected", "CondDetected", "AdjPvalue", "RawPvalue")
+  col_order  <- intersect(col_order, colnames(result_df))
+  result_df  <- result_df[, col_order, drop = FALSE]
+  # Most significant first (untested proteins last), larger effect breaking ties
+  result_df  <- result_df[order(result_df$AdjPvalue, -abs(result_df$Log2FC),
+                                na.last = TRUE), ]
+  rownames(result_df) <- NULL
+
+  plot_df <- data.frame(
+    Accession    = result_df$Accession,
+    GeneName     = result_df$GeneName,
+    FC_linear    = 2 ^ result_df$Log2FC,
+    Log2FC       = result_df$Log2FC,
+    AdjPValue    = result_df$AdjPvalue,
+    NegLog10P    = -log10(pmax(result_df$AdjPvalue, .Machine$double.xmin)),
+    IsCapped     = FALSE,
+    IsImputed    = FALSE,
+    AvgIntensity = result_df$AvgIntensity,
+    stringsAsFactors = FALSE
+  )
+  plot_df$NegLog10P[is.na(result_df$AdjPvalue)] <- 0
+
+  list(success = TRUE, result_df = result_df, plot_data = plot_df, acc_to_gene = acc_to_gene,
+       background_sd = bg_sd, n_peptides_used = sum(valid_pep), n_prots_pval_na = sum(is.na(result_df$AdjPvalue)))
+}
+
+lf_shared_peptide_stats <- function(m) {
+  if (is.null(m$shared_peptide_handling) || is.na(m$shared_peptide_handling)) return(NULL)
+  list(
+    shared_peptide_handling     = m$shared_peptide_handling,
+    n_peptides_total            = m$n_peptides_total,
+    n_peptides_shared           = m$n_peptides_shared,
+    n_peptides_removed_shared   = m$n_peptides_removed_shared,
+    shared_detection_method     = m$shared_detection_method,
+    shared_detection_applicable = m$shared_detection_applicable,
+    n_peptides_razor_assigned             = m$n_peptides_razor_assigned,
+    n_peptides_dropped_no_unique_evidence = m$n_peptides_dropped_no_unique_evidence,
+    razor_basis                           = m$razor_basis)
+}
+
 build_proda_protein_matrix <- function(rv, cond_groups,
                                        shared_peptides = "unique_only",
                                        logger = message) {
@@ -5597,6 +8084,9 @@ build_proda_protein_matrix <- function(rv, cond_groups,
     # sample protein. Counts are sequential (a row flagged twice is counted under
     # the first flag applied).
     remove_contam <- isTRUE(rv$mq_remove_contaminants)
+    # MaxQuant before 1.5 named the flag "Contaminant"; 1.5 to 2.x write "Potential contaminant"
+    if (!"Potential.contaminant" %in% cn_norm && sum(cn_norm == "Contaminant") == 1L)
+      cn_norm[cn_norm == "Contaminant"] <- "Potential.contaminant"
     contam_idx    <- which(cn_norm == "Potential.contaminant")
     n_flagged_contam <- if (length(contam_idx) > 0)
       sum(pg_raw[[contam_idx[1]]] %in% "+") else NA_integer_
@@ -6540,7 +9030,7 @@ tmt_coverage_profile <- function(mat, annotation_map, proteins, gene_lookup = NU
 # and whether each protein is in the DE results / volcano. A protein with at least one value in both compared
 # conditions was tested (real p-value, in the FDR correction and the volcano); one with no value at all in a compared
 # condition has no estimable contrast, no p-value, and is not plotted. `result_df` = compute_tmt_de()$result_df.
-tmt_low_coverage_display <- function(one_arm_df, result_df) {
+tmt_low_coverage_display <- function(one_arm_df, result_df, min_valid_frac = 0.5) {
   if (is.null(one_arm_df) || !nrow(one_arm_df)) return(one_arm_df)
   .cmp  <- strsplit(as.character(one_arm_df$Comparison[1]), " vs ", fixed = TRUE)[[1]]
   .test <- .cmp[1]; .ref <- if (length(.cmp) > 1) .cmp[2] else "reference"
@@ -6553,7 +9043,7 @@ tmt_low_coverage_display <- function(one_arm_df, result_df) {
                     check.names = FALSE, stringsAsFactors = FALSE)
   out[[paste0(.test, " (test): channels observed")]]      <- paste0(one_arm_df$n_valid_test, "/", one_arm_df$n_test)
   out[[paste0(.ref, " (reference): channels observed")]]  <- paste0(one_arm_df$n_valid_ref, "/", one_arm_df$n_ref)
-  out[["Adequately covered in (>= 50% of channels)"]]     <- one_arm_df$DetectedIn
+  out[[paste0("Adequately covered in (>= ", round(100 * (min_valid_frac %||% 0.5)), "% of channels)")]] <- one_arm_df$DetectedIn
   out[["In DE table & volcano"]] <- ifelse(est, "Yes (tested)",
                                            paste0("No: no value in ", ifelse(is.na(empty), "one condition", empty),
                                                   " (no estimable contrast, no p-value)"))
@@ -6765,6 +9255,7 @@ tmt_limma_protein_summarize <- function(files, annotation_map, rv,
   # (see tmt_normalization_check()); the values are then used as they are.
   # Multi-plex designs always center: IRS cannot correct within-plex loading.
   .center <- isTRUE(apply_centering) || !identical(as.integer(design_opt), 1L)
+  .pm_before_norm <- protein_matrix   # before centering and IRS (QC page)
   sample_medians <- apply(protein_matrix, 2, median, na.rm = TRUE)
   .const_cols    <- if (is.null(norm_channels)) colnames(protein_matrix) else
                     intersect(norm_channels, colnames(protein_matrix))
@@ -6802,6 +9293,8 @@ tmt_limma_protein_summarize <- function(files, annotation_map, rv,
 
   list(
     protein_matrix = protein_matrix,
+    protein_matrix_before_norm = .pm_before_norm[rownames(protein_matrix),
+                                                 colnames(protein_matrix), drop = FALSE],
     gene_names     = gene_lookup,
     conditions     = sort(conds),
     annotation_map = annotation_map,
@@ -7207,6 +9700,12 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 
   protein_matrix   <- qf_result$protein_matrix
   zero_origin_mask <- qf_result$zero_origin_mask
+  # Before normalization (QC page): undo the peptide-level centering, which the
+  # aggregation carries through as a per-channel constant (see qf_summarize).
+  .pm_before_norm <- protein_matrix
+  .pcs <- qf_result$peptide_centering_shift
+  if (!is.null(.pcs) && all(colnames(protein_matrix) %in% names(.pcs)))
+    .pm_before_norm <- sweep(protein_matrix, 2, .pcs[colnames(protein_matrix)], "+")
   # qf_summarize already applied log2 and set non-finite to NA; defense-in-depth:
   protein_matrix[!is.finite(protein_matrix)] <- NA
 
@@ -7322,6 +9821,7 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 
   list(
     protein_matrix         = protein_matrix,
+    protein_matrix_before_norm = .pm_before_norm,
     zero_origin_mask       = zero_origin_mask,
     gene_names             = gene_lookup,
     conditions             = sort(conds),
@@ -7386,14 +9886,2324 @@ tmt_limma_qf_summarize <- function(files, annotation_map, data_level,
 # TKL matrices are now deferred  -" loaded on first use via ensure_global_resources()
 message(">>> SYSTEM: TKL Matrix loading deferred to first use (lazy-load).")
 
-# === ASYNC OVERLAY HELPERS ====================================================
-# Called from module servers to show/hide the full-page blocking overlay while
-# an ExtendedTask runs in a background worker. Requires shinyjs (loaded above).
+# === PCA SCATTER =============================================================
+# One PC1-vs-PC2 scatter for every PCA page (protein, uncorrected, PTM).
+#   scores_df: prcomp scores plus Sample, Group and optionally Batch columns.
+#   show_labels: draw sample names next to the points (off by default: names
+#     overlap with many samples; hovering a point always shows them).
+#   color_by / symbol_by: column that sets the colour / marker shape. The
+#     uncorrected PCA uses colour = Batch, shape = Group, so a batch effect is
+#     visible at a glance.
+OSMSS_GROUP_COLORS <- c("#e74c3c", "#3498db", "#2ecc71", "#f39c12",
+                        "#9b59b6", "#1abc9c", "#e67e22", "#34495e",
+                        "#16a085", "#c0392b", "#2980b9", "#27ae60")
+osmss_pca_scatter <- function(scores_df, show_labels = FALSE,
+                              color_by = "Group", symbol_by = NULL) {
+  has_batch <- "Batch" %in% names(scores_df)
+  scores_df$hover <- paste0(
+    "<b>Sample:</b> ", scores_df$Sample,
+    "<br><b>Group:</b> ", scores_df$Group,
+    if (has_batch) paste0("<br><b>Batch:</b> ", scores_df$Batch) else "",
+    if (color_by %in% names(scores_df) && !color_by %in% c("Group", "Batch"))
+      paste0("<br><b>", color_by, ":</b> ", scores_df[[color_by]]) else "",
+    "<br><b>PC1:</b> ", round(scores_df$PC1, 2),
+    "<br><b>PC2:</b> ", round(scores_df$PC2, 2)
+  )
+  if (!color_by %in% names(scores_df)) color_by <- "Group"
+  if (!is.null(symbol_by) && !symbol_by %in% names(scores_df)) symbol_by <- NULL
+  mode <- if (isTRUE(show_labels)) "markers+text" else "markers"
+  n_col <- length(unique(scores_df[[color_by]]))
+  marker <- list(size = 12, opacity = 0.8, line = list(width = 1, color = "#2c3e50"))
+  args <- list(scores_df, x = ~PC1, y = ~PC2, type = "scatter", mode = mode,
+               text = ~Sample, textposition = "top center",
+               hoverinfo = "text", hovertext = ~hover)
+  if (n_col <= 1) {
+    marker$color <- "#3498db"
+  } else {
+    args$color  <- stats::as.formula(paste0("~`", color_by, "`"))
+    args$colors <- OSMSS_GROUP_COLORS[seq_len(min(n_col, length(OSMSS_GROUP_COLORS)))]
+  }
+  if (!is.null(symbol_by)) {
+    args$symbol  <- stats::as.formula(paste0("~`", symbol_by, "`"))
+    args$symbols <- c("circle", "square", "diamond", "triangle-up", "x",
+                      "cross", "triangle-down", "star", "hexagon", "pentagon")
+  }
+  args$marker <- marker
+  do.call(plotly::plot_ly, args)
+}
+
+# === QC PAGE ==================================================================
+# Data and plots for Explore Data > Quality Control (server_qc.R). Works on the
+# protein matrix of the loaded label-free (DDA), DIA or TMT summary:
+#   qc_collect()  -> list(after, before, cond, label, colors, normalized, ...)
+#     after   log2 matrix the analysis uses (after OSMSS normalization)
+#     before  the same proteins and samples before OSMSS normalization, or NULL
+#             (summaries made before OSMSS 4.0 do not keep it)
+# Columns are ordered by condition. Box plots are drawn from precomputed
+# quartiles, so the browser never receives the whole matrix.
+
+qc_norm_label <- function(cache, source) {
+  if (!is.null(cache$qc_norm_label)) return(cache$qc_norm_label)
+  # OSMSS 4.0: a normalization chosen in the wizard's advanced settings
+  if (isTRUE(cache$advanced$normalization_applied) && !is.null(cache$advanced$normalization))
+    return(paste0(ADVANCED_NORM_LABELS[[cache$advanced$normalization]], " (advanced setting)"))
+  if (identical(source, "tmt")) return(cache$normalization %||% "not recorded")
+  if (identical(source, "dia"))
+    return(switch(cache$normalization %||% "",
+      median_centering         = "column median centering (log2)",
+      none_upstream_normalized = "none in OSMSS (input normalized before upload)",
+      cache$normalization %||% "not recorded"))
+  if (identical(cache$pipeline_label, "IP (SAINTexpress)")) return("none (SAINTexpress input)")
+  nm <- cache$normalization_method %||% ""
+  if (grepl("FAILED", nm)) return("none (normalization failed)")
+  switch(nm,
+    global_median                    = "global median (log2)",
+    invariant_median                 = ,
+    invariant_low_confidence         = "invariant-protein median (log2)",
+    invariant_fallback_global_median = "global median (log2; no usable invariant-protein panel)",
+    none_input_normalized            = "none in OSMSS (input normalized before upload)",
+    none                             = "none",
+    if (nzchar(nm)) nm else "not recorded")
+}
+
+# Rows and columns of `before` that match `after` (NULL when a column is missing
+# or fewer than 90% of the rows are found).
+qc_align_before <- function(before, after) {
+  if (!is.matrix(before) || !is.matrix(after) || !all(colnames(after) %in% colnames(before)))
+    return(NULL)
+  r <- intersect(rownames(after), rownames(before))
+  if (length(r) < 0.9 * nrow(after)) return(NULL)
+  before[r, colnames(after), drop = FALSE]
+}
+
+# A phospho summary (rv$dia_ptm_master_cache: DIA, TMT or MaxQuant) in the shape
+# qc_collect() reads: which = "sites" (site intensities, not adjusted for the
+# protein) or "global" (the global proteome uploaded with it).
+qc_ptm_cache <- function(pc, which = c("sites", "global")) {
+  which  <- match.arg(which)
+  is_tmt <- identical(pc$software, "pd_tmt")
+  m <- if (which == "sites") pc$ptm_abs_matrix else pc$global_matrix
+  if (!is.matrix(m)) return(NULL)
+  applied <- is_tmt || !isFALSE(if (which == "sites") pc$ptm_centering_applied else pc$global_centering_applied)
+  lbl <- if (!applied) "none in OSMSS (input normalized before upload)"
+         else paste0("column median centering (log2)",
+                     if (is_tmt && identical(as.integer(pc$design_opt %||% 1L), 2L))
+                       " followed by IRS bridge-channel alignment" else "")
+  if (identical(pc$acquisition_mode, "dda"))
+    lbl <- paste0(lbl, "; missing values were then filled by left-censored imputation as in Perseus (Missing Values shows them before filling)")
+  list(protein_matrix = m,
+       protein_matrix_before_norm = if (which == "sites") pc$ptm_abs_matrix_before_norm else pc$global_matrix_before_norm,
+       design_df = pc$design_df, qc_norm_label = lbl,
+       qc_feature = if (which == "sites") "sites" else "proteins")
+}
+
+# Quality Control as one step (OSMSS 4.0, A8): the values the QC plots show,
+# the within-condition variability and weights, and the normalization check.
+# cache: the summary of the data source (for PTM sources, the PTM summary).
+qc_compute <- function(cache, source) {
+  cc <- switch(source, ptm_sites = qc_ptm_cache(cache, "sites"), ptm_global = qc_ptm_cache(cache, "global"), cache)
+  qc <- qc_collect(cc, source)
+  if (is.null(qc)) return(list(error = "Too few samples or values for quality control."))
+  is_tmt <- identical(source, "tmt") || (startsWith(source, "ptm") && identical(cache$software, "pd_tmt"))
+  chk <- tryCatch(dia_normalization_check(
+    2^(if (isTRUE(qc$has_before)) qc$before else qc$after),
+    split(colnames(qc$after), qc$cond),
+    feature_label = qc$feature,
+    unit = if (is_tmt) "channel" else "run",
+    # the verdict thresholds were calibrated on DIA protein data only
+    verdict = identical(source, "dia") || (identical(source, "ptm_global") && !is_tmt)),
+    error = function(e) NULL)
+  list(qc = qc, variability = qc_condition_variability(qc), normalization_check = chk)
+}
+
+qc_collect <- function(cache, source) {
+  after <- cache$protein_matrix
+  if (!is.matrix(after) || ncol(after) < 2L || nrow(after) < 2L) return(NULL)
+  cols <- colnames(after)
+  if (identical(source, "tmt")) {
+    am   <- cache$annotation_map
+    i    <- match(cols, am$ColumnName)
+    cond <- as.character(am$Condition[i])
+    lab  <- as.character(am$BioReplicate[i])
+  } else {
+    dd   <- cache$design_df
+    key  <- if (!is.null(dd$sample_name)) as.character(dd$sample_name) else rownames(dd)
+    cond <- as.character(dd$condition[match(cols, key)])
+    lab  <- cols
+    # TMT phospho columns are long PD names: show the replicate names instead
+    if (startsWith(source, "ptm") && !is.null(dd$bioreplicate) && any(nchar(cols) > 30L))
+      lab <- as.character(dd$bioreplicate[match(cols, key)])
+  }
+  cond[is.na(cond) | !nzchar(cond)] <- "unassigned"
+  if (anyNA(lab) || anyDuplicated(lab) || any(!nzchar(lab))) lab <- cols
+  ord   <- order(match(cond, unique(cond)))
+  after <- after[, ord, drop = FALSE]; cond <- cond[ord]; lab <- lab[ord]
+  after[!is.finite(after)] <- NA
+  before <- qc_align_before(cache$protein_matrix_before_norm, after)
+  if (!is.null(before)) {   # compare the same rows (a few phospho rows can be added later)
+    after <- after[rownames(before), , drop = FALSE]
+    before[!is.finite(before)] <- NA
+  }
+  shift <- if (is.null(before)) NA_real_ else
+    suppressWarnings(max(abs(after - before), na.rm = TRUE))
+  conds <- unique(cond)
+  list(after = after, before = before, cond = cond, label = lab, source = source,
+       has_before = !is.null(before), normalized = isTRUE(shift > 1e-9),
+       norm_label = qc_norm_label(cache, source), feature = cache$qc_feature %||% "proteins",
+       colors = setNames(rep_len(OSMSS_GROUP_COLORS, length(conds)), conds))
+}
+
+# The same list for a plain log2 matrix and its condition groups (the upload
+# wizards' "Look at the data", before OSMSS has changed anything).
+qc_from_matrix <- function(log2_mat, cond_groups) {
+  cols <- intersect(unlist(cond_groups, use.names = FALSE), colnames(log2_mat))
+  if (length(cols) < 2L) return(NULL)
+  cond <- rep(names(cond_groups), lengths(cond_groups))[match(cols, unlist(cond_groups, use.names = FALSE))]
+  m <- log2_mat[, cols, drop = FALSE]; m[!is.finite(m)] <- NA
+  conds <- unique(cond)
+  list(after = m, before = NULL, cond = cond, label = cols, source = "upload",
+       has_before = FALSE, normalized = FALSE, norm_label = "none yet", feature = "proteins",
+       colors = setNames(rep_len(OSMSS_GROUP_COLORS, length(conds)), conds))
+}
+
+# Explanation and plots shown under the normalization question of the DIA and
+# TMT upload wizards (B3): the evidence behind the data check, before OSMSS
+# changes anything.
+qc_wizard_look_ui <- function(prefix) {
+  tagList(
+    tags$p(class = "small text-muted mb-1 mt-2",
+      "Each line is one sample, before OSMSS changes anything: how far its proteins sit from the typical ",
+      "sample (the median of all samples), from low to high intensity. If all lines lie close to 0, the ",
+      "values were most likely normalized already. Lines that are flat but shifted up or down are loading ",
+      "differences: the values were probably not normalized, and median centering removes them. Lines that ",
+      "bend differ with intensity, which local-regression normalization (as in Spectronaut) removes but median ",
+      "centering does not."),
+    plotly::plotlyOutput(paste0(prefix, "_ref"), height = "300px"),
+    tags$p(class = "small text-muted mb-1 mt-2",
+      "The same samples as boxes (middle line = median). Boxes at the same height suggest normalized values."),
+    plotly::plotlyOutput(paste0(prefix, "_box"), height = "260px"))
+}
+
+# Five-number summary per column (Tukey whiskers), for plotly boxes.
+.qc_box_stats <- function(m) {
+  t(apply(m, 2, function(v) {
+    v <- v[!is.na(v)]
+    if (length(v) < 2L) return(rep(NA_real_, 5))
+    q <- stats::quantile(v, c(.25, .5, .75), names = FALSE); w <- 1.5 * (q[3] - q[1])
+    c(max(min(v), q[1] - w), q, min(max(v), q[3] + w))
+  }))
+}
+
+.qc_box_trace <- function(p, x, m, name, color, group, legendgroup = name, showlegend = TRUE) {
+  s <- .qc_box_stats(m)
+  plotly::add_trace(p, type = "box", x = x, lowerfence = s[, 1], q1 = s[, 2], median = s[, 3],
+                    q3 = s[, 4], upperfence = s[, 5], name = name, offsetgroup = group,
+                    legendgroup = legendgroup, showlegend = showlegend,
+                    line = list(color = color), fillcolor = grDevices::adjustcolor(color, 0.35),
+                    marker = list(color = color))
+}
+
+# 1. Intensity distribution per sample, before (grey) next to after (condition colour).
+qc_plot_distributions <- function(qc) {
+  p <- plotly::plot_ly()
+  if (isTRUE(qc$normalized))
+    p <- .qc_box_trace(p, qc$label, qc$before, "Before normalization", "#95a5a6", "before")
+  for (cn in names(qc$colors)) {
+    j <- qc$cond == cn
+    p <- .qc_box_trace(p, qc$label[j], qc$after[, j, drop = FALSE],
+                       if (isTRUE(qc$normalized)) paste0(cn, " (after)") else cn,
+                       qc$colors[[cn]], "after")
+  }
+  plotly::layout(p, boxmode = "group",
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = qc$label, tickangle = -45),
+                 yaxis = list(title = "log2 intensity"),
+                 legend = list(orientation = "h", y = 1.08))
+}
+
+# 2. Each sample against the typical sample (per-protein median over samples),
+#    across the intensity range: median difference in 20 intensity bins.
+qc_plot_vs_reference <- function(qc, which = "after", n_bins = NULL) {
+  m <- if (identical(which, "before") && isTRUE(qc$has_before)) qc$before else qc$after
+  keep <- rowSums(!is.na(m)) >= max(2L, ceiling(ncol(m) / 2))
+  m <- m[keep, , drop = FALSE]
+  # up to 20 bins with at least 50 proteins each (5 bins at least)
+  if (is.null(n_bins)) n_bins <- as.integer(max(5L, min(20L, nrow(m) %/% 50L)))
+  p <- plotly::plot_ly()
+  if (nrow(m) < 5L * n_bins)
+    return(plotly::layout(p, title = paste0("Too few ", qc$feature %||% "proteins",
+                                            " quantified in at least half of the samples")))
+  ref <- apply(m, 1, stats::median, na.rm = TRUE)
+  br  <- unique(stats::quantile(ref, seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(ref, br, include.lowest = TRUE)
+  mid <- as.numeric(tapply(ref, bin, stats::median))
+  shown <- character(0)
+  for (j in seq_len(ncol(m))) {
+    d  <- m[, j] - ref
+    y  <- as.numeric(tapply(d, bin, function(v) if (sum(!is.na(v)) >= 5L) stats::median(v, na.rm = TRUE) else NA_real_))
+    cn <- qc$cond[j]
+    p <- plotly::add_trace(p, x = mid, y = y, type = "scatter", mode = "lines", name = cn,
+                           legendgroup = cn, showlegend = !cn %in% shown,
+                           line = list(color = qc$colors[[cn]], width = 1.5),
+                           text = qc$label[j], hovertemplate = paste0(
+                             "<b>%{text}</b> (", cn, ")<br>typical intensity %{x:.1f}<br>",
+                             "difference %{y:.3f} log2<extra></extra>"))
+    shown <- c(shown, cn)
+  }
+  plotly::layout(p,
+    xaxis = list(title = "Intensity of the typical sample (log2)"),
+    yaxis = list(title = "Sample minus typical sample (log2)", zeroline = TRUE),
+    shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = 0, y1 = 0,
+                       line = list(color = "#2c3e50", dash = "dot", width = 1))),
+    legend = list(orientation = "h", y = 1.08))
+}
+
+# 3a. Missing values per sample (before normalization when available: some
+#     routes fill values later, normalization itself never does).
+qc_plot_missing <- function(qc) {
+  m <- if (isTRUE(qc$has_before)) qc$before else qc$after
+  n <- colSums(is.na(m)); pct <- 100 * n / nrow(m)
+  p <- plotly::plot_ly()
+  for (cn in names(qc$colors)) {
+    j <- qc$cond == cn
+    p <- plotly::add_trace(p, type = "bar", x = qc$label[j], y = n[j], name = cn,
+                           marker = list(color = qc$colors[[cn]]),
+                           text = sprintf("%.0f%%", pct[j]), textposition = "outside",
+                           hovertemplate = paste0("<b>%{x}</b><br>%{y} of ", nrow(m), " ",
+                                                  qc$feature %||% "proteins", " missing<extra></extra>"))
+  }
+  plotly::layout(p, barmode = "group",
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = qc$label, tickangle = -45),
+                 yaxis = list(title = paste0(tools::toTitleCase(qc$feature %||% "proteins"), " not quantified")),
+                 legend = list(orientation = "h", y = 1.08))
+}
+
+# 3b. Share of missing values by protein intensity (mean of observed values).
+qc_plot_missing_by_intensity <- function(qc, n_bins = 10L) {
+  m <- if (isTRUE(qc$has_before)) qc$before else qc$after
+  mu <- rowMeans(m, na.rm = TRUE); fr <- rowMeans(is.na(m)); ok <- is.finite(mu)
+  p <- plotly::plot_ly()
+  if (sum(ok) < 3L * n_bins) return(plotly::layout(p, title = "Too few proteins"))
+  br  <- unique(stats::quantile(mu[ok], seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(mu[ok], br, include.lowest = TRUE)
+  x <- as.numeric(tapply(mu[ok], bin, stats::median)); y <- 100 * as.numeric(tapply(fr[ok], bin, mean))
+  plotly::add_trace(p, x = x, y = y, type = "scatter", mode = "lines+markers",
+                    line = list(color = "#2c3e50"), marker = list(color = "#2c3e50"),
+                    hovertemplate = "intensity %{x:.1f}<br>%{y:.1f}% missing<extra></extra>") |>
+    plotly::layout(xaxis = list(title = paste0(if (identical(qc$feature, "sites")) "Site" else "Protein",
+                                               " intensity (log2, mean of quantified values)")),
+                   yaxis = list(title = "Values missing (%)", rangemode = "tozero"),
+                   showlegend = FALSE)
+}
+
+# 4. Sample-to-sample Pearson correlation (log2, after normalization).
+qc_correlation <- function(qc) {
+  r <- suppressWarnings(stats::cor(qc$after, use = "pairwise.complete.obs"))
+  dimnames(r) <- list(qc$label, qc$label); r
+}
+qc_plot_correlation <- function(qc) {
+  r <- qc_correlation(qc); lab <- qc$label
+  zmin <- max(-1, min(r, na.rm = TRUE))
+  txt <- outer(paste0(lab, " (", qc$cond, ")"), paste0(lab, " (", qc$cond, ")"),
+               function(a, b) paste0(a, "<br>", b))
+  plotly::plot_ly(x = lab, y = lab, z = r, type = "heatmap", colorscale = "Viridis",
+                  zmin = zmin, zmax = 1, text = txt,
+                  hovertemplate = "%{text}<br>r = %{z:.3f}<extra></extra>",
+                  colorbar = list(title = "r")) |>
+    plotly::layout(xaxis = list(title = "", categoryorder = "array", categoryarray = lab, tickangle = -45),
+                   yaxis = list(title = "", categoryorder = "array", categoryarray = rev(lab)))
+}
+
+# 5. Within-condition variability (per-protein SD of log2 values) and, for the
+#    limma routes, the per-condition weight limma::arrayWeights(var.group =
+#    condition) gives on the complete proteins (>= 50 needed). A diagnostic: the
+#    OSMSS 4.0 test is unweighted by default (standard limma) and uses these
+#    weights only when the wizard's advanced setting asks for them. A condition
+#    whose weight is below half the median weight of the OTHER conditions (its
+#    variance about twice theirs or more) is flagged. arrayWeights normalizes the
+#    weights to a geometric mean of 1, so an absolute cut would mean a different
+#    variance ratio for every number of conditions.
+#    The DE model may add batch, pairing or covariate terms; this one has condition only.
+QC_NOISY_WEIGHT <- 0.5
+qc_condition_variability <- function(qc, weights = qc$source %in% c("dia", "tmt", "ptm_sites", "ptm_global")) {
+  conds <- names(qc$colors)
+  sds <- lapply(conds, function(cn) {
+    x <- qc$after[, qc$cond == cn, drop = FALSE]
+    if (ncol(x) < 2L) return(numeric(0))
+    s <- apply(x, 1, function(v) if (sum(!is.na(v)) >= 2L) stats::sd(v, na.rm = TRUE) else NA_real_)
+    s[!is.na(s)]
+  })
+  names(sds) <- conds
+  w <- NULL
+  # Bridge (Norm) channels are not in the DE model, so not in the weights either
+  rep_conds <- setdiff(conds[lengths(sds) > 0], "Norm")
+  if (isTRUE(weights) && length(rep_conds) >= 2L) {
+    # Conditions with a single sample are in the DE model, so they enter the fit
+    # here too (they shift the other weights slightly); only conditions with
+    # replicates are shown.
+    fit_conds <- setdiff(conds[conds %in% qc$cond], "Norm")
+    j  <- qc$cond %in% fit_conds
+    x  <- qc$after[, j, drop = FALSE]; g <- factor(qc$cond[j], levels = fit_conds)
+    cc <- stats::complete.cases(x)
+    if (sum(cc) >= 50L) {
+      aw <- tryCatch(limma::arrayWeights(x[cc, , drop = FALSE], stats::model.matrix(~ 0 + g), var.group = g),
+                     error = function(e) NULL)
+      if (!is.null(aw)) w <- vapply(split(as.numeric(aw), g), function(v) v[1], numeric(1))[rep_conds]
+    }
+  }
+  list(sd = sds, weights = w,
+       median_sd = vapply(sds, function(s) if (length(s)) stats::median(s) else NA_real_, numeric(1)),
+       weights_requested = isTRUE(weights),
+       noisy = if (!is.null(w) && sum(!is.na(w)) >= 2L)
+                 names(w)[vapply(seq_along(w), function(i) {
+                   o <- w[-i]; o <- o[!is.na(o)]
+                   !is.na(w[i]) && length(o) > 0 && w[i] < QC_NOISY_WEIGHT * stats::median(o) }, logical(1))]
+               else character(0))
+}
+qc_plot_variability <- function(qc, v = qc_condition_variability(qc)) {
+  conds <- names(v$sd)[lengths(v$sd) > 0]
+  p <- plotly::plot_ly()
+  if (!length(conds)) return(plotly::layout(p, title = "No condition has two or more samples"))
+  for (cn in conds) {
+    m <- matrix(v$sd[[cn]], ncol = 1, dimnames = list(NULL, cn))
+    p <- .qc_box_trace(p, cn, m, cn, qc$colors[[cn]], "sd")
+  }
+  ann <- lapply(conds, function(cn) list(
+    x = cn, y = 1.02, yref = "paper", showarrow = FALSE, font = list(size = 12),
+    text = paste0("median SD ", formatC(v$median_sd[[cn]], format = "f", digits = 3),
+                  if (!is.null(v$weights) && cn %in% names(v$weights))
+                    paste0("<br><b>weight ", formatC(v$weights[[cn]], format = "f", digits = 2), "</b>") else "")))
+  plotly::layout(p, showlegend = FALSE, annotations = ann, margin = list(t = 60),
+                 xaxis = list(title = "", categoryorder = "array", categoryarray = conds),
+                 yaxis = list(title = "SD of log2 intensity within the condition", rangemode = "tozero"))
+}
+
+# === ADVANCED SETTINGS ========================================================
+# OSMSS 4.0 (reviewer points A6 / B2). A closed "Advanced settings" panel in the
+# summarize step of every upload wizard lets a person replace four defaults:
+# normalization, imputation before a limma test, the missing-value cutoff and
+# (limma routes) the unweighted fit, by per-condition sample weights.
+# The defaults stay as benchmarked; every override is kept with the summary as
+# cache$advanced and stated in the methods text as the person's choice.
+#
+# cache$advanced = list(route, normalization = NULL | "none" | "median" |
+#   "quantile" | "loess", imputation = NULL | "knn" | "minprob",
+#   min_valid_frac = NULL | number, weights = NULL | TRUE (per-condition
+#   limma::arrayWeights in the DE fit; limma routes only), plus what advanced_apply() did:
+#   normalization_applied (TRUE/FALSE), normalization_note).
+# NULL fields mean "OSMSS default". Routes: "proda", "ip", "dia", "tmt",
+# "tmt_bridge", "dia_ptm", "tmt_ptm".
+
+ADVANCED_NORM_LABELS <- c(
+  none     = "None (values as summarized, without OSMSS normalization; any normalization done by the search program stays)",
+  median   = "Median centering",
+  quantile = "Quantile normalization",
+  loess    = "Cyclic loess normalization")
+
+ADVANCED_NORM_METHODS <- c(
+  none     = "no normalization by OSMSS (values as summarized, without the OSMSS normalization step; any normalization applied by the search program was kept)",
+  median   = "median centering (each sample shifted so that its median equals the median of all samples)",
+  quantile = "quantile normalization (limma::normalizeQuantiles)",
+  loess    = "cyclic loess normalization (limma::normalizeCyclicLoess, method \"fast\")")
+
+# OSMSS's "minprob" (internal key, kept for saved analyses) is Perseus's
+# down-shifted normal fill, not imputeLCMD::impute.MinProb.
+PERS_IMPUTE_TEXT <- "left-censored imputation as in Perseus (\u201cReplace missing values from normal distribution\u201d)"
+
+ADVANCED_IMPUTE_LABELS <- c(
+  knn     = "k-nearest neighbours (k = 10; at most one missing value per condition)",
+  minprob = "Left-censored, as in Perseus (random draws from a down-shifted normal distribution)")
+
+# What each route does by default, for the panel and the methods text.
+advanced_route_defaults <- function(route) {
+  switch(route,
+    proda   = list(cutoff = "no cutoff, since proDA keeps every protein with a value in either compared condition",
+                   impute = "none: proDA models missing values itself"),
+    dia     = list(cutoff = "a value in at least 50% of the samples of both compared conditions",
+                   impute = "none: limma fits the observed values"),
+    tmt     = list(cutoff = "a value in at least 50% of the channels of at least one condition",
+                   impute = "none: limma fits the observed values"),
+    tmt_bridge = list(cutoff = "a value in at least 50% of the channels of at least one condition",
+                   impute = "none: bridge (IRS) designs are never imputed"),
+    dia_ptm = list(cutoff = "a value in at least 50% of the samples (and at least 2) of at least one compared condition",
+                   impute = "none: limma fits the observed values"),
+    tmt_ptm = list(cutoff = "a value in at least 2 channels of both compared conditions",
+                   impute = "none: limma fits the observed values"),
+    tmt_ptm_bridge = list(cutoff = "a value in at least 2 channels of both compared conditions",
+                   impute = "none: bridge (IRS) designs are never imputed"),
+    list(cutoff = "", impute = ""))
+}
+
+advanced_route_options <- function(route) {
+  list(
+    normalization = !route %in% c("ip", "tmt_bridge", "tmt_ptm_bridge", "none"),
+    imputation    = switch(route, dia = c("knn", "minprob"), tmt = c("knn", "minprob"),
+                           dia_ptm = c("knn", "minprob"), tmt_ptm = "minprob", character(0)),
+    cutoff        = !route %in% c("ip", "none"),
+    # per-condition sample weights: the limma routes (not proDA, not pulldowns)
+    weights       = route %in% c("dia", "tmt", "tmt_bridge", "dia_ptm", "tmt_ptm", "tmt_ptm_bridge"))
+}
+
+ADVANCED_WEIGHTS_LABEL <- "Per condition (limma arrayWeights): a noisier condition counts less in the shared variance"
+
+# Store (strings from the panel) -> cache$advanced, or NULL when all default.
+advanced_from_store <- function(store, route) {
+  if (is.null(route) || route %in% c("ip", "none")) return(NULL)
+  opt <- advanced_route_options(route)
+  .val <- function(k) { v <- store[[k]]; if (is.null(v) || identical(v, "default") || !nzchar(v)) NULL else v }
+  norm <- .val("normalization"); if (!isTRUE(opt$normalization) || !isTRUE(norm %in% names(ADVANCED_NORM_LABELS))) norm <- NULL
+  imp  <- .val("imputation");    if (!isTRUE(imp %in% opt$imputation)) imp <- NULL
+  cut  <- suppressWarnings(as.numeric(.val("cutoff") %||% NA))
+  cut  <- if (isTRUE(opt$cutoff) && !is.na(cut) && cut > 0 && cut <= 1) cut else NULL
+  # Choosing the default share explicitly is not a change.
+  if (!is.null(cut) && isTRUE(abs(cut - 0.5) < 1e-9) &&
+      route %in% c("dia", "tmt", "tmt_bridge", "dia_ptm")) cut <- NULL
+  wts  <- if (isTRUE(opt$weights) && identical(.val("weights"), "condition")) TRUE else NULL
+  if (is.null(norm) && is.null(imp) && is.null(cut) && is.null(wts)) return(NULL)
+  list(route = route, normalization = norm, imputation = imp, min_valid_frac = cut, weights = wts)
+}
+
+# Normalize a log2 matrix (proteins/sites x samples). Missing values stay missing.
+advanced_normalize_matrix <- function(mat, method) {
+  if (is.null(mat) || !nrow(mat)) return(mat)
+  out <- switch(method,
+    none     = mat,
+    median   = {
+      .med <- apply(mat, 2, median, na.rm = TRUE)
+      sweep(mat, 2, .med - median(.med, na.rm = TRUE), "-")
+    },
+    quantile = limma::normalizeQuantiles(mat),
+    loess    = limma::normalizeCyclicLoess(mat, method = "fast"),
+    stop("Unknown normalization: ", method))
+  dimnames(out) <- dimnames(mat)
+  out
+}
+
+# Fill missing values of `mat` with left-censored draws (Perseus-style MinProb:
+# per sample, normal with mean = mean - 1.8 SD and SD = 0.3 SD of that sample's
+# observed values in `ref`, default the matrix itself). `cols` limits the fill.
+advanced_minprob_fill <- function(mat, ref = mat, cols = seq_len(ncol(mat)), seed = 42L) {
+  n_before <- sum(is.na(mat[, cols, drop = FALSE]))
+  if (n_before == 0L) return(list(mat = mat, n_filled = 0L))
+  # fixed seed for reproducible fills, without changing the session's random state
+  .old_seed <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+  on.exit(if (is.null(.old_seed)) suppressWarnings(rm(".Random.seed", envir = globalenv()))
+          else assign(".Random.seed", .old_seed, envir = globalenv()), add = TRUE)
+  set.seed(seed)
+  for (j in cols) {
+    na_idx <- which(is.na(mat[, j]))
+    if (!length(na_idx)) next
+    .cn <- colnames(mat)[j]
+    obs <- if (!is.null(.cn) && .cn %in% colnames(ref)) ref[, .cn] else mat[, j]
+    obs <- obs[!is.na(obs)]
+    if (length(obs) < 2L) next
+    .sd <- sd(obs)
+    mat[na_idx, j] <- rnorm(length(na_idx), mean = mean(obs) - 1.8 * .sd, sd = 0.3 * .sd)
+  }
+  list(mat = mat, n_filled = n_before - sum(is.na(mat[, cols, drop = FALSE])))
+}
+
+# Apply the normalization choice to a fresh summary, from the copy it keeps of
+# the values before OSMSS normalization; record the choices as cache$advanced.
+advanced_apply <- function(cache, adv, logger = message) {
+  if (is.null(cache)) return(cache)
+  cache$advanced <- adv
+  if (is.null(adv) || is.null(adv$normalization)) return(cache)
+  meth <- adv$normalization
+  .not <- function(why) {
+    cache$advanced$normalization_applied <- FALSE
+    cache$advanced$normalization_note    <- why
+    logger(paste0("[Advanced] Normalization choice not applied: ", why))
+    cache
+  }
+  if (!is.null(cache$ptm_abs_matrix)) {
+    # --- PTM summaries: sites, global proteins, then sites adjusted to protein
+    if (identical(cache$acquisition_mode, "dda"))
+      return(.not("MaxQuant DDA phospho data are imputed during summarizing"))
+    if (identical(as.integer(cache$design_opt %||% 0L), 2L))
+      return(.not("bridge-channel (IRS) designs keep the OSMSS normalization"))
+    # Check every copy first, so nothing is changed when one is missing
+    .covers <- function(b, m) !is.null(b) && !is.null(m) && all(rownames(m) %in% rownames(b)) &&
+                              all(colnames(m) %in% colnames(b))
+    .with_gl <- ptm_has_global(cache) && !is.null(cache$global_matrix)
+    if (!.covers(cache$ptm_abs_matrix_before_norm, cache$ptm_abs_matrix) ||
+        (.with_gl && !.covers(cache$global_matrix_before_norm, cache$global_matrix)))
+      return(.not("this summary keeps no complete copy of the values before normalization"))
+    abs_b <- cache$ptm_abs_matrix_before_norm
+    abs_b <- abs_b[rownames(cache$ptm_abs_matrix), colnames(cache$ptm_abs_matrix), drop = FALSE]
+    abs_b[is.na(cache$ptm_abs_matrix)] <- NA
+    abs_n <- advanced_normalize_matrix(abs_b, meth)
+    cache$ptm_abs_matrix <- abs_n
+    cache$advanced$ptm_only <- !.with_gl
+    if (.with_gl) {
+      gl_b <- cache$global_matrix_before_norm
+      gl_b <- gl_b[rownames(cache$global_matrix), colnames(cache$global_matrix), drop = FALSE]
+      gl_b[is.na(cache$global_matrix)] <- NA
+      gl_n <- advanced_normalize_matrix(gl_b, meth)
+      cache$global_matrix <- gl_n
+      if (!is.null(cache$ptm_adj_matrix)) {
+        cache$ptm_adj_matrix <- advanced_ptm_adjust(abs_n, gl_n, cache$ptm_adj_matrix,
+                                                    cache$adj_to_abs_map, cache$software,
+                                                    center = !identical(meth, "none"))
+      }
+    }
+  } else {
+    # --- protein summaries (label-free proDA, DIA, TMT)
+    if (identical(as.integer(cache$design_option %||% 0L), 2L))
+      return(.not("bridge-channel (IRS) designs keep the OSMSS normalization"))
+    pm <- cache$protein_matrix
+    pb <- cache$protein_matrix_before_norm
+    if (is.null(pm) || is.null(pb) || !all(rownames(pm) %in% rownames(pb)) ||
+        !all(colnames(pm) %in% colnames(pb)))
+      return(.not("this summary keeps no copy of the values before normalization"))
+    pb <- pb[rownames(pm), colnames(pm), drop = FALSE]
+    pb[is.na(pm)] <- NA   # same missing values as the summary
+    pn <- advanced_normalize_matrix(pb, meth)
+    cache$protein_matrix <- pn
+    pld <- cache$processed$ProteinLevelData
+    if (!is.null(pld) && all(c("Protein", "RUN", "LogIntensities") %in% names(pld))) {
+      .i <- match(as.character(pld$Protein), rownames(pn))
+      .j <- match(as.character(pld$RUN), colnames(pn))
+      .ok <- !is.na(.i) & !is.na(.j)
+      pld$LogIntensities[.ok] <- pn[cbind(.i[.ok], .j[.ok])]
+      cache$processed$ProteinLevelData <- pld
+    }
+  }
+  cache$advanced$normalization_applied <- TRUE
+  logger(paste0("[Advanced] Normalization replaced by the person's choice: ", ADVANCED_NORM_LABELS[[meth]], "."))
+  cache
+}
+
+# Sites adjusted to their protein, rebuilt from normalized site and protein
+# matrices the way the summarizers build them (site minus parent protein, then
+# each sample's median removed unless no normalization was asked for).
+advanced_ptm_adjust <- function(abs_m, gl_m, adj_old, adj_to_abs_map, software, center = TRUE) {
+  keys   <- rownames(adj_old)
+  abs_k  <- unname(adj_to_abs_map[keys]); abs_k[is.na(abs_k)] <- keys[is.na(abs_k)]
+  parent <- ptm_parent_acc_of(sub("_SharedInference$", "", keys), software)
+  if (identical(as.character(software %||% ""), "maxquant")) parent <- ptm_parent_acc_of(keys, software)
+  cols   <- colnames(adj_old)
+  out    <- matrix(NA_real_, length(keys), length(cols), dimnames = list(keys, cols))
+  ok     <- abs_k %in% rownames(abs_m) & parent %in% rownames(gl_m)
+  if (any(ok))
+    out[ok, ] <- abs_m[abs_k[ok], cols, drop = FALSE] - gl_m[parent[ok], cols, drop = FALSE]
+  if (isTRUE(center)) {
+    .med <- apply(out, 2, median, na.rm = TRUE)
+    .d   <- median(.med, na.rm = TRUE) - .med
+    for (j in seq_along(cols)) if (!is.na(.d[j])) out[, j] <- out[, j] + .d[j]
+  }
+  out
+}
+
+# Methods-text sentence for the choices a test actually used.
+advanced_methods_sentence <- function(adv, n_imputed = NULL, n_cutoff_removed = NULL) {
+  if (is.null(adv)) return("")
+  defs  <- advanced_route_defaults(adv$route %||% "")
+  parts <- character(0)
+  if (!is.null(adv$normalization)) {
+    parts <- c(parts, if (isFALSE(adv$normalization_applied))
+      paste0("the normalization choice (", ADVANCED_NORM_METHODS[[adv$normalization]],
+             ") could not be applied because ", adv$normalization_note %||% "of the design",
+             ", so the OSMSS normalization was kept")
+    else paste0("in place of the normalization described above, the values were normalized by ",
+                ADVANCED_NORM_METHODS[[adv$normalization]],
+                ", applied to the values as they were before the OSMSS normalization",
+                if (isTRUE(adv$ptm_only)) " (phosphosites)"
+                else if (!is.null(adv$route) && adv$route %in% c("dia_ptm", "tmt_ptm"))
+                  " (sites and proteins separately; sites adjusted to their protein were recomputed)" else ""))
+  }
+  if (!is.null(adv$min_valid_frac))
+    parts <- c(parts, paste0("a protein (or site) was tested when it had a value in at least ",
+                             round(100 * adv$min_valid_frac), "% of the samples of ",
+                             if (isTRUE(adv$route %in% c("dia", "proda", "tmt_ptm", "tmt_ptm_bridge")))
+                               "both compared conditions" else "at least one condition",
+                             if (isTRUE(adv$route %in% c("dia_ptm", "tmt_ptm", "tmt_ptm_bridge"))) " (and at least 2)" else "",
+                             " (OSMSS default: ", defs$cutoff, ")",
+                             if (!is.null(n_cutoff_removed) && n_cutoff_removed > 0)
+                               paste0("; ", n_cutoff_removed, " were left out by this cutoff") else ""))
+  if (!is.null(adv$imputation))
+    parts <- c(parts, paste0("missing values that passed the cutoff were imputed by ",
+                             if (identical(adv$imputation, "knn"))
+                               "k-nearest neighbours (impute::impute.knn, k = 10, with the eligibility rule described above)"
+                             else paste0(PERS_IMPUTE_TEXT, " (per sample, random draws from a normal distribution 1.8 standard deviations below the sample mean, width 0.3 standard deviations; random seed 42)"),
+                             if (!is.null(n_imputed)) paste0(" (", n_imputed, " values)") else "",
+                             " instead of fitting the observed values only",
+                             if (identical(adv$imputation, "minprob"))
+                               paste0(", which assumes that values are missing because they are low; a protein with ",
+                                      "no value in a whole condition was then tested against imputed values only, ",
+                                      "drawn close together, so its significance may be overstated") else ""))
+  if (isTRUE(adv$weights))
+    parts <- c(parts, paste0("per-condition sample weights (limma::arrayWeights, var.group = condition, ",
+                             "estimated on the features with a value in every sample) were requested in place ",
+                             "of the unweighted standard fit; the description of the model states where they ",
+                             "could be applied"))
+  if (!length(parts)) return("")
+  paste0(" Advanced settings chosen in the upload wizard replaced OSMSS defaults ",
+         "(these choices are not part of the benchmarked defaults): ",
+         paste(parts, collapse = "; "), ".")
+}
+
+# Panel store (strings) rebuilt from a summary's cache$advanced, so a wizard
+# opened on a loaded or earlier summary shows, and keeps, its settings.
+advanced_store_from <- function(adv) {
+  if (is.null(adv)) return(list())
+  Filter(Negate(is.null), list(normalization = adv$normalization, imputation = adv$imputation,
+                               cutoff = if (!is.null(adv$min_valid_frac)) as.character(adv$min_valid_frac),
+                               weights = if (isTRUE(adv$weights)) "condition"))
+}
+
+# TRUE when a summary was made with these advanced settings (the panel may have
+# been changed after summarizing).
+advanced_same <- function(cache_adv, adv) {
+  .k <- c("normalization", "imputation", "min_valid_frac", "weights")
+  identical(lapply(.k, function(k) cache_adv[[k]]), lapply(.k, function(k) adv[[k]]))
+}
+
+# Wizard panel. The controls are plain HTML selects that send an event per
+# change; the server keeps the values and redraws the panel from them when the
+# step is shown again (same reason as covariate_step_ui).
+advanced_settings_ui <- function(prefix) {
+  tagList(
+    uiOutput(paste0(prefix, "_adv_panel")),
+    tags$script(HTML(sprintf(
+      "setTimeout(function(){ if (window.Shiny && Shiny.setInputValue) Shiny.setInputValue('%s_adv_shown', Date.now()); }, 50);",
+      prefix))))
+}
+
+# route_fn: reactive giving the route name (see top of this block).
+# Returns list(get = function() cache$advanced value or NULL, set = function(store)).
+advanced_settings_server <- function(input, output, prefix, route_fn) {
+  p     <- function(x) paste0(prefix, x)
+  store <- reactiveVal(list())
+  observeEvent(input[[p("_adv")]], {
+    ev <- input[[p("_adv")]]
+    if (is.null(ev$k)) return()
+    s <- store(); s[[ev$k]] <- ev$v; store(s)
+  })
+  output[[p("_adv_panel")]] <- renderUI({
+    input[[p("_adv_shown")]]
+    route <- route_fn() %||% "none"
+    s     <- isolate(store())
+    opt   <- advanced_route_options(route)
+    defs  <- advanced_route_defaults(route)
+    if (route %in% c("ip", "none"))
+      return(tags$p(class = "small text-muted mt-3 mb-0",
+                    "Advanced settings: not available for this route (pulldown experiments, the invariant-protein route and MaxQuant DDA phospho data use their own normalization and scoring)."))
+    .sel <- function(key, choices, label, help = NULL) {
+      cur <- s[[key]] %||% "default"
+      if (!cur %in% choices) cur <- "default"
+      tags$div(class = "mb-2",
+        tags$label(class = "form-label small fw-semibold mb-1", label),
+        tags$select(class = "form-select form-select-sm", `data-k` = key,
+          onchange = sprintf("Shiny.setInputValue('%s', {k: this.dataset.k, v: this.value}, {priority: 'event'})", p("_adv")),
+          lapply(seq_along(choices), function(i)
+            tags$option(value = choices[[i]], selected = if (identical(choices[[i]], cur)) NA else NULL,
+                        names(choices)[i]))),
+        if (!is.null(help)) tags$div(class = "form-text small", help))
+    }
+    changed <- !is.null(advanced_from_store(s, route))
+    tags$details(class = "mt-3 border rounded p-2", open = if (changed) NA else NULL,
+      tags$summary(class = "fw-semibold", "Advanced settings (optional)",
+                   if (changed) tags$span(class = "badge bg-warning text-dark ms-2", "changed")),
+      tags$p(class = "small text-muted mt-2 mb-2",
+        "The defaults are OSMSS's recommended settings; change them only with a reason. ",
+        "Every change is written into the methods text. Settings are used when you click Summarize."),
+      if (isTRUE(opt$normalization))
+        .sel("normalization", c("OSMSS default" = "default", setNames(names(ADVANCED_NORM_LABELS), ADVANCED_NORM_LABELS)),
+             "Normalization",
+             "Applied to the values before OSMSS normalization. Quantile and loess also change the spread of each sample.")
+      else if (route %in% c("tmt_bridge", "tmt_ptm_bridge"))
+        tags$p(class = "small mb-2", "Normalization: bridge-channel (IRS) designs keep the OSMSS normalization."),
+      if (length(opt$imputation))
+        .sel("imputation", c(setNames("default", paste0("None (default: ", sub("^none: ", "", defs$impute), ")")),
+                             setNames(opt$imputation, ADVANCED_IMPUTE_LABELS[opt$imputation])),
+             "Missing values before the test",
+             paste0("Imputation invents values; tests on imputed data can look more certain than they are. ",
+                    "Left-censored filling assumes a missing value is a low one: a condition with no values at all ",
+                    "is filled with low, nearly equal values, which can make a protein look more significant than ",
+                    "the data support. Read such proteins as present/absent instead."))
+      else if (nzchar(defs$impute))
+        tags$p(class = "small mb-2", paste0("Missing values: ", sub("^none: ", "", defs$impute), ".")),
+      if (isTRUE(opt$cutoff))
+        .sel("cutoff", c(setNames("default", paste0("Default: ", defs$cutoff)),
+                         setNames(as.character(seq(0.3, 1, by = 0.1)), paste0(seq(30, 100, by = 10), "%"))),
+             if (identical(route, "proda")) "Minimum share of samples with a value, in each compared condition"
+             else if (route %in% c("dia", "tmt_ptm")) "Minimum share of samples with a value, in both compared conditions"
+             else "Minimum share of samples with a value, in at least one condition",
+             "A protein with fewer values is not tested."),
+      if (isTRUE(opt$weights))
+        .sel("weights", c("None (default: standard limma, every sample counts equally)" = "default",
+                          setNames("condition", ADVANCED_WEIGHTS_LABEL)),
+             "Sample weights in the test",
+             paste0("Use this only when one condition is clearly noisier than the others ",
+                    "(Explore Data > Quality Control shows the spread of each condition). ",
+                    "Weights make the test more sensitive for the cleaner conditions, ",
+                    "which also picks up more small shifts.")))
+  })
+  list(get = function() advanced_from_store(store(), route_fn() %||% "none"),
+       set = function(x) store(x %||% list()))
+}
+
+# === COVARIATES ===============================================================
+# Known properties of each sample (sex, age, disease stage, ...) entered in an
+# optional step of the upload wizards and added to the DE model as additive
+# terms (no interactions), so the comparison between conditions is adjusted for
+# them. Batch and pairing keep their own steps. A covariate set is a list of
+#   list(name = "Sex", type = "categorical" | "numeric",
+#        values = c(sample_name = "F", ...))
+# Numeric covariates are centred; categorical ones use treatment contrasts.
+
+covariate_col_name <- function(x) make.names(paste0("cov_", gsub("[^A-Za-z0-9]+", "_", x)))
+
+# Model columns (no intercept) for the given samples, or NULL.
+covariate_model_columns <- function(covs, samples) {
+  if (!length(covs)) return(NULL)
+  df <- data.frame(row.names = samples)
+  # unique names even when two covariate names clean to the same text
+  nms <- make.unique(vapply(covs, function(cv) covariate_col_name(cv$name), ""), sep = "_")
+  for (i in seq_along(covs)) {
+    cv <- covs[[i]]
+    v  <- trimws(as.character(cv$values[samples]))
+    nm <- nms[[i]]
+    if (identical(cv$type, "numeric")) {
+      x <- suppressWarnings(as.numeric(v)); df[[nm]] <- x - mean(x, na.rm = TRUE)
+    } else df[[nm]] <- factor(v)
+  }
+  mm <- stats::model.matrix(~ ., data = df)
+  mm <- mm[, colnames(mm) != "(Intercept)", drop = FALSE]
+  # Category values become part of the column name ("cov_Stage" + "late stage"):
+  # make them valid R names, or limma contrasts and proDA formulas fail
+  colnames(mm) <- make.names(colnames(mm), unique = TRUE)
+  mm
+}
+
+# Checks before a covariate set is used. cond: condition per sample (same
+# order as samples); other_cols: model columns already in the design (batch).
+# Returns list(ok, errors, warnings, df_residual).
+covariate_check <- function(covs, samples, cond, other_cols = NULL) {
+  errs <- warns <- character(0)
+  if (!length(covs)) return(list(ok = TRUE, errors = errs, warnings = warns, df_residual = NA_integer_))
+  for (cv in covs) {
+    v <- trimws(as.character(cv$values[samples])); v[is.na(v)] <- ""
+    miss <- samples[!nzchar(v)]
+    if (length(miss)) {
+      errs <- c(errs, paste0(cv$name, ": no value for ", paste(utils::head(miss, 3), collapse = ", "),
+                             if (length(miss) > 3) paste0(" and ", length(miss) - 3, " more") else "", "."))
+      next
+    }
+    if (identical(cv$type, "numeric")) {
+      x <- suppressWarnings(as.numeric(v))
+      if (anyNA(x)) errs <- c(errs, paste0(cv$name, ": not a number for ",
+                                           paste(utils::head(samples[is.na(x)], 3), collapse = ", "), "."))
+      else if (length(unique(x)) < 2L) errs <- c(errs, paste0(cv$name, ": every sample has the same value, so it cannot explain anything."))
+    } else if (length(unique(v)) < 2L) {
+      errs <- c(errs, paste0(cv$name, ": every sample has the same value, so it cannot explain anything."))
+    }
+  }
+  if (length(errs)) return(list(ok = FALSE, errors = errs, warnings = warns, df_residual = NA_integer_))
+  base <- stats::model.matrix(~ 0 + factor(cond))
+  full <- cbind(base, other_cols, covariate_model_columns(covs, samples))
+  rk   <- qr(full)$rank
+  if (rk < ncol(full))
+    errs <- c(errs, paste0("A covariate is fully determined by the conditions",
+                           if (!is.null(other_cols)) ", the batches" else "",
+                           " or another covariate (for example, all Treated samples are female), so its effect ",
+                           "cannot be told apart from the difference you want to test. Remove it or check the values."))
+  dfr <- length(samples) - rk
+  if (!length(errs)) {
+    if (dfr < 2L) errs <- c(errs, paste0("With these covariates only ", dfr, " degree(s) of freedom are left ",
+                                         "for estimating variability: remove a covariate or add samples."))
+    else if (dfr < 4L) warns <- c(warns, paste0("Only ", dfr, " degrees of freedom are left for estimating ",
+                                                "variability, so the test will have little power. Keep only covariates you expect to matter."))
+  }
+  list(ok = !length(errs), errors = errs, warnings = warns, df_residual = dfr)
+}
+
+# Append covariate columns to a limma design for `samples`. Returns
+# list(design, used = summaries for the methods text, dropped = reason or NULL).
+# A rank-deficient result drops every covariate and says why.
+covariate_add_to_design <- function(design_mat, covs, samples, logger = message) {
+  if (!length(covs)) return(list(design = design_mat, used = NULL, dropped = NULL))
+  ok <- vapply(covs, function(cv) all(samples %in% names(cv$values)), logical(1))
+  if (!all(ok)) {
+    msg <- "covariate values are missing for some samples in this comparison"
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  .one <- vapply(covs, function(cv) {
+    v <- cv$values[samples]
+    if (identical(cv$type, "numeric")) length(unique(suppressWarnings(as.numeric(v)))) < 2L
+    else length(unique(trimws(as.character(v)))) < 2L
+  }, logical(1))
+  if (any(.one)) {
+    msg <- paste0(paste(vapply(covs[.one], `[[`, "", "name"), collapse = ", "),
+                  " has only one value among the samples of this comparison")
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  cm <- tryCatch(covariate_model_columns(covs, samples), error = function(e) NULL)
+  if (is.null(cm) || anyNA(cm)) {
+    msg <- "covariate values could not be read for every sample"
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  d2 <- cbind(design_mat, cm)
+  if (qr(d2)$rank < ncol(d2) || nrow(d2) - ncol(d2) < 2L) {
+    msg <- if (nrow(d2) - ncol(d2) < 2L && qr(d2)$rank == ncol(d2))
+      "too few samples remain to estimate variability with the covariates added"
+    else paste0("for the samples fitted, a covariate is fully determined by the other terms of the model ",
+                "(the conditions, or the batches or paired subjects when those are in the model; a property ",
+                "that is the same for both samples of a pair is already accounted for by the pairing)")
+    logger(paste0("[Covariates] Not used: ", msg)); return(list(design = design_mat, used = NULL, dropped = msg))
+  }
+  logger(paste0("[Covariates] Added to the model: ", paste(colnames(cm), collapse = ", ")))
+  list(design = d2, used = covariate_summary(covs, samples), dropped = NULL)
+}
+
+# Short description per covariate, for provenance and the methods text.
+covariate_summary <- function(covs, samples) {
+  lapply(covs, function(cv) {
+    v <- trimws(as.character(cv$values[samples]))
+    if (identical(cv$type, "numeric")) {
+      x <- as.numeric(v)
+      list(name = cv$name, type = "numeric", range = range(x))
+    } else list(name = cv$name, type = "categorical", levels = sort(unique(v)))
+  })
+}
+
+# "The model also included ..." sentence, or "" when no covariate was used.
+covariate_methods_sentence <- function(used, dropped = NULL, engine = "limma") {
+  if (!length(used))
+    return(if (!is.null(dropped)) paste0(" Covariates entered in the upload wizard were not used in this ",
+                                         "comparison: ", dropped, ".") else "")
+  parts <- vapply(used, function(u) {
+    if (identical(u$type, "numeric"))
+      paste0(u$name, " (numeric, centred; ", signif(u$range[1], 3), "\u2013", signif(u$range[2], 3), ")")
+    else paste0(u$name, " (categorical: ", paste(u$levels, collapse = ", "), ")")
+  }, character(1))
+  paste0(" The ", engine, " model also included the covariate", if (length(parts) > 1) "s" else "", " ",
+         paste(parts, collapse = " and "), if (length(parts) > 1) " as additive terms" else " as an additive term",
+         ", as entered in the upload wizard, so the differences between conditions were estimated ",
+         "adjusting for ", if (length(parts) > 1) "them" else "it", ".",
+         if (!is.null(dropped)) paste0(" They were not used in one model: ", dropped, ".") else "")
+}
+
+# Numeric matrix of covariate columns for limma::removeBatchEffect (corrected
+# PCA), or NULL.
+covariate_display_matrix <- function(covs, samples) {
+  if (!length(covs) || !all(vapply(covs, function(cv) all(samples %in% names(cv$values)), TRUE))) return(NULL)
+  tryCatch(covariate_model_columns(covs, samples), error = function(e) NULL)
+}
+
+# Covariates entered per original sample name (design_df$sample) re-keyed to a
+# summary's own column names (design_df$sample_name), as label-free summaries
+# rename samples "<Group>_Rep<i>". Keeps the keys when there is no mapping.
+covariates_for_cache <- function(covs, design_df) {
+  if (!length(covs)) return(NULL)
+  if (is.null(design_df) || !all(c("sample", "sample_name") %in% names(design_df))) return(covs)
+  covariates_rekey(covs, setNames(as.character(design_df$sample), as.character(design_df$sample_name)))
+}
+
+# Re-key a covariate set to other sample names. map: names = new keys,
+# values = the keys the covariates were entered with.
+covariates_rekey <- function(covs, map) {
+  if (!length(covs)) return(covs)
+  lapply(covs, function(cv) { v <- cv$values[unname(map)]; names(v) <- names(map)
+    cv$values <- v[!is.na(v)]; cv })
+}
+
+# Display-only correction for PCA (and heatmaps): removes batch and covariate
+# effects in one fit while keeping the condition differences (design =
+# condition). mat_ps: samples x features, complete. Returns list(mat,
+# batch_removed, covariates_removed, note).
+pca_display_correct <- function(mat_ps, groups, batch = NULL, covs = NULL, logger = message) {
+  samples <- rownames(mat_ps)
+  use_batch <- !is.null(batch) && !anyNA(batch) && length(unique(batch)) >= 2L
+  covm <- covariate_display_matrix(covs, samples)
+  if (!is.null(covm) && anyNA(covm)) covm <- NULL
+  out <- list(mat = mat_ps, batch_removed = FALSE, covariates_removed = FALSE, note = NULL)
+  if (!use_batch && is.null(covm)) return(out)
+  # one condition only (e.g. unmapped samples): intercept-only design
+  design <- if (length(unique(groups)) >= 2L) stats::model.matrix(~ factor(groups))
+            else matrix(1, length(groups), 1, dimnames = list(NULL, "(Intercept)"))
+  bm <- if (use_batch) stats::model.matrix(~ factor(batch))[, -1, drop = FALSE] else NULL
+  if (!is.null(covm) && qr(cbind(design, bm, covm))$rank < ncol(cbind(design, bm, covm))) {
+    out$note <- "covariates not removed from the PCA: confounded with the conditions or batches for these samples"
+    logger(paste0("PCA: ", out$note)); covm <- NULL
+    if (!use_batch) return(out)
+  }
+  res <- tryCatch(t(limma::removeBatchEffect(t(mat_ps), batch = if (use_batch) factor(batch) else NULL,
+                                             covariates = covm, design = design)),
+                  error = function(e) { logger(paste0("PCA: correction failed: ", conditionMessage(e))); NULL })
+  if (is.null(res)) return(out)
+  out$mat <- res; out$batch_removed <- use_batch; out$covariates_removed <- !is.null(covm)
+  out
+}
+
+# Methods sentence for the display correction of a PCA, or "".
+pca_correction_sentence <- function(batch_removed, covariates_removed = NULL) {
+  cv <- covariates_removed[nzchar(covariates_removed %||% character(0))]
+  what <- c(if (isTRUE(batch_removed)) "batch effects",
+            if (length(cv)) paste0("the effect of the covariate", if (length(cv) > 1) "s " else " ",
+                                   paste(cv, collapse = " and ")))
+  if (!length(what)) return("")
+  paste0("Before PCA, ", paste(what, collapse = " and "), " ", if (length(what) > 1 || isTRUE(batch_removed)) "were" else "was",
+         " removed for display with limma::removeBatchEffect, with condition membership kept in the design; ",
+         "the uncorrected PCA is shown in a separate tab. This affects the plot only, not the statistical tests.")
+}
+
+# Add one column per covariate (named after it) to PCA scores, for colouring.
+# keys: covariate key of each scores row.
+pca_add_covariate_cols <- function(scores_df, covs, keys = scores_df$Sample) {
+  for (cv in covs %||% list()) {
+    nm <- cv$name; if (nm %in% names(scores_df)) nm <- paste0(nm, " (covariate)")
+    v <- unname(cv$values[keys])
+    scores_df[[nm]] <- if (identical(cv$type, "numeric")) suppressWarnings(as.numeric(v)) else v
+  }
+  scores_df
+}
+
+# ---- PCA as one step per data type (OSMSS 4.0, A8) ---------------------------
+# Moved unchanged from the PCA page (server_pca.R), so the Script tab can give
+# the R code. Each returns the PCA (prcomp), the scores table, the matrix it ran
+# on (samples x proteins), the replicate groups, the uncorrected PCA when batch
+# or covariates were removed for display, and the numbers the methods text uses.
+
+# PCA before display correction, kept when batch or covariates were removed
+# (the "Uncorrected PCA" tab). mat_ps: samples x features, before correction.
+pca_uncorrected <- function(mat_ps, groups, batch, covs, cc, labels = rownames(mat_ps)) {
+  if (!isTRUE(cc$batch_removed) && !isTRUE(cc$covariates_removed)) return(NULL)
+  pr <- prcomp(mat_ps, center = TRUE, scale. = FALSE)
+  sc <- as.data.frame(pr$x)
+  sc$Sample <- labels; sc$Group <- groups
+  if (isTRUE(cc$batch_removed)) sc$Batch <- batch
+  sc <- pca_add_covariate_cols(sc, covs, rownames(mat_ps))
+  list(result = pr, scores = sc)
+}
+
+# Schwaemmle-Jensen fuzzifier estimate (Bioinformatics 26(22), 2841-2848, 2010)
+# for a matrix of N rows and D columns; depends only on the matrix's shape and
+# equals Mfuzz::mestimate().
+sj_fuzzifier <- function(mat) {
+  if (is.null(mat)) return(NA_real_)
+  N <- nrow(mat); D <- ncol(mat)
+  if (is.null(N) || is.null(D) || N < 2L || D < 2L) return(NA_real_)
+  1 + (1418/N + 22.05) * D^(-2) +
+      (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
+}
+# Accession, site and modification of a site ID like P12345_S55_Phospho
+# (the Trend Clusters version; the Single PTM page has its own).
+ptm_parse_id_trends <- function(ptm_id) {
+  s <- as.character(ptm_id)
+  m <- regmatches(s, regexpr("_[A-Za-z][0-9]+_[^_]+$", s))
+  if (length(m) == 1L && nchar(m) > 0L) {
+    acc <- sub(m, "", s, fixed = TRUE)
+    parts <- strsplit(substring(m, 2L), "_", fixed = TRUE)[[1]]
+    list(accession = acc, site = parts[1], modification = paste(parts[-1], collapse = "_"))
+  } else {
+    parts <- strsplit(s, "_", fixed = TRUE)[[1]]
+    if (length(parts) >= 3) {
+      list(accession = parts[1], site = parts[2],
+           modification = paste(parts[3:length(parts)], collapse = "_"))
+    } else if (length(parts) == 2) {
+      list(accession = parts[1], site = parts[2], modification = "")
+    } else {
+      list(accession = ptm_id, site = "", modification = "")
+    }
+  }
+}
+
+# Plex label for the measured values of one site (TMT with >= 2 plexes): adds
+# Plex and prefixes BioReplicate with it; DIA and single-plex data unchanged.
+ptm_add_plex <- function(pld, design_df) {
+  if (is.null(pld) || nrow(pld) == 0L) return(pld)
+  if (is.null(design_df) || is.null(design_df$mixture) || is.null(pld$originalRUN)) return(pld)
+  mx <- as.character(design_df$mixture)[match(pld$originalRUN, design_df$sample_name)]
+  if (all(is.na(mx))) return(pld)
+  pld$Plex <- mx
+  if (length(unique(mx[!is.na(mx)])) < 2L) return(pld)
+  pfx <- ifelse(grepl("^(plex|mix)", mx, ignore.case = TRUE), mx, paste0("plex", mx))
+  pld$BioReplicate <- ifelse(is.na(mx), as.character(pld$BioReplicate),
+                             paste0(pfx, "_", as.character(pld$BioReplicate)))
+  pld
+}
+# Accession, site and modification of a site ID (the Single PTM page's version)
+ptm_parse_id_single <- function(ptm_id) {
+  s <- as.character(ptm_id)
+  m <- regmatches(s, regexpr("_[A-Za-z][0-9]+_[^_]+$", s))
+  if (length(m) == 1L && nchar(m) > 0L) {
+    acc <- sub(m, "", s, fixed = TRUE)
+    parts <- strsplit(substring(m, 2L), "_", fixed = TRUE)[[1]]
+    list(accession = acc, site = parts[1], modification = paste(parts[-1], collapse = "_"))
+  } else {
+    parts <- strsplit(s, "_", fixed = TRUE)[[1]]
+    if (length(parts) >= 3) {
+      list(accession = parts[1], site = parts[2], modification = paste(parts[3:length(parts)], collapse = "_"))
+    } else if (length(parts) == 2) {
+      list(accession = parts[1], site = parts[2], modification = "PTM")
+    } else {
+      list(accession = s, site = "", modification = "")
+    }
+  }
+}
+
+# One phospho site (Single PTM page): its measured values (site, parent protein,
+# adjusted layer), per-condition means and counts, and the limma statistics of
+# every contrast against ref_cond, from dia_ptm_limma_de() as in PTM DE (a site
+# failing the valid-value filter gets its presence/absence result instead).
+# store: contrasts already fitted (the app's PTM DE results; not needed: each
+# missing contrast is fitted here, with the PTM DE settings).
+ptm_single_site <- function(cache, ptm_id, ref_cond, cond_order, design_option,
+                            subject_pairing = NULL, store = NULL, logger = message) {
+  if (is.null(cache) || is.null(ptm_id) || !nzchar(ptm_id)) return(list(error = "Select a PTM site first."))
+  abs_id <- if (!is.null(cache$adj_to_abs_map)) unname(cache$adj_to_abs_map[ptm_id]) else NA_character_
+  if (length(abs_id) != 1L || is.na(abs_id)) abs_id <- ptm_id
+  ptm_pld <- build_pld_from_matrix(cache$ptm_abs_matrix[abs_id, , drop = FALSE], cache$design_df)
+  primary_abs <- strsplit(abs_id, ";", fixed = TRUE)[[1]][1]
+  parent_acc  <- ptm_parent_acc_of(primary_abs, cache$software)
+  parsed_abs  <- ptm_parse_id_single(primary_abs)
+  site_id_part <- ptm_site_part_of(primary_abs)
+  if (!nzchar(site_id_part)) site_id_part <- parsed_abs$site
+  mod_lbl <- sub("_SharedInference$", "", parsed_abs$modification)
+  if (is.null(mod_lbl) || is.na(mod_lbl) || !nzchar(mod_lbl)) mod_lbl <- "Phospho"
+  prot_pld <- if (!is.null(cache$global_matrix) && parent_acc %in% rownames(cache$global_matrix))
+    build_pld_from_matrix(cache$global_matrix[parent_acc, , drop = FALSE], cache$design_df) else NULL
+  ptm_pld  <- ptm_add_plex(ptm_pld,  cache$design_df)
+  prot_pld <- ptm_add_plex(prot_pld, cache$design_df)
+  warnings <- character(0)
+  if (is.null(prot_pld) && ptm_has_global(cache)) {
+    warnings <- c(warnings, paste0("Parent protein '", parent_acc, "' was not quantified in the global matrix - ",
+                                   "protein and adjusted layers are unavailable for this site."))
+    logger(paste0("PTM Single [DIA PTM]: parent protein not found for ", primary_abs, " (parsed as '", parent_acc, "')"))
+  }
+  gene_lbl <- ""
+  abs_gene <- cache$site_to_gene[abs_id]
+  if (!is.na(abs_gene) && nzchar(abs_gene)) gene_lbl <- strsplit(abs_gene, ";", fixed = TRUE)[[1]][1]
+  else if (!is.null(cache$acc_to_gene) && parent_acc %in% names(cache$acc_to_gene)) gene_lbl <- cache$acc_to_gene[[parent_acc]]
+  if (is.na(gene_lbl) || !nzchar(gene_lbl)) gene_lbl <- parent_acc
+  ptm_label <- paste0(gene_lbl, "_", site_id_part, "_", mod_lbl)
+  ref_final <- if (!is.null(ref_cond) && nzchar(ref_cond)) ref_cond else cond_order[1]
+  non_ref   <- setdiff(cond_order, ref_final)
+  present   <- unique(as.character(ptm_pld$Condition[!is.na(ptm_pld$Abundance)]))
+  missing_conds <- setdiff(cond_order, present)
+  adj_pld <- if (!is.null(cache$ptm_adj_matrix) && ptm_id %in% rownames(cache$ptm_adj_matrix))
+    build_pld_from_matrix(cache$ptm_adj_matrix[ptm_id, , drop = FALSE], cache$design_df) else NULL
+  cmean <- function(pld) {
+    if (is.null(pld) || nrow(pld) == 0) return(NULL)
+    v <- pld[!is.na(pld$Abundance), , drop = FALSE]
+    if (nrow(v) == 0) return(NULL)
+    a <- aggregate(Abundance ~ Condition, data = v, FUN = mean)
+    setNames(a$Abundance, as.character(a$Condition))
+  }
+  cn <- function(pld) {
+    if (is.null(pld) || nrow(pld) == 0) return(setNames(integer(0), character(0)))
+    v <- pld[!is.na(pld$Abundance), , drop = FALSE]
+    if (nrow(v) == 0) return(setNames(integer(0), character(0)))
+    tb <- table(as.character(v$Condition)); setNames(as.integer(tb), names(tb))
+  }
+  m_ptm <- cmean(ptm_pld); m_prot <- cmean(prot_pld); m_adj <- cmean(adj_pld)
+  n_ptm <- cn(ptm_pld);    n_prot <- cn(prot_pld);    n_adj <- cn(adj_pld)
+  stoich <- NULL
+  if (!is.null(m_ptm)) {
+    stoich <- data.frame(
+      Condition      = cond_order,
+      Mean_Adjusted  = if (is.null(m_adj))  NA_real_ else unname(m_adj[cond_order]),
+      Mean_Protein   = if (is.null(m_prot)) NA_real_ else unname(m_prot[cond_order]),
+      Mean_Total_PTM = unname(m_ptm[cond_order]),
+      N_PTM          = unname(ifelse(is.na(n_ptm[cond_order]),  0L, n_ptm[cond_order])),
+      N_Protein      = unname(ifelse(is.na(n_prot[cond_order]), 0L, n_prot[cond_order])),
+      N_Adjusted     = unname(ifelse(is.na(n_adj[cond_order]),  0L, n_adj[cond_order])),
+      stringsAsFactors = FALSE)
+    stoich$Condition <- factor(stoich$Condition, levels = cond_order)
+    stoich <- stoich[order(stoich$Condition), , drop = FALSE]
+    stoich <- stoich[!is.na(stoich$Mean_Total_PTM), , drop = FALSE]
+  }
+  # limma results for every contrast against the reference: the ones in store,
+  # the others fitted now (as the PTM DE page would)
+  bf <- ptm_de_backfill_contrasts(cache = cache, ref_cond = ref_final, test_conds = non_ref,
+                                  store = store %||% list(), design_option = design_option,
+                                  subject_pairing = subject_pairing, logger = logger)
+  st <- bf$store
+  if (length(bf$failed)) warnings <- c(warnings, paste0("Some contrasts could not be fitted: ",
+    paste(bf$failed, collapse = "; "), ". Their fold changes will be blank."))
+  entry <- function(tc) { e <- st[[paste0(tc, " vs ", ref_final)]]; e }
+  pull <- function(tbl, key) {
+    if (is.null(tbl) || is.null(key) || length(key) != 1L || is.na(key)) return(NULL)
+    kcol <- if ("PTM_ID" %in% colnames(tbl)) "PTM_ID" else if ("Protein" %in% colnames(tbl)) "Protein" else return(NULL)
+    i <- which(tbl[[kcol]] == key)
+    if (length(i) == 0L) return(NULL)
+    tbl[i[1], , drop = FALSE]
+  }
+  fc_tab <- function(layer) {
+    if (length(non_ref) == 0) return(NULL)
+    rows <- lapply(non_ref, function(tc) {
+      e <- entry(tc)
+      r <- if (is.null(e)) NULL else switch(layer, adjusted = pull(e$adjusted, ptm_id),
+                                            unadjusted = pull(e$unadjusted, abs_id), protein = pull(e$protein, parent_acc))
+      data.frame(Label = paste0(tc, " vs ", ref_final),
+                 log2FC = if (is.null(r)) NA_real_ else r$log2FC[1], SE = if (is.null(r)) NA_real_ else r$SE[1],
+                 pvalue = if (is.null(r)) NA_real_ else r$pvalue[1], adj.pvalue = if (is.null(r)) NA_real_ else r$adj.pvalue[1],
+                 Status = if (is.null(e)) "not run" else if (is.null(r)) "no estimate" else "ok",
+                 stringsAsFactors = FALSE)
+    })
+    out <- do.call(rbind, rows)
+    if (all(is.na(out$log2FC))) NULL else out
+  }
+  fc_un <- fc_tab("unadjusted"); fc_pr <- fc_tab("protein"); fc_ad <- fc_tab("adjusted")
+  de_available <- !is.null(fc_ad) || !is.null(fc_un)
+  nmar <- list()
+  if (!de_available && length(non_ref) > 0L) {
+    nmar <- lapply(non_ref, function(tc) {
+      e <- entry(tc)
+      if (is.null(e) || is.null(e$nmar) || is.null(e$nmar$table)) return(NULL)
+      tb <- e$nmar$table
+      if (!("Protein" %in% colnames(tb)) || nrow(tb) == 0L) return(NULL)
+      i <- which(as.character(tb$Protein) == as.character(abs_id))
+      if (length(i) == 0L) return(NULL)
+      row <- tb[i[1], , drop = FALSE]
+      fnd <- function(cond) { c2 <- paste0("Found_", cond); if (c2 %in% colnames(row)) as.character(row[[c2]][1]) else NA_character_ }
+      list(comparison = paste0(tc, " vs ", ref_final), detection_diff = row$Detection_diff[1],
+           pvalue = if ("pvalue" %in% colnames(row)) row$pvalue[1] else NA_real_,
+           adj_pvalue = if ("adj.pvalue" %in% colnames(row)) row$adj.pvalue[1] else NA_real_,
+           found_test = fnd(tc), found_ref = fnd(ref_final),
+           has_power = isTRUE(e$nmar$has_power), min_achievable_p = as.numeric(e$nmar$min_achievable_p %||% NA_real_))
+    })
+    names(nmar) <- non_ref
+    nmar <- nmar[!vapply(nmar, is.null, logical(1))]
+  }
+  list(
+    plot_data = list(ptm_label = ptm_label, ptm_id = ptm_id, abs_id = abs_id, accession = parent_acc,
+                     site = site_id_part, modification = mod_lbl, gene = gene_lbl, ref_cond = ref_final,
+                     cond_order = cond_order, ptm_pld = ptm_pld, prot_pld = prot_pld, stoich_df = stoich,
+                     fc_adjusted = fc_ad, fc_unadjusted = fc_un, fc_protein = fc_pr, non_ref_conds = non_ref,
+                     has_protein = !is.null(prot_pld) && nrow(prot_pld) > 0, has_global = ptm_has_global(cache),
+                     missing_conds = missing_conds, de_available = de_available, nmar = nmar,
+                     nmar_available = length(nmar) > 0L, source = "dia_ptm"),
+    warnings = warnings)
+}
+
+# Phospho Trend Clusters (DIA, MaxQuant or TMT PTM cache): per-condition means
+# of the primary layer (stoichiometry-adjusted, or absolute for a PTM-only
+# cache) for the sites passing the per-condition valid-value rule (no
+# imputation), optional gate to DE-significant sites (de_sig_ids: the sites
+# with adj.p < 0.05 in any stored contrast), row z-scores, fuzzy c-means
+# (seed 42; fuzzifier estimated as Schwaemmle-Jensen unless fuzz_auto = FALSE).
+# Also clusters the absolute matrix (Total PTM trends) when the primary layer
+# is the adjusted one. Returns the tables the page shows and the provenance.
+ptm_trends_compute <- function(cache, cond_order, k = 6L, stringency = "standard",
+                               site_gate = "none", de_sig_ids = NULL, de_n_contrasts = 0L,
+                               fuzz_auto = TRUE, fuzziness = NA_real_, logger = message) {
+  if (!requireNamespace("e1071", quietly = TRUE)) return(list(error = "e1071 package is required."))
+  fuzziness_input <- fuzziness
+  .m_auto <- isTRUE(fuzz_auto)
+  out <- list(warnings = character(0))
+  # Cluster the cache's primary layer: the stoichiometry-adjusted matrix, or the
+  # absolute PTM matrix for a PTM-only cache (ptm_primary_layer()).  In PTM-only
+  # mode the row keys are absolute site IDs, so adj_to_abs is the identity, and
+  # the separate Total PTM clustering below is skipped as it would repeat this one.
+  .primary   <- ptm_primary_layer(cache)
+  adj_mat    <- if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix
+  design_df  <- cache$design_df
+  site_gene  <- cache$site_to_gene
+  adj_to_abs <- cache$adj_to_abs_map %||% setNames(rownames(adj_mat), rownames(adj_mat))
+
+  # Keep only samples in cond_order
+  use_samples <- design_df$sample_name[design_df$condition %in% cond_order]
+  use_samples <- intersect(use_samples, colnames(adj_mat))
+  adj_mat     <- adj_mat[, use_samples, drop = FALSE]
+
+  # ── Site eligibility: per-replicate valid-value rule, NO imputation ──
+  # Clustering needs a complete condition profile, so the rule is applied to
+  # EVERY condition.  This is deliberately stricter than the DE filter, which
+  # requires only one of the two contrasted groups to pass, because limma can
+  # fit on available observations and cmeans cannot.
+  #   standard: min(max(2, ceiling(0.5 * n)), n) valid values per condition
+  #   strict  : n valid values per condition (complete cases)
+  # The inner min() is a degeneracy guard: at n = 1 the floor of 2 is
+  # unsatisfiable and would exclude every site.
+  .strict_mode <- identical(stringency, "strict")
+  .cond_samps_list <- lapply(cond_order, function(cond) {
+    intersect(design_df$sample_name[design_df$condition == cond], use_samples)
+  })
+  names(.cond_samps_list) <- cond_order
+  .min_valid_eff <- vapply(cond_order, function(cond) {
+    n_s <- length(.cond_samps_list[[cond]])
+    if (n_s == 0L) return(NA_integer_)
+    if (.strict_mode) as.integer(n_s)
+    else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
+  }, integer(1))
+  names(.min_valid_eff) <- cond_order
+
+  .degenerate <- cond_order[!is.na(.min_valid_eff) &
+                              vapply(cond_order, function(cond)
+                                length(.cond_samps_list[[cond]]) < 2L, logical(1))]
+  if (length(.degenerate) > 0)
+    logger(paste0("PTM Trends [DIA PTM]: WARNING: condition(s) ",
+                  paste(.degenerate, collapse = ", "),
+                  " have fewer than 2 samples, so the valid-value threshold ",
+                  "degenerates to 1 for them."))
+
+  .empty_conds <- cond_order[is.na(.min_valid_eff)]
+  if (length(.empty_conds) > 0)
+    return(list(error = paste0("Condition(s) with no samples in the cache: ",
+                               paste(.empty_conds, collapse = ", "),
+                               ". Adjust the condition order or re-run the wizard.")))
+
+  .cond_valid <- vapply(cond_order, function(cond) {
+    samps <- .cond_samps_list[[cond]]
+    rowSums(!is.na(adj_mat[, samps, drop = FALSE])) >= .min_valid_eff[[cond]]
+  }, logical(nrow(adj_mat)))
+  keep_rows <- if (is.matrix(.cond_valid)) apply(.cond_valid, 1, all)
+               else all(.cond_valid)
+  names(keep_rows) <- rownames(adj_mat)
+
+  # ── Excluded-site ledger: sparse sites leave the figure, not the app ──
+  .excl_ids <- rownames(adj_mat)[!keep_rows]
+  if (length(.excl_ids) > 0) {
+    .excl_detected <- vapply(cond_order, function(cond) {
+      rowSums(!is.na(adj_mat[.excl_ids, .cond_samps_list[[cond]], drop = FALSE]))
+    }, numeric(length(.excl_ids)))
+    if (!is.matrix(.excl_detected))
+      .excl_detected <- matrix(.excl_detected, nrow = length(.excl_ids),
+                               dimnames = list(.excl_ids, cond_order))
+    .excl_df <- data.frame(PTM_ID = .excl_ids, stringsAsFactors = FALSE)
+    for (cond in cond_order)
+      .excl_df[[paste0("Detected_", cond)]] <-
+        paste0(.excl_detected[, cond], "/", length(.cond_samps_list[[cond]]))
+    .excl_df$Reason <- paste0(
+      "below ", if (.strict_mode) "strict" else "standard",
+      " valid-value threshold in >= 1 condition")
+    out$excluded_df <- .excl_df
+  } else {
+    out$excluded_df <- data.frame()
+  }
+  out$n_omitted   <- length(.excl_ids)
+  out$n_imputed   <- 0L
+  out$lod_value   <- NA_real_
+  out$stringency_effective <- .min_valid_eff
+  logger(paste0("PTM Trends [DIA PTM]: eligibility (",
+                if (.strict_mode) "strict" else "standard", ") = ",
+                paste0(names(.min_valid_eff), ":", as.integer(.min_valid_eff),
+                       collapse = ", "),
+                "; ", sum(keep_rows), " of ", nrow(adj_mat),
+                " sites retained, ", length(.excl_ids), " excluded."))
+
+  adj_mat <- adj_mat[keep_rows, , drop = FALSE]
+
+  # ── Optional gate: cluster only sites with a DE hit ────────────────
+  # Row z-scoring forces every profile to unit amplitude, so without a gate a
+  # site moving 0.05 log2 across the experiment is drawn with the same shape
+  # and weight as one moving 3.  Off by default; when on, a site qualifies if
+  # it reaches adj.p < 0.05 in the table being clustered (ADJUSTED, or ABSOLUTE
+  # PTM for a PTM-only cache) of any stored contrast.
+  # Applied AFTER the eligibility filter so the excluded-site ledger keeps
+  # meaning "failed the valid-value rule" and is not polluted with
+  # "not significant".
+  out$site_gate_applied <- NULL
+  if (identical(site_gate, "de_sig")) {
+    if (is.null(de_sig_ids)) {
+      out$warnings <- c(out$warnings, paste0("Site gate is set to 'DE-significant only' but no PTM DE ",
+                                             "result is stored. Clustering all eligible sites instead."))
+      out$site_gate_applied <- "requested de_sig; no DE result stored; gate not applied"
+      logger("PTM Trends [DIA PTM]: de_sig gate requested but no DE result stored - not applied.")
+    } else {
+      n_before <- nrow(adj_mat)
+      hit      <- rownames(adj_mat) %in% de_sig_ids
+      if (sum(hit) < k) {
+        out$warnings <- c(out$warnings, paste0("Only ", sum(hit), " DE-significant site(s) - fewer than ",
+                                               "k = ", k, ". Clustering all eligible sites instead."))
+        out$site_gate_applied <- paste0("requested de_sig; only ", sum(hit), " hits (< k); gate not applied")
+        logger(paste0("PTM Trends [DIA PTM]: de_sig gate found ", sum(hit),
+                      " hits, fewer than k = ", k, " - not applied."))
+      } else {
+        adj_mat <- adj_mat[hit, , drop = FALSE]
+        out$site_gate_applied <- paste0("de_sig across ", de_n_contrasts,
+                                        " contrast(s): ", n_before, " -> ", nrow(adj_mat), " sites")
+        logger(paste0("PTM Trends [DIA PTM]: de_sig gate ", n_before, " -> ",
+                      nrow(adj_mat), " sites (adj.p < 0.05 in >= 1 stored contrast)."))
+      }
+    }
+  }
+
+  # Per-condition mean (for trend profile)
+  cond_means_list <- lapply(cond_order, function(cond) {
+    cond_samps <- .cond_samps_list[[cond]]
+    apply(adj_mat[, cond_samps, drop = FALSE], 1, mean, na.rm = TRUE)
+  })
+  mean_mat  <- do.call(cbind, cond_means_list)
+  colnames(mean_mat) <- cond_order
+  rownames(mean_mat) <- rownames(adj_mat)
+  # Drop rows with no between-condition variation, matching the total-PTM
+  # path below. Such a row z-scores to all zeros (the sd == 0 branch of the
+  # z-score step) and would otherwise sit at the origin and anchor a cluster
+  # centroid while carrying no trend information.
+  .adj_rv <- apply(mean_mat, 1, var)
+  .adj_rv[is.na(.adj_rv)] <- 0
+  n_zero_var_adj <- sum(.adj_rv <= 0)
+  if (n_zero_var_adj > 0L) {
+    mean_mat <- mean_mat[.adj_rv > 0, , drop = FALSE]
+    logger(paste0("PTM Trends [DIA PTM]: ", n_zero_var_adj,
+                  " site(s) had zero between-condition variance and were ",
+                  "excluded from clustering."))
+  }
+  n_sites_cl <- nrow(mean_mat)
+
+  if (n_sites_cl < k)
+    return(c(list(error = paste0("Too few sites (", n_sites_cl, ") for ", k, " clusters.")), out))
+
+  # Z-score rows (always done for trend clustering).  Every retained row is
+  # complete by construction, so no NA can survive to the clustering step and
+  # nothing is filled in.
+  mean_mat_z <- t(apply(mean_mat, 1, function(r) {
+    s <- sd(r)
+    if (is.na(s) || s == 0) return(rep(0, length(r)))
+    (r - mean(r)) / s
+  }))
+  colnames(mean_mat_z) <- cond_order
+  rownames(mean_mat_z) <- rownames(mean_mat)
+
+  .m_est_adj  <- sj_fuzzifier(mean_mat_z)
+  .m_manual   <- !.m_auto && !is.na(fuzziness_input)
+  fuzziness_m <- if (.m_manual) fuzziness_input
+                 else if (is.finite(.m_est_adj) && .m_est_adj > 1) .m_est_adj
+                 else 2.0
+  fuzzifier_source <- if (.m_manual) "user-specified"
+                      else if (is.finite(.m_est_adj) && .m_est_adj > 1)
+                        "estimated (Schwaemmle-Jensen)"
+                      else "fallback 2.0 (estimate unavailable)"
+  logger(paste0("PTM Trends [DIA PTM]: fuzzifier m = ", signif(fuzziness_m, 4),
+                " (", fuzzifier_source, "; estimate = ",
+                if (is.finite(.m_est_adj)) signif(.m_est_adj, 4) else "NA", ")."))
+
+  # cmeans initialises by sampling k rows at random.  Seeded so that a re-run
+  # on the same cache reproduces the same partition; matches the seed used by
+  # the DE route's impute.knn call.
+  set.seed(42L)
+  cm_res <- tryCatch(
+    e1071::cmeans(mean_mat_z, centers = k, m = fuzziness_m,
+                  iter.max = 200, method = "cmeans"),
+    error = function(e) NULL
+  )
+  if (is.null(cm_res)) return(c(list(error = "Fuzzy c-means failed."), out))
+
+  # Build gene annotation
+  gene_vec <- vapply(rownames(mean_mat_z), function(adj_id) {
+    abs_id <- adj_to_abs[adj_id]
+    if (!is.na(abs_id) && abs_id %in% names(site_gene)) site_gene[[abs_id]]
+    # Modification-agnostic fallback: the previous expression was anchored on
+    # "_Phospho" and returned the key unchanged for any other modification.
+    else ptm_parse_id_trends(adj_id)$accession
+  }, character(1))
+  # site_to_gene may carry every mapped protein, semicolon-joined. Display the
+  # primary gene, as the DE and Single modules do.
+  gene_vec <- vapply(strsplit(gene_vec, ";", fixed = TRUE),
+                     `[`, character(1), 1L)
+
+  cluster_assign <- cm_res$cluster
+  membership_mat <- cm_res$membership
+  membership_max <- apply(membership_mat, 1, max)
+
+  trend_result <- data.frame(
+    PTM_ID          = rownames(mean_mat_z),
+    Gene            = gene_vec,
+    Cluster         = cluster_assign,
+    Max_Membership  = membership_max,
+    stringsAsFactors = FALSE
+  )
+  trend_result <- cbind(trend_result, as.data.frame(mean_mat_z))
+
+  out$trend_result    <- trend_result
+  out$trend_mat_z     <- mean_mat_z
+  out$cluster_assign  <- cluster_assign
+  out$membership_mat  <- membership_mat
+  out$cond_order      <- cond_order
+  out$n_sites_clustered <- n_sites_cl
+
+  # ── Build long_df / cluster_means in the same format the renders expect ──
+  {
+    adj_ids    <- rownames(mean_mat_z)
+    n_sites_d  <- length(adj_ids)
+    n_conds_d  <- length(cond_order)
+
+    parsed_d    <- lapply(adj_ids, function(aid) {
+      abs_id <- adj_to_abs[aid]
+      if (!is.na(abs_id) && abs_id != "") ptm_parse_id_trends(abs_id)
+      else ptm_parse_id_trends(aid)
+    })
+    accessions_d <- vapply(parsed_d, function(x) x$accession,   character(1))
+    sites_d      <- vapply(parsed_d, function(x) x$site,        character(1))
+    mods_d       <- vapply(parsed_d, function(x) x$modification, character(1))
+    ptm_labels_d <- paste0(gene_vec, "_", sites_d)
+
+    long_df <- data.frame(
+      PTM_ID       = rep(adj_ids,      each  = n_conds_d),
+      PTM_Label    = rep(ptm_labels_d, each  = n_conds_d),
+      Gene         = rep(gene_vec,     each  = n_conds_d),
+      Accession    = rep(accessions_d, each  = n_conds_d),
+      Site         = rep(sites_d,      each  = n_conds_d),
+      Modification = rep(mods_d,       each  = n_conds_d),
+      Condition    = rep(cond_order,   times = n_sites_d),
+      CondIdx      = rep(seq_len(n_conds_d), times = n_sites_d),
+      ZScore       = as.vector(t(mean_mat_z)),
+      Cluster      = rep(cluster_assign, each = n_conds_d),
+      Membership   = rep(membership_max, each = n_conds_d),
+      stringsAsFactors = FALSE
+    )
+
+    cluster_means_d <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
+                                 data = long_df, FUN = mean)
+    colnames(cluster_means_d)[colnames(cluster_means_d) == "ZScore"] <- "MeanZ"
+
+    cluster_info_d <- as.data.frame(table(Cluster = cluster_assign))
+    colnames(cluster_info_d) <- c("Cluster", "n_sites")
+    cluster_info_d$Cluster <- as.integer(as.character(cluster_info_d$Cluster))
+
+    # Sort clusters by mean at last condition
+    last_row <- cluster_means_d[cluster_means_d$CondIdx == n_conds_d, ]
+    cl_order <- last_row$Cluster[order(-last_row$MeanZ)]
+    cl_map   <- setNames(seq_along(cl_order), cl_order)
+
+    long_df$Cluster         <- cl_map[as.character(long_df$Cluster)]
+    cluster_means_d$Cluster <- cl_map[as.character(cluster_means_d$Cluster)]
+    cluster_info_d$Cluster  <- cl_map[as.character(cluster_info_d$Cluster)]
+
+    cl_labels <- paste0(
+      "Cluster ", cluster_info_d$Cluster[order(cluster_info_d$Cluster)],
+      " (n=", cluster_info_d$n_sites[order(cluster_info_d$Cluster)], ")")
+    long_df$ClusterLabel <- factor(
+      paste0("Cluster ", long_df$Cluster,
+             " (n=", cluster_info_d$n_sites[
+               match(long_df$Cluster, cluster_info_d$Cluster)], ")"),
+      levels = cl_labels)
+    cluster_means_d$ClusterLabel <- factor(
+      paste0("Cluster ", cluster_means_d$Cluster,
+             " (n=", cluster_info_d$n_sites[
+               match(cluster_means_d$Cluster, cluster_info_d$Cluster)], ")"),
+      levels = cl_labels)
+
+    long_df$Condition         <- factor(long_df$Condition,         levels = cond_order)
+    cluster_means_d$Condition <- factor(cluster_means_d$Condition, levels = cond_order)
+
+    zscore_wide_d <- as.data.frame(mean_mat_z)
+    colnames(zscore_wide_d) <- paste0("ZScore_", cond_order)
+    zscore_wide_d$PTM_ID       <- adj_ids
+    zscore_wide_d$PTM_Label    <- ptm_labels_d
+    zscore_wide_d$Gene         <- gene_vec
+    zscore_wide_d$Accession    <- accessions_d
+    zscore_wide_d$Site         <- sites_d
+    zscore_wide_d$Modification <- mods_d
+    zscore_wide_d$Cluster      <- cl_map[as.character(cluster_assign)]
+    zscore_wide_d$MaxMembership <- membership_max
+
+    out$zscore_df           <- long_df
+    out$cluster_means       <- cluster_means_d
+    out$cluster_info        <- cluster_info_d
+    avg_wide_d <- as.data.frame(mean_mat)
+    colnames(avg_wide_d) <- paste0("MeanLog2_", cond_order)
+
+    out$zscore_wide         <- zscore_wide_d
+    out$avg_wide            <- avg_wide_d
+    out$memberships         <- membership_mat
+
+    # ── Total PTM trends: cluster on ptm_abs_matrix (unadjusted absolute abundance) ──
+    # Not in PTM-only mode, where the clustering above already used this matrix.
+    out$total_zscore_df     <- NULL
+    out$total_cluster_means <- NULL
+    tryCatch({
+      abs_mat <- cache$ptm_abs_matrix
+      if (.primary == "adjusted" && !is.null(abs_mat) && nrow(abs_mat) > 0) {
+        t_use_samps <- intersect(use_samples, colnames(abs_mat))
+        abs_mat_f   <- abs_mat[, t_use_samps, drop = FALSE]
+
+        # Per-condition means
+        t_means_list <- lapply(cond_order, function(cond) {
+          cs <- design_df$sample_name[design_df$condition == cond]
+          cs <- intersect(cs, t_use_samps)
+          if (length(cs) == 0) return(rep(NA_real_, nrow(abs_mat_f)))
+          apply(abs_mat_f[, cs, drop = FALSE], 1, mean, na.rm = TRUE)
+        })
+        t_mean_mat <- do.call(cbind, t_means_list)
+        colnames(t_mean_mat) <- cond_order
+        rownames(t_mean_mat) <- rownames(abs_mat_f)
+
+        # Same per-replicate eligibility rule as the adjusted path, evaluated
+        # on the absolute matrix.  No imputation.
+        t_cond_samps <- lapply(cond_order, function(cond)
+          intersect(design_df$sample_name[design_df$condition == cond], t_use_samps))
+        names(t_cond_samps) <- cond_order
+        t_min_valid <- vapply(cond_order, function(cond) {
+          n_s <- length(t_cond_samps[[cond]])
+          if (n_s == 0L) return(NA_integer_)
+          if (.strict_mode) as.integer(n_s)
+          else min(max(2L, as.integer(ceiling(0.5 * n_s))), as.integer(n_s))
+        }, integer(1))
+        names(t_min_valid) <- cond_order
+        t_cv <- vapply(cond_order, function(cond) {
+          samps <- t_cond_samps[[cond]]
+          if (length(samps) == 0L) return(rep(FALSE, nrow(abs_mat_f)))
+          rowSums(!is.na(abs_mat_f[, samps, drop = FALSE])) >= t_min_valid[[cond]]
+        }, logical(nrow(abs_mat_f)))
+        t_keep <- if (is.matrix(t_cv)) apply(t_cv, 1, all) else all(t_cv)
+        t_mean_mat <- t_mean_mat[t_keep, , drop = FALSE]
+        logger(paste0("PTM Trends [DIA PTM Total]: ", sum(t_keep), " of ",
+                      length(t_keep), " absolute sites passed eligibility."))
+
+        if (nrow(t_mean_mat) >= k) {
+          # Variance filter: drop rows with no between-condition variation at
+          # all.  Retained because a zero-variance row z-scores to all zeros
+          # and would otherwise anchor a cluster centroid.
+          t_rv <- apply(t_mean_mat, 1, var)
+          t_rv[is.na(t_rv)] <- 0
+          t_mean_mat <- t_mean_mat[t_rv > 0, , drop = FALSE]
+
+          # Z-score.  Rows are complete by construction after the eligibility
+          # filter above; nothing is filled in.
+          t_zscore_mat <- t(apply(t_mean_mat, 1, function(r) {
+            s <- sd(r)
+            if (is.na(s) || s == 0) return(rep(0, length(r)))
+            (r - mean(r)) / s
+          }))
+          colnames(t_zscore_mat) <- cond_order
+          rownames(t_zscore_mat) <- rownames(t_mean_mat)
+          t_abs_ids    <- rownames(t_zscore_mat)
+          t_n_sites    <- nrow(t_zscore_mat)
+          t_k          <- max(2L, min(k, t_n_sites - 1L))
+          if (!identical(as.integer(t_k), as.integer(k)))
+            logger(paste0("PTM Trends [DIA PTM Total]: k reduced from ", k,
+                          " to ", t_k, " (", t_n_sites,
+                          " sites available after eligibility)."))
+
+          if (t_n_sites >= 2) {
+            # Own estimate: the total matrix has a different row count, and
+            # the estimate is a function of matrix shape.
+            .m_est_tot <- sj_fuzzifier(t_zscore_mat)
+            t_fuzz     <- if (!.m_auto && !is.na(fuzziness_input)) fuzziness_input
+                          else if (is.finite(.m_est_tot) && .m_est_tot > 1) .m_est_tot
+                          else 2.0
+            logger(paste0("PTM Trends [DIA PTM Total]: fuzzifier m = ",
+                          signif(t_fuzz, 4), "."))
+            set.seed(42L)
+            t_cl_res   <- e1071::cmeans(t_zscore_mat, centers = t_k, m = t_fuzz,
+                                        method = "cmeans", iter.max = 200)
+            t_clusters <- t_cl_res$cluster
+            t_mems     <- t_cl_res$membership
+            t_mem_max  <- apply(t_mems, 1, max)
+
+            # Gene annotation via site_gene (abs_ids are like P12345_S55_Phospho)
+            t_parsed <- lapply(t_abs_ids, ptm_parse_id_trends)
+            t_accs   <- vapply(t_parsed, function(x) x$accession,    character(1))
+            t_sites  <- vapply(t_parsed, function(x) x$site,         character(1))
+            t_mods   <- vapply(t_parsed, function(x) x$modification, character(1))
+            t_genes  <- vapply(t_abs_ids, function(aid) {
+              g <- site_gene[aid]
+              if (!is.na(g) && nzchar(g)) g
+              # Modification-agnostic fallback, as in the adjusted path above.
+              else ptm_parse_id_trends(aid)$accession
+            }, character(1))
+            # site_to_gene may carry every mapped protein, semicolon-joined.
+            # Display the primary gene, as the DE and Single modules do.
+            t_genes  <- vapply(strsplit(t_genes, ";", fixed = TRUE),
+                               `[`, character(1), 1L)
+            t_lbls   <- paste0(t_genes, "_", t_sites)
+            t_n_conds <- length(cond_order)
+
+            t_long_df <- data.frame(
+              PTM_ID       = rep(t_abs_ids,  each  = t_n_conds),
+              PTM_Label    = rep(t_lbls,     each  = t_n_conds),
+              Gene         = rep(t_genes,    each  = t_n_conds),
+              Accession    = rep(t_accs,     each  = t_n_conds),
+              Site         = rep(t_sites,    each  = t_n_conds),
+              Modification = rep(t_mods,     each  = t_n_conds),
+              Condition    = rep(cond_order, times = t_n_sites),
+              CondIdx      = rep(seq_len(t_n_conds), times = t_n_sites),
+              ZScore       = as.vector(t(t_zscore_mat)),
+              Cluster      = rep(t_clusters, each  = t_n_conds),
+              Membership   = rep(t_mem_max,  each  = t_n_conds),
+              stringsAsFactors = FALSE
+            )
+
+            t_cmeans <- aggregate(ZScore ~ Cluster + Condition + CondIdx,
+                                  data = t_long_df, FUN = mean)
+            colnames(t_cmeans)[colnames(t_cmeans) == "ZScore"] <- "MeanZ"
+
+            t_cinfo <- as.data.frame(table(Cluster = t_clusters))
+            colnames(t_cinfo) <- c("Cluster", "n_sites")
+            t_cinfo$Cluster   <- as.integer(as.character(t_cinfo$Cluster))
+
+            # Sort clusters by mean at last condition
+            t_last  <- t_cmeans[t_cmeans$CondIdx == t_n_conds, ]
+            t_ord   <- t_last$Cluster[order(-t_last$MeanZ)]
+            t_cmap  <- setNames(seq_along(t_ord), t_ord)
+
+            t_long_df$Cluster <- t_cmap[as.character(t_long_df$Cluster)]
+            t_cmeans$Cluster  <- t_cmap[as.character(t_cmeans$Cluster)]
+            t_cinfo$Cluster   <- t_cmap[as.character(t_cinfo$Cluster)]
+
+            t_cl_lbls <- paste0(
+              "Cluster ", t_cinfo$Cluster[order(t_cinfo$Cluster)],
+              " (n=",    t_cinfo$n_sites[order(t_cinfo$Cluster)], ")")
+            t_long_df$ClusterLabel <- factor(
+              paste0("Cluster ", t_long_df$Cluster,
+                     " (n=", t_cinfo$n_sites[match(t_long_df$Cluster, t_cinfo$Cluster)], ")"),
+              levels = t_cl_lbls)
+            t_cmeans$ClusterLabel <- factor(
+              paste0("Cluster ", t_cmeans$Cluster,
+                     " (n=", t_cinfo$n_sites[match(t_cmeans$Cluster, t_cinfo$Cluster)], ")"),
+              levels = t_cl_lbls)
+
+            t_long_df$Condition  <- factor(t_long_df$Condition,  levels = cond_order)
+            t_cmeans$Condition   <- factor(t_cmeans$Condition,   levels = cond_order)
+
+            t_zscore_wide_d <- as.data.frame(t_zscore_mat)
+            colnames(t_zscore_wide_d) <- paste0("ZScore_", cond_order)
+            t_zscore_wide_d$PTM_ID        <- t_abs_ids
+            t_zscore_wide_d$PTM_Label     <- t_lbls
+            t_zscore_wide_d$Gene          <- t_genes
+            t_zscore_wide_d$Accession     <- t_accs
+            t_zscore_wide_d$Site          <- t_sites
+            t_zscore_wide_d$Modification  <- t_mods
+            t_zscore_wide_d$Cluster       <- t_cmap[as.character(t_clusters)]
+            t_zscore_wide_d$MaxMembership <- t_mem_max
+
+            t_avg_wide_d <- as.data.frame(t_mean_mat[t_abs_ids, , drop = FALSE])
+            colnames(t_avg_wide_d) <- paste0("MeanLog2_", cond_order)
+
+            out$total_zscore_df     <- t_long_df
+            out$total_cluster_means <- t_cmeans
+            out$total_cluster_info  <- t_cinfo
+            out$total_zscore_wide   <- t_zscore_wide_d
+            out$total_avg_wide      <- t_avg_wide_d
+            out$total_memberships   <- t_mems
+            logger(paste0("PTM Trends [DIA PTM Total]: Done — ",
+                          t_n_sites, " abs sites, ", t_k, " clusters"))
+          }
+        } else {
+          logger(paste0("PTM Trends [DIA PTM Total]: Only ", nrow(t_mean_mat),
+                        " sites — fewer than k=", k, ", skipping."))
+        }
+      }
+    }, error = function(e) {
+      logger(paste0("PTM Trends [DIA PTM Total]: failed — ", conditionMessage(e)))
+      out$total_zscore_df <<- NULL
+    })
+  }
+
+  out$provenance <- list(
+    ptm_mode          = cache$ptm_mode %||% "with_global",
+    matrix_clustered  = if (.primary == "adjusted") "stoichiometry-adjusted" else "absolute PTM",
+    stringency        = if (identical(stringency, "strict")) "strict" else "standard",
+    min_valid_per_cond = .min_valid_eff,
+    n_sites_input     = nrow(if (.primary == "adjusted") cache$ptm_adj_matrix else cache$ptm_abs_matrix),
+    n_sites_clustered = n_sites_cl,
+    n_sites_excluded  = out$n_omitted,
+    n_imputed         = 0L,
+    n_clusters        = k,
+    k_selection       = "user-specified; not determined by a cluster-validity criterion",
+    fuzzifier         = fuzziness_m,
+    fuzzifier_source  = fuzzifier_source,
+    fuzzifier_estimate = .m_est_adj,
+    n_sites_zero_variance = n_zero_var_adj,
+    seed              = 42L,
+    condition_names   = cond_order,
+    cluster_order_rule = "descending mean z-score at the last condition",
+    site_gate          = site_gate,
+    site_gate_applied  = out$site_gate_applied
+  )
+  out$cond_order <- cond_order
+  out$n_clusters <- k
+  out$status <- paste0("DIA PTM Trends: ", n_sites_cl, " sites, ", k, " clusters.")
+  logger(paste0("PTM Trends [DIA PTM]: Done \u2014 ", n_sites_cl, " sites, ", k, " clusters."))
+  out
+}
+
+# Phospho (DIA, MaxQuant or TMT PTM) PCA: sites and, when present, global
+# proteins. Keeps features with >= valid_pct % values, fills the rest with the
+# row median, corrects (display only) for plex (TMT PTM with >= 2 plexes) and
+# covariates, prcomp (centred, not scaled). Samples without a condition are left out.
+ptm_pca_compute <- function(cache, valid_pct = 50, is_tmt_ptm = FALSE, logger = message) {
+  ptm_mat     <- cache$ptm_abs_matrix
+  global_mat  <- cache$global_matrix
+  design_df   <- cache$design_df
+  cond_groups <- cache$cond_groups
+  if (is.null(ptm_mat) || ncol(ptm_mat) == 0) return(list(error = "PTM intensity matrix is empty."))
+  run_cond_map <- if (!is.null(design_df) && all(c("sample_name", "condition") %in% colnames(design_df)))
+    setNames(as.character(design_df$condition), as.character(design_df$sample_name))
+  else if (!is.null(cond_groups))
+    setNames(rep(names(cond_groups), vapply(cond_groups, length, integer(1))), unlist(cond_groups))
+  else setNames(colnames(ptm_mat), colnames(ptm_mat))
+  keep_ptm <- intersect(names(run_cond_map), colnames(ptm_mat))
+  if (length(keep_ptm) < ncol(ptm_mat)) {
+    logger(paste0("PTM PCA: Excluding ", ncol(ptm_mat) - length(keep_ptm),
+                  " unassigned sample(s) from PTM matrix before PCA."))
+    ptm_mat <- ptm_mat[, keep_ptm, drop = FALSE]
+  }
+  if (!is.null(global_mat) && ncol(global_mat) > 0)
+    global_mat <- global_mat[, intersect(names(run_cond_map), colnames(global_mat)), drop = FALSE]
+  filt <- function(mat) {
+    keep <- rowMeans(!is.na(mat) & is.finite(mat)) >= (valid_pct / 100)
+    mat  <- mat[keep, , drop = FALSE]
+    if (nrow(mat) == 0) return(NULL)
+    t(apply(mat, 1, function(r) {
+      if (!any(is.na(r))) return(r)
+      med <- median(r, na.rm = TRUE)
+      r[is.na(r) | !is.finite(r)] <- if (is.finite(med)) med else 0
+      r
+    }))
+  }
+  run_pc <- function(mat) {
+    mat_t <- t(mat)
+    pca   <- prcomp(mat_t, center = TRUE, scale. = FALSE)
+    list(pca = pca, mat_t = mat_t, var_pct = (pca$sdev^2) / sum(pca$sdev^2) * 100)
+  }
+  covs <- cache$covariates
+  bc <- function(m, label) {
+    bt <- NULL
+    if (isTRUE(is_tmt_ptm) && "mixture" %in% colnames(design_df)) {
+      mm <- setNames(as.character(design_df$mixture), as.character(design_df$sample_name))[colnames(m)]
+      if (!anyNA(mm) && length(unique(mm)) >= 2) bt <- mm
+    }
+    cnd <- run_cond_map[colnames(m)]; cnd[is.na(cnd)] <- "Unknown"
+    cc <- pca_display_correct(t(m), cnd, bt, covs,
+                              logger = function(x) logger(paste0("PTM PCA [", label, "]: ", x)))
+    cc$mat <- t(cc$mat); cc
+  }
+  ptm_f <- filt(ptm_mat)
+  if (is.null(ptm_f) || nrow(ptm_f) == 0)
+    return(list(error = paste0("No PTM sites survived the ", valid_pct,
+                               "% valid-values filter. Try lowering the threshold.")))
+  n_sites <- nrow(ptm_f); n_samps <- ncol(ptm_f)
+  if (n_samps < 3) return(list(error = "Need at least 3 samples to run PCA."))
+  cc_s  <- bc(ptm_f, "sites"); ptm_f <- cc_s$mat
+  pr    <- run_pc(ptm_f)
+  cond_vec <- run_cond_map[colnames(ptm_f)]; cond_vec[is.na(cond_vec)] <- "Unknown"
+  sc <- as.data.frame(pr$pca$x); sc$Sample <- colnames(ptm_f); sc$Group <- cond_vec
+  sc <- pca_add_covariate_cols(sc, covs, colnames(ptm_f))
+  out <- list(ptm_result = pr$pca, ptm_scores = sc, ptm_mat = pr$mat_t, ptm_var_pct = pr$var_pct,
+              n_sites_used = n_sites, n_samples = n_samps, cv_groups = split(colnames(ptm_f), cond_vec),
+              batch_corrected = isTRUE(cc_s$batch_removed), covariates_removed = isTRUE(cc_s$covariates_removed),
+              prot_result = NULL, prot_scores = NULL, prot_mat = NULL, n_prots_used = NULL)
+  if (!is.null(global_mat) && ncol(global_mat) > 0) {
+    gf <- filt(global_mat)
+    if (!is.null(gf) && nrow(gf) >= 2 && ncol(gf) >= 3) {
+      gf <- bc(gf, "global")$mat
+      gp <- run_pc(gf)
+      pc <- run_cond_map[colnames(gf)]; pc[is.na(pc)] <- "Unknown"
+      ps <- as.data.frame(gp$pca$x); ps$Sample <- colnames(gf); ps$Group <- pc
+      ps <- pca_add_covariate_cols(ps, covs, colnames(gf))
+      out$prot_result <- gp$pca; out$prot_scores <- ps; out$prot_mat <- gp$mat_t; out$n_prots_used <- nrow(gf)
+    } else logger("PTM PCA: Global protein data insufficient after filter \u2014 skipping.")
+  }
+  out
+}
+
+# DIA proteins: row-median fill, display correction for batch (batch_groups,
+# NULL when batch is not used) and covariates, prcomp (centred, not scaled).
+pca_compute_dia <- function(cache, cond_groups, batch_groups = NULL, logger = message) {
+  mat  <- cache$protein_matrix
+  grps <- cond_groups
+  cond_map <- setNames(rep(names(grps), vapply(grps, length, integer(1))), unlist(grps))
+  use_samps <- intersect(colnames(mat), unlist(grps))
+  mat <- mat[, use_samps, drop = FALSE]
+  # Row-median impute NAs
+  mat <- t(apply(mat, 1, function(r) {
+    med <- median(r, na.rm = TRUE)
+    r[is.na(r)] <- med
+    r
+  }))
+  mat <- mat[complete.cases(mat), , drop = FALSE]
+  n_prots <- nrow(mat)
+  batch_vec <- NULL
+  if (!is.null(batch_groups)) {
+    bat_map <- setNames(rep(names(batch_groups), vapply(batch_groups, length, integer(1))),
+                        unlist(batch_groups))
+    batch_vec <- unname(bat_map[colnames(mat)])
+  }
+  covs <- cache$covariates
+  cc <- pca_display_correct(t(mat), cond_map[colnames(mat)], batch_vec, covs, logger = logger)
+  unc <- pca_uncorrected(t(mat), cond_map[colnames(mat)], batch_vec, covs, cc)
+  mat <- t(cc$mat)
+  pca_res <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+  var_exp <- summary(pca_res)$importance[2, ] * 100
+  pca_df <- as.data.frame(pca_res$x[, 1:min(2, ncol(pca_res$x))])
+  pca_df$Sample <- rownames(pca_df)
+  pca_df$Group  <- cond_map[pca_df$Sample]
+  if (!is.null(batch_vec)) pca_df$Batch <- batch_vec
+  pca_df <- pca_add_covariate_cols(pca_df, covs, pca_df$Sample)
+  list(pca_result = pca_res, pca_scores = pca_df, pca_mat = t(mat),
+       cv_groups = lapply(grps, function(s) intersect(s, colnames(mat))), uncorrected = unc,
+       n_proteins = n_prots, n_samples = ncol(mat), n_input_samples = length(use_samps),
+       var_explained = var_exp, batch_removed = isTRUE(cc$batch_removed),
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
+# TMT proteins (limma routes): bridge (Norm) channels left out, proteins with a
+# value in every channel, plex and covariate display correction, prcomp.
+pca_compute_tmt <- function(cache, logger = message) {
+  lc  <- cache
+  ann <- lc$annotation_map
+  if (is.null(lc$conditions) || length(lc$conditions) < 2) return(list(error = "Need at least 2 conditions."))
+  pm <- lc$protein_matrix   # proteins x channels
+  use_chans <- ann$ColumnName[!ann$Condition %in% "Norm"]
+  use_chans <- intersect(use_chans, colnames(pm))
+  mat <- t(pm[, use_chans, drop = FALSE])  # samples x proteins
+  sample_groups <- ann$Condition[match(rownames(mat), ann$ColumnName)]
+  valid_cols <- colSums(is.na(mat)) == 0
+  mat <- mat[, valid_cols, drop = FALSE]
+  if (ncol(mat) < 2 || nrow(mat) < 3) return(list(error = "Too few valid proteins/samples."))
+  # Multi-plex: plex as batch for the display (an uncorrected PCA is kept)
+  mixture_vec <- ann$Mixture[match(rownames(mat), ann$ColumnName)]
+  n_plexes    <- length(unique(mixture_vec[!is.na(mixture_vec)]))
+  # See tmt_plex_correctable(): with the Norm channels dropped, a plex holding
+  # one sample cannot have its offset separated from that sample's own value.
+  plex_ok <- tmt_plex_correctable(mixture_vec)
+  if (n_plexes >= 2 && !plex_ok)
+    logger(paste0("plex batch correction skipped  -  at least one plex holds a single non-reference ",
+                  "channel (correction would set each such sample to its condition mean)."))
+  bt   <- if (n_plexes >= 2 && plex_ok) paste("Plex", mixture_vec) else NULL
+  covs <- lc$covariates
+  cc   <- pca_display_correct(mat, sample_groups, bt, covs, logger = logger)
+  unc  <- pca_uncorrected(mat, sample_groups, bt, covs, cc)
+  mat  <- cc$mat
+  pca_out   <- prcomp(mat, center = TRUE, scale. = FALSE)
+  scores_df <- as.data.frame(pca_out$x)
+  scores_df$Sample <- rownames(scores_df)
+  scores_df$Group  <- sample_groups
+  if (!is.null(bt)) scores_df$Batch <- bt
+  scores_df <- pca_add_covariate_cols(scores_df, covs, rownames(mat))
+  list(pca_result = pca_out, pca_scores = scores_df, pca_mat = mat,
+       cv_groups = split(rownames(mat), sample_groups), uncorrected = unc,
+       n_samples = nrow(mat), n_proteins = ncol(mat), n_plexes = n_plexes,
+       var_explained = summary(pca_out)$importance[2, ] * 100,
+       batch_removed = isTRUE(cc$batch_removed),
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
+# Label-free proteins (summary of the upload wizard): protein-level values,
+# complete cases on IP routes (ip_route), column-median fill of the rest,
+# batch (batch_groups, NULL when not used) and covariate display correction.
+pca_compute_lf <- function(cache, batch_groups = NULL, ip_route = FALSE, logger = message) {
+  pld <- cache$processed$ProteinLevelData
+  pld_wide <- tryCatch(
+    tidyr::pivot_wider(pld[, c("Protein", "RUN", "LogIntensities")],
+                       names_from = "RUN", values_from = "LogIntensities"),
+    error = function(e) NULL)
+  if (is.null(pld_wide)) return(list(error = "Cache pivot failed \u2014 try re-summarizing."))
+  proteins_v <- pld_wide$Protein
+  mat <- as.matrix(pld_wide[, -1])
+  rownames(mat) <- proteins_v
+  n_prots_raw <- nrow(mat)
+  # Run-to-label map from ProteinLevelData metadata
+  run_label_map <- unique(pld[, c("RUN", "GROUP", "SUBJECT")])
+  run_to_label <- setNames(as.character(run_label_map$SUBJECT), as.character(run_label_map$RUN))
+  run_to_group <- setNames(as.character(run_label_map$GROUP), as.character(run_label_map$RUN))
+  # IP/AP-MS: presence/absence IS the result, so complete cases, no filling
+  n_complete_case <- NA_integer_
+  if (isTRUE(ip_route)) {
+    mat <- mat[stats::complete.cases(mat), , drop = FALSE]
+    n_complete_case <- nrow(mat)
+    logger(paste0("IP complete-case selection \u2014 ", nrow(mat), " proteins (no imputation)"))
+  }
+  # Column-median (per-sample) fill for remaining NAs, on every route
+  n_imputed <- as.integer(sum(is.na(mat)))
+  for (ci in seq_len(ncol(mat))) {
+    na_m <- is.na(mat[, ci])
+    if (any(na_m)) mat[na_m, ci] <- median(mat[!na_m, ci], na.rm = TRUE)
+  }
+  if (n_imputed > 0L)
+    logger(paste0("column-median fill replaced ", n_imputed, " missing cell(s); these values",
+                  " reach prcomp and, when enabled, the batch model"))
+  valid_r <- rowSums(is.na(mat)) == 0 & rowSums(is.finite(mat)) == ncol(mat)
+  mat_clean <- mat[valid_r, , drop = FALSE]
+  if (nrow(mat_clean) < 3) return(list(error = "Too few valid proteins after filtering."))
+  batch_vec <- NULL
+  if (!is.null(batch_groups) && length(batch_groups) >= 2) {
+    cn_clean <- colnames(mat_clean)
+    # The batch groups name the uploaded sample columns; the summary uses its own
+    # run keys (e.g. "Cond1_Rep1"): translate with cache$design_df.
+    bg_remapped <- batch_groups
+    design_map  <- cache$design_df
+    if (!is.null(design_map) && all(c("sample", "sample_name") %in% colnames(design_map))) {
+      col_to_run <- setNames(design_map$sample_name, design_map$sample)
+      bg_remapped <- lapply(batch_groups, function(runs) {
+        mapped <- col_to_run[runs]
+        c(runs[is.na(mapped)], mapped[!is.na(mapped)])
+      })
+    }
+    batch_vec <- rep(NA_character_, length(cn_clean))
+    for (bl in names(bg_remapped)) batch_vec[cn_clean %in% bg_remapped[[bl]]] <- bl
+    if (any(is.na(batch_vec)) || length(unique(batch_vec)) < 2) {
+      logger(paste0("batch correction skipped (", sum(is.na(batch_vec)), " runs unmatched to any batch)"))
+      batch_vec <- NULL
+    }
+  }
+  # One display-only correction for batch and covariates; conditions kept
+  lab_cc <- run_to_label[colnames(mat_clean)]
+  lab_cc[is.na(lab_cc)] <- colnames(mat_clean)[is.na(lab_cc)]
+  grp_cc <- run_to_group[colnames(mat_clean)]
+  grp_cc[is.na(grp_cc)] <- "Unknown"
+  covs <- cache$covariates
+  cc <- pca_display_correct(t(mat_clean), grp_cc, batch_vec, covs, logger = logger)
+  unc <- pca_uncorrected(t(mat_clean), grp_cc, batch_vec, covs, cc, labels = lab_cc)
+  mat_clean <- t(cc$mat)
+  batch_applied <- isTRUE(cc$batch_removed)
+  if (batch_applied || isTRUE(cc$covariates_removed))
+    logger(paste0("removeBatchEffect applied (",
+                  if (batch_applied) paste0(length(unique(batch_vec)), " batches") else "",
+                  if (batch_applied && isTRUE(cc$covariates_removed)) ", " else "",
+                  if (isTRUE(cc$covariates_removed)) "covariates" else "", ")"))
+  cn <- colnames(mat_clean)
+  labels <- run_to_label[cn]
+  labels[is.na(labels)] <- cn[is.na(labels)]
+  groups_vec <- run_to_group[cn]
+  groups_vec[is.na(groups_vec)] <- "Unknown"
+  mat_t   <- t(mat_clean)
+  pca_out <- prcomp(mat_t, center = TRUE, scale. = FALSE)
+  pca_var <- (pca_out$sdev^2) / sum(pca_out$sdev^2) * 100
+  scores_df <- as.data.frame(pca_out$x)
+  scores_df$Sample <- labels
+  scores_df$Group  <- groups_vec
+  if (!is.null(batch_vec)) scores_df$Batch <- batch_vec
+  scores_df <- pca_add_covariate_cols(scores_df, covs, colnames(mat_clean))
+  list(pca_result = pca_out, pca_scores = scores_df, pca_mat = mat_t,
+       cv_groups = split(seq_len(nrow(scores_df)), groups_vec), uncorrected = unc,
+       n_samples = nrow(mat_t), n_proteins = ncol(mat_t), n_prots_input = n_prots_raw,
+       n_prots_after_filter = nrow(mat), n_prots_complete_case = n_complete_case,
+       n_imputed = n_imputed, var_explained = pca_var, batch_removed = batch_applied,
+       covariates_removed = if (isTRUE(cc$covariates_removed)) vapply(covs, `[[`, "", "name") else NULL)
+}
+
+# ── Wizard step (shared by the DIA, label-free, TMT and PTM upload wizards) ──
+# UI: call inside the wizard step; server: call once in the module.
+covariate_step_ui <- function(prefix, note = NULL) {
+  tagList(
+    tags$h5(class = "mt-3", "Covariates (optional)"),
+    tags$p(class = "small text-muted mb-2",
+      "Other things known about each sample that can change protein levels, such as sex, age or disease ",
+      "stage. OSMSS adds them to the statistical model, so the comparison between conditions is adjusted for ",
+      "them. Batch and pairing have their own settings. Each covariate costs statistical power: add only those ",
+      "you expect to matter, and not one that simply repeats the conditions.",
+      if (!is.null(note)) tags$span(class = "d-block mt-1", note)),
+    fluidRow(
+      column(5, textInput(paste0(prefix, "_cov_name"), NULL, placeholder = "Covariate name, e.g. Sex or Age")),
+      column(4, radioButtons(paste0(prefix, "_cov_type"), NULL, inline = TRUE,
+                             choices = c("Categories" = "categorical", "Numbers" = "numeric"))),
+      column(3, actionButton(paste0(prefix, "_cov_add"), "Add covariate", icon = icon("plus"),
+                             class = "btn-outline-primary btn-sm w-100"))),
+    uiOutput(paste0(prefix, "_cov_table")),
+    uiOutput(paste0(prefix, "_cov_status")),
+    # tells the server the step is on screen again, so the table is redrawn with the stored values
+    tags$script(HTML(sprintf(
+      "setTimeout(function(){ if (window.Shiny && Shiny.setInputValue) Shiny.setInputValue('%s_cov_shown', Date.now()); }, 50);",
+      prefix))))
+}
+
+# samples_fn / cond_fn: reactive functions giving the sample names and their
+# condition (same order). Returns list(get = function() current covariate set,
+# set = function(covs) restore, check = function() covariate_check() or NULL).
+# The value boxes are plain HTML inputs that send an edit event per keystroke;
+# the server keeps the values, and the table is redrawn from them whenever the
+# step is shown again (a wizard rebuilds its window on Back/Next, and Shiny
+# would otherwise re-bind empty boxes over the typed values).
+covariate_step_server <- function(input, output, prefix, samples_fn, cond_fn,
+                                  other_cols_fn = function() NULL, labels_fn = NULL) {
+  p     <- function(...) paste0(prefix, ...)
+  defs  <- reactiveVal(list())   # list(list(name, type))
+  vals  <- reactiveVal(list())   # name -> named character vector (sample -> value)
+
+  observeEvent(input[[p("_cov_add")]], {
+    nm <- trimws(input[[p("_cov_name")]] %||% "")
+    if (!nzchar(nm)) { showNotification("Give the covariate a name first.", type = "warning"); return() }
+    if (tolower(nm) %in% tolower(vapply(defs(), `[[`, "", "name"))) {
+      showNotification(paste0("There is already a covariate called ", nm, "."), type = "warning"); return() }
+    if (tolower(nm) %in% c("condition", "batch", "subject", "group")) {
+      showNotification(paste0("'", nm, "' is set elsewhere in the wizard; choose another name."), type = "warning"); return() }
+    defs(c(defs(), list(list(name = nm, type = input[[p("_cov_type")]] %||% "categorical"))))
+    updateTextInput(getDefaultReactiveDomain(), p("_cov_name"), value = "")
+  })
+  observeEvent(input[[p("_cov_del")]], {
+    nm <- input[[p("_cov_del")]]
+    defs(Filter(function(d) !identical(d$name, nm), defs()))
+    v <- vals(); v[[nm]] <- NULL; vals(v)
+  })
+  observeEvent(input[[p("_cov_edit")]], {
+    e <- input[[p("_cov_edit")]]
+    if (is.null(e$n) || is.null(e$s)) return()
+    v <- vals(); cur <- v[[e$n]] %||% character(0)
+    cur[[e$s]] <- as.character(e$v %||% ""); v[[e$n]] <- cur; vals(v)
+  })
+
+  current <- reactive({
+    s <- samples_fn(); v <- vals()
+    lapply(defs(), function(d) {
+      x <- unname((v[[d$name]] %||% character(0))[s]); x[is.na(x)] <- ""
+      list(name = d$name, type = d$type, values = setNames(trimws(x), s))
+    })
+  })
+
+  output[[p("_cov_table")]] <- renderUI({
+    input[[p("_cov_shown")]]                       # redraw each time the step is shown
+    d <- defs(); s <- samples_fn(); cd <- cond_fn()
+    if (!length(d) || !length(s)) return(NULL)
+    lab <- if (is.null(labels_fn)) s else labels_fn()
+    v0  <- isolate(vals())
+    js  <- sprintf("Shiny.setInputValue('%s', {n: this.dataset.cov, s: this.dataset.sample, v: this.value}, {priority: 'event'})",
+                   p("_cov_edit"))
+    hdr <- tags$tr(tags$th("Sample"), tags$th("Condition"),
+      lapply(d, function(x) tags$th(x$name, tags$span(class = "text-muted small",
+                                     if (identical(x$type, "numeric")) " (number)" else " (category)"),
+        tags$a(href = "#", class = "text-danger ms-1", title = "Remove this covariate",
+               onclick = sprintf("Shiny.setInputValue('%s', %s, {priority: 'event'}); return false;",
+                                 p("_cov_del"), jsonlite::toJSON(x$name, auto_unbox = TRUE)),
+               icon("xmark")))))
+    rows <- lapply(seq_along(s), function(i) {
+      tags$tr(tags$td(class = "small", lab[i]), tags$td(class = "small text-muted", cd[i]),
+        lapply(d, function(x) {
+          val <- (v0[[x$name]] %||% character(0))[s[i]]
+          tags$td(tags$input(type = "text", class = "form-control form-control-sm", style = "width: 110px;",
+                             value = if (length(val) && !is.na(val)) val else "",
+                             placeholder = if (identical(x$type, "numeric")) "e.g. 54" else "e.g. F",
+                             `data-cov` = x$name, `data-sample` = s[i], oninput = js))
+        }))
+    })
+    tags$div(style = "max-height: 320px; overflow-y: auto;",
+      tags$table(class = "table table-sm align-middle mb-1", tags$thead(hdr), tags$tbody(rows)))
+  })
+
+  chk <- reactive({
+    covs <- current(); if (!length(covs)) return(NULL)
+    covariate_check(covs, samples_fn(), cond_fn(), other_cols_fn())
+  })
+  output[[p("_cov_status")]] <- renderUI({
+    r <- chk(); if (is.null(r)) return(NULL)
+    if (!r$ok) return(tags$div(class = "alert alert-danger small py-2", icon("triangle-exclamation"),
+                               tags$b(" Covariates cannot be used yet: "), tags$ul(class = "mb-0", lapply(r$errors, tags$li))))
+    tags$div(class = paste("alert small py-2", if (length(r$warnings)) "alert-warning" else "alert-success"),
+      icon(if (length(r$warnings)) "triangle-exclamation" else "circle-check"),
+      paste0(" Covariates can be used (", r$df_residual, " degrees of freedom left for variability). "),
+      if (length(r$warnings)) r$warnings)
+  })
+
+  list(
+    get   = function() isolate(current()),
+    check = function() isolate(chk()),
+    set   = function(covs) {
+      vals(setNames(lapply(covs %||% list(), `[[`, "values"), vapply(covs %||% list(), `[[`, "", "name")))
+      defs(lapply(covs %||% list(), function(cv) list(name = cv$name, type = cv$type)))
+    })
+}
+
+
+# === DE RESULTS -> GSEA RANKED LIST ==========================================
+# Signed ranking metric for GSEA Pre-Ranked: sign(log2FC) x pi-score, where
+# pi-score = |log2FC| x -log10(adj. p) (BFDR for SAINT), taken from the engine
+# when it reports PiScore. Rows without a gene name are dropped; a gene listed
+# twice keeps its largest absolute score. Returns a named numeric vector sorted
+# from most up to most down, or NULL when nothing can be ranked.
+de_gsea_ranked_list <- function(df) {
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+  lfc <- df$log2FC %||% df$Log2FC
+  if (is.null(lfc)) return(NULL)
+  pi  <- if (!is.null(df$PiScore)) df$PiScore else
+         abs(lfc) * (-log10(pmax(df$adj.pvalue %||% df$AdjPvalue %||% df$AdjPValue, 1e-300)))
+  score <- sign(lfc) * pi
+  gene  <- df$GeneName %||% df$Gene
+  if (is.null(gene)) return(NULL)
+  keep  <- !is.na(gene) & nzchar(trimws(gene)) & is.finite(score)
+  gene  <- gene[keep]; score <- score[keep]
+  o     <- order(-abs(score)); gene <- gene[o]; score <- score[o]
+  dup   <- duplicated(gene); gene <- gene[!dup]; score <- score[!dup]
+  if (length(score) == 0) return(NULL)
+  sort(stats::setNames(score, gene), decreasing = TRUE)
+}
+
+# === GSEA AS LOGGED STEPS (OSMSS 4.0, A8) ====================================
+# Moved unchanged from the GSEA page (server_gsea.R) so that each run can be
+# recorded and written out as a script.
+
+# The app keeps its own copy of each gene-set collection (data/GSEA, named by
+# species and collection); a script run outside OSMSS has none and gets the
+# gene sets from msigdbr directly. Same msigdbr data, same result; a copy saved
+# by an older msigdbr can differ (the GSEA page logs the copy's date).
+gsea_cache_file <- function(cache_dir, species, db_species, collection, subcollection = NULL) {
+  sp_str  <- gsub(" ", "", species)
+  sub_str <- if (is.null(subcollection) || subcollection == "") "ALL" else gsub(":", "-", subcollection)
+  file.path(cache_dir, paste0("msigdb_", sp_str, "_db", db_species, "_", collection, "_", sub_str, ".rds"))
+}
+
+# MSigDB gene sets for a species and collection (msigdbr); the saved copy in
+# getOption("osmss.gsea_cache_dir") when there is one, unless refresh = TRUE.
+# NULL when none are found.
+gsea_gene_sets <- function(species = "Homo sapiens", db_species = "HS", collection = "H",
+                           subcollection = NULL, refresh = FALSE, logger = message) {
+  cache_dir  <- getOption("osmss.gsea_cache_dir")
+  cache_path <- if (!is.null(cache_dir)) gsea_cache_file(cache_dir, species, db_species, collection, subcollection)
+  if (!is.null(cache_path) && file.exists(cache_path) && !isTRUE(refresh)) {
+    cached <- tryCatch(readRDS(cache_path), error = function(e) {
+      logger(paste0("GSEA: Cache read failed (", e$message, ") \u2014 will re-download"))
+      NULL
+    })
+    if (!is.null(cached)) {
+      logger(paste0("GSEA: Using cached gene sets from ", cached$download_date))
+      gs <- cached$data
+      attr(gs, "osmss_source") <- list(saved = as.character(cached$download_date),
+                                       msigdbr = cached$msigdbr_version %||% NA_character_)
+      return(gs)
+    }
+  }
+  # Outside OSMSS (no saved copy): msigdbr downloads the gene sets on first use
+  # (internet needed) and keeps them for later runs.
+  .msig_v <- tryCatch(as.character(utils::packageVersion("msigdbr")), error = function(e) NA_character_)
+  gene_sets <- tryCatch({
+    args <- list(species = species)
+    if (db_species != "HS") args$db_species <- db_species
+    args$collection <- collection
+    if (!is.null(subcollection)) args$subcollection <- subcollection
+    suppressWarnings(do.call(msigdbr::msigdbr, args))
+  }, error = function(e) {
+    logger(paste0("!!! [GSEA] msigdbr error: ", e$message))
+    NULL
+  })
+  if (is.null(gene_sets) || nrow(gene_sets) == 0) return(NULL)
+  if (!is.null(cache_path)) tryCatch({
+    if (!dir.exists(dirname(cache_path))) dir.create(dirname(cache_path), recursive = TRUE)
+    saveRDS(list(data = gene_sets, download_date = Sys.Date(), msigdbr_version = .msig_v), cache_path)
+    logger(paste0("GSEA: Cached gene sets to ", cache_path))
+  }, error = function(e) {
+    logger(paste0("GSEA: Could not cache gene sets: ", e$message))
+  })
+  attr(gene_sets, "osmss_source") <- list(saved = NA_character_, msigdbr = .msig_v)
+  gene_sets
+}
+
+# What identifies a set of gene sets: how many, a checksum of the
+# set-gene pairs, and where they came from (the app's saved copy and the
+# msigdbr version that made it). Recorded with each GSEA run.
+gsea_gene_set_fingerprint <- function(gene_sets) {
+  t2g <- as.data.frame(gene_sets[, c("gs_name", "gene_symbol")])
+  src <- attr(gene_sets, "osmss_source") %||% list()
+  list(n_sets = length(unique(t2g$gs_name)), n_pairs = nrow(t2g), checksum = rlang::hash(t2g),
+       saved_copy_date = if (is.null(src$saved) || is.na(src$saved)) "none (downloaded for this run)" else src$saved,
+       msigdbr_version = if (is.null(src$msigdbr) || is.na(src$msigdbr)) "not recorded (copy saved before OSMSS 4.0)" else src$msigdbr)
+}
+
+# GSEA Pre-Ranked on a named, decreasingly sorted score vector:
+# clusterProfiler::GSEA, gene sets of 15-500 genes, BH-adjusted, 10 000
+# permutations, seed 42. Returns the clusterProfiler result, or list(error).
+# expect_gene_sets: the fingerprint (gsea_gene_set_fingerprint) of the gene sets
+# OSMSS used; a warning says so when the ones loaded here differ.
+gsea_run <- function(gene_list, species = "Homo sapiens", db_species = "HS", collection = "H",
+                     subcollection = NULL, refresh = FALSE, expect_gene_sets = NULL, logger = message) {
+  gene_sets <- gsea_gene_sets(species, db_species, collection, subcollection, refresh, logger)
+  if (is.null(gene_sets)) return(list(error = "No gene sets found for this species/category."))
+  if (!is.null(expect_gene_sets) &&
+      !identical(gsea_gene_set_fingerprint(gene_sets)$checksum, expect_gene_sets$checksum)) {
+    msg <- paste0("The gene sets loaded here differ from those OSMSS used (", expect_gene_sets$n_sets,
+                  " sets, saved ", expect_gene_sets$saved_copy_date %||% "?", " with msigdbr ",
+                  expect_gene_sets$msigdbr_version %||% "?", "): the results can differ.")
+    logger(msg); warning(msg, call. = FALSE)
+  }
+  term2gene <- gene_sets[, c("gs_name", "gene_symbol")]
+  n_sets    <- length(unique(term2gene$gs_name))
+  logger(paste0("GSEA: Loaded ", n_sets, " gene sets (", nrow(term2gene), " gene-set pairs)"))
+  set.seed(42)
+  gsea_res <- tryCatch({
+    suppressWarnings(clusterProfiler::GSEA(
+      geneList      = gene_list,
+      TERM2GENE     = term2gene,
+      minGSSize     = 15,
+      maxGSSize     = 500,
+      pvalueCutoff  = 1,
+      pAdjustMethod = "BH",
+      seed          = TRUE,
+      nPermSimple   = 10000,
+      verbose       = FALSE
+    ))
+  }, error = function(e) {
+    logger(paste0("!!! [GSEA] clusterProfiler error: ", e$message))
+    NULL
+  })
+  if (is.null(gsea_res)) return(list(error = "GSEA analysis failed. Check log for details."))
+  gsea_res
+}
+
+# A .rnk file (gene <tab> score, no header) as a ranked list: genes without a
+# name or score dropped, a repeated gene keeps its largest absolute score,
+# sorted from most up to most down.
+gsea_read_rnk <- function(path) {
+  rnk <- utils::read.delim(path, header = FALSE, stringsAsFactors = FALSE,
+                           col.names = c("Gene", "Score"))
+  rnk <- rnk[!is.na(rnk$Gene) & nchar(trimws(rnk$Gene)) > 0, ]
+  rnk <- rnk[is.finite(rnk$Score), ]   # also drops NA
+  rnk <- rnk[order(-abs(rnk$Score)), ]
+  rnk <- rnk[!duplicated(rnk$Gene), ]
+  sort(stats::setNames(rnk$Score, rnk$Gene), decreasing = TRUE)
+}
+
+# A .gct file (GCT 1.2) as an expression matrix, genes x samples.
+gsea_read_gct <- function(path) {
+  all_lines <- readLines(path, warn = FALSE)
+  if (!grepl("^#1\\.2", all_lines[1])) stop("Invalid GCT file: missing #1.2 header.")
+  data_text <- paste(all_lines[3:length(all_lines)], collapse = "\n")
+  gct_df <- utils::read.delim(text = data_text, header = TRUE, stringsAsFactors = FALSE,
+                              check.names = FALSE)
+  sample_cols <- setdiff(colnames(gct_df), c("NAME", "Description"))
+  expr_mat <- as.matrix(gct_df[, sample_cols, drop = FALSE])
+  rownames(expr_mat) <- gct_df$NAME
+  mode(expr_mat) <- "numeric"
+  expr_mat
+}
+
+# A .cls file as the samples' phenotype labels (a factor, levels in file order).
+gsea_read_cls <- function(path) {
+  cls_lines <- readLines(path, warn = FALSE)
+  cls_lines <- cls_lines[nchar(trimws(cls_lines)) > 0]
+  if (length(cls_lines) < 3) stop("Invalid .cls file: expected 3 lines.")
+  class_names <- strsplit(trimws(cls_lines[2]), "\\s+")[[1]]
+  class_names <- class_names[class_names != "#"]
+  label_indices <- as.integer(strsplit(trimws(cls_lines[3]), "\\s+")[[1]])
+  factor(class_names[label_indices + 1], levels = class_names)
+}
+
+# Ranked list from an expression matrix and two phenotypes: limma (second
+# level vs first), score sign(logFC) x -log10(P); genes with no finite score
+# dropped, a repeated gene keeps its first (highest) score.
+gsea_rank_expression <- function(expr_mat, labels, logger = message) {
+  safe_levels <- make.names(levels(factor(labels)))
+  group  <- factor(make.names(as.character(labels)), levels = safe_levels)
+  design <- stats::model.matrix(~ 0 + group)
+  colnames(design) <- levels(group)
+  contrast_str <- paste0(levels(group)[2], " - ", levels(group)[1])
+  contrast_mat <- limma::makeContrasts(contrasts = contrast_str, levels = design)
+  fit  <- limma::lmFit(expr_mat, design)
+  fit2 <- limma::contrasts.fit(fit, contrast_mat)
+  fit2 <- limma::eBayes(fit2)
+  tt   <- limma::topTable(fit2, number = Inf, sort.by = "none")
+  ranking   <- sign(tt$logFC) * (-log10(pmax(tt$P.Value, 1e-300)))
+  gene_list <- stats::setNames(ranking, rownames(expr_mat))
+  n_nonfinite <- sum(!is.finite(gene_list))
+  if (n_nonfinite > 0) {
+    gene_list <- gene_list[is.finite(gene_list)]
+    logger(paste0("GSEA: Dropped ", n_nonfinite,
+                  " genes with non-finite ranking (likely zero-variance rows)"))
+  }
+  gene_list <- sort(gene_list, decreasing = TRUE)
+  gene_list <- gene_list[!duplicated(names(gene_list))]
+  logger(paste0("GSEA: Computed ranking for ", length(gene_list), " genes"))
+  gene_list
+}
+
+# === WAITING SCREEN HELPERS ===================================================
+# Show, update and hide the full-page waiting screen (ui.R, async_task_overlay)
+# used by osmss_main_task() during long steps. Requires shinyjs (loaded above).
 
 show_async_overlay <- function(session, label = "Processing...", detail = "") {
-  shinyjs::html("async_task_label", label)
-  shinyjs::html("async_task_detail", detail)
+  shinyjs::html("async_task_label", htmltools::htmlEscape(label))
+  shinyjs::html("async_task_detail", htmltools::htmlEscape(detail))
+  set_async_overlay_progress(session, 0.03)
   shinyjs::show("async_task_overlay")
+}
+
+set_async_overlay_progress <- function(session, value, detail = NULL) {
+  if (!is.null(detail)) shinyjs::html("async_task_detail", htmltools::htmlEscape(detail))
+  shinyjs::runjs(sprintf(
+    "var b=document.getElementById('async_task_bar'); if(b){b.style.width='%d%%';}",
+    as.integer(round(100 * max(0, min(1, value))))))
 }
 
 hide_async_overlay <- function(session) {
@@ -7402,14 +12212,386 @@ hide_async_overlay <- function(session) {
   shinyjs::html("async_task_detail", "")
 }
 
-# === ASYNC COMPUTE FUNCTIONS ==================================================
-# Pure (side-effect-free) compute functions called from ExtendedTask workers.
+# === LONG STEPS IN THE MAIN PROCESS ==========================================
+# osmss_main_task(fun, label) runs fun(...) in this R process when $invoke(...)
+# is called from an observer, and keeps the interface of shiny::ExtendedTask
+# that the result observers use: $invoke(), $status(), $result().
+#   - The waiting screen (ui.R, async_task_overlay) shows `label`, a progress
+#     bar, and the latest step the compute function reports, through
+#     osmss_progress() or its log messages. These updates are sent to the
+#     browser at once, while R is still busy. The screen is always closed when
+#     the step ends, whether it succeeded or failed.
+#   - Any error, or a value that is not a list, becomes
+#     list(success = FALSE, error = <text>) so the result observer always runs
+#     and shows the error: the screen can no longer wait forever.
+#   - $result() is NULL until the first run ends, so observeEvent() ignores it;
+#     every run, even with an identical value, fires the observer again.
+osmss_main_task <- function(fun, label = "Working\u2026") {
+  result_rv <- shiny::reactiveVal(NULL)
+  state     <- "initial"
+  n_runs    <- 0L
+  invoke <- function(...) {
+    state <<- "running"
+    # An interrupted step (no error, no result) must not stay "running" and
+    # block its button for the rest of the session.
+    on.exit(if (identical(state, "running")) state <<- "error", add = TRUE)
+    session <- shiny::getDefaultReactiveDomain()
+    show_async_overlay(session, label, "Starting\u2026")
+    on.exit(hide_async_overlay(session), add = TRUE)
+    v <- 0.03
+    step <- function(detail, value = NA_real_) {
+      detail <- trimws(gsub("^(\\[[^]]*\\]|>+ *[A-Z ]+:)\\s*", "", detail))
+      detail <- trimws(gsub("\\s*\\([A-Za-z0-9_.]+_[A-Za-z0-9_.]+\\)", "", detail))  # drop "(function_name)"
+      if (!nzchar(detail)) return(invisible(NULL))
+      v <<- if (is.finite(value)) max(v, min(value, 0.98)) else max(v, v + (0.9 - v) * 0.12)
+      try(set_async_overlay_progress(session, v, substr(detail, 1, 90)), silent = TRUE)
+      invisible(NULL)
+    }
+    out <- tryCatch(
+      withCallingHandlers(
+        fun(...),
+        osmss_progress = function(c) step(conditionMessage(c), c$value),
+        message        = function(m) step(conditionMessage(m))
+      ),
+      error = function(e) list(success = FALSE, error = conditionMessage(e),
+                               messages = character(0)),
+      interrupt = function(e) list(success = FALSE, error = "the step was interrupted",
+                                   messages = character(0))
+    )
+    if (!is.list(out)) out <- list(success = FALSE, messages = character(0),
+                                   error = "the step ended without a result")
+    state  <<- if (isTRUE(out$success)) "success" else "error"
+    n_runs <<- n_runs + 1L
+    result_rv(list(run = n_runs, value = out))
+    invisible(out)
+  }
+  list(
+    invoke = invoke,
+    status = function() state,
+    result = function() { r <- result_rv(); if (is.null(r)) NULL else r$value }
+  )
+}
+
+# osmss_progress("Fitting the model") names the current step of a long
+# computation. Inside osmss_main_task() it updates the progress bar (value, if
+# given, is the fraction done, 0-1); anywhere else it does nothing.
+osmss_progress <- function(detail, value = NA_real_) {
+  signalCondition(structure(
+    class = c("osmss_progress", "condition"),
+    list(message = detail, call = NULL, value = value)))
+  invisible(NULL)
+}
+
+# === STEP LOG (OSMSS 4.0, reviewer point A8) =================================
+# Every step that turns the input file into a result is recorded as it runs:
+# the OSMSS function, the choices passed to it, which earlier step's output it
+# used, and a fingerprint of each input file (checksum, size, columns; never
+# its name or path). The log travels with saved experiments; the Script tab
+# writes it out as R code, and osmss_replay() reruns it, so the script is what
+# ran, not a description of it. Randomness: functions that use random numbers
+# set a fixed seed themselves (42, or the seed stored with the result).
+#
+# A log is list(osmss_version, created, session = list(R, packages),
+#               files = list(input_1 = fingerprint, ...), steps = list(step, ...)).
+# A step is list(id, fn, args, from, result_hash, time). `from` maps argument
+# names to osmss_ref(step id, path within that step's result).
+
+osmss_log_new <- function() {
+  # every package loaded in this session (the script lists the ones it uses)
+  pk <- sort(setdiff(loadedNamespaces(), c("base", "stats", "utils", "methods", "graphics", "grDevices", "datasets")))
+  list(osmss_version = OSMSS_VERSION, created = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+       session = list(R = paste(R.version$major, R.version$minor, sep = "."),
+                      packages = vapply(pk, function(p) as.character(utils::packageVersion(p)), "")),
+       files = list(), steps = list())
+}
+
+# Where an argument's value comes from: a step's result, or a part of it
+# (osmss_ref("de", "result_df", "Protein") is that step's result$result_df$Protein).
+osmss_ref <- function(step, ...) structure(list(step = step, path = c(...)), class = "osmss_ref")
+# An input file, by its role in the log (input_1, input_2, ...), never its name.
+osmss_input <- function(key) structure(list(input = key), class = "osmss_input")
+
+osmss_file_fingerprint <- function(path, role) {
+  first <- tryCatch(readLines(path, n = 1L, warn = FALSE), error = function(e) "")
+  sep   <- tryCatch(header_separator(first), error = function(e) "\t")
+  list(role = role, md5 = unname(tools::md5sum(path)), bytes = unname(file.size(path)),
+       n_columns = length(strsplit(first, sep, fixed = TRUE)[[1]]),
+       extension = tolower(tools::file_ext(path)))
+}
+
+# What differs per computer, session or run does not count towards the
+# fingerprint: list elements named "..._path" (a file location a result keeps
+# for a later step) and "timestamp" (when a step ran, kept in provenance).
+.osmss_hash_strip <- function(x) {
+  if (!is.list(x) || is.data.frame(x)) return(x)
+  if (!is.null(names(x))) x <- x[!grepl("_path$|^timestamp$", names(x))]
+  for (i in seq_along(x)) if (is.list(x[[i]]) && !is.data.frame(x[[i]])) x[i] <- list(.osmss_hash_strip(x[[i]]))
+  x
+}
+.osmss_hash <- function(x) tryCatch(rlang::hash(.osmss_hash_strip(x)), error = function(e) NA_character_)
+
+# Copies a page keeps of a long computation so it is not redone (the phospho
+# k-NN imputation): not part of the data a step passes on.
+.OSMSS_MEMO_FIELDS <- c("ptm_abs_matrix_imputed", "global_matrix_imputed", "impute_stats", "ptm_impute_cap")
+.osmss_strip_memo <- function(x) {
+  if (is.list(x) && !is.data.frame(x) && !is.null(names(x))) x[setdiff(names(x), .OSMSS_MEMO_FIELDS)] else x
+}
+
+# Steps that depend on `id`, directly or through other steps.
+.osmss_log_dependents <- function(steps, id) {
+  out <- character(0); frontier <- id
+  while (length(frontier)) {
+    nxt <- character(0)
+    for (s in steps) {
+      srcs <- vapply(s$from, function(r) r$step, "")
+      if (any(srcs %in% frontier) && !(s$id %in% out)) nxt <- c(nxt, s$id)
+    }
+    out <- c(out, nxt); frontier <- nxt
+  }
+  unique(out)
+}
+
+# Runs fn(args) and records it in rv[[key]]. `from` names the arguments whose
+# value is (part of) an earlier step's result: they are run with the value
+# given in args but recorded as a reference. A step with the same id replaces
+# the earlier one and removes the steps that used it, unless nothing changed.
+# Without a log in rv[[key]] (no file was read in this dataset, e.g. a saved
+# experiment from before 4.0) the step runs but is not recorded.
+# memo: arguments passed to fn but not recorded, because they only save work
+# (results computed earlier that fn would otherwise compute itself); the result
+# must not depend on them. The script runs without them.
+osmss_step <- function(rv, key, id, fn, args = list(), from = list(), logger = NULL, memo = list()) {
+  f <- get(fn, mode = "function")
+  run_args <- c(args, memo)
+  if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+  if (!is.null(logger) && "logger_fn" %in% names(formals(f)) && is.null(run_args$logger_fn))
+    run_args$logger_fn <- logger
+  res <- do.call(f, run_args)
+  # A step that failed (returned an error instead of a result) is not recorded,
+  # and nothing is recorded without a log: a log starts with reading a file.
+  if (is.list(res) && (!is.null(res[["error"]]) || identical(res[["success"]], FALSE))) return(res)
+  if (is.null(shiny::isolate(rv[[key]]))) return(res)
+  rec <- list(id = id, fn = fn, args = args[setdiff(names(args), names(from))],
+              from = from, result_hash = .osmss_hash(res),
+              time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  # fingerprints of the result's tables, so a later step given one of them can be checked
+  if (is.list(res) && !is.data.frame(res) && !is.null(names(res))) {
+    tb <- names(res)[vapply(res, function(x) is.data.frame(x) || is.matrix(x), logical(1))]
+    if (length(tb)) rec$part_hashes <- lapply(stats::setNames(tb, tb), function(n) .osmss_hash(res[[n]]))
+  }
+  # Check each link: the value passed must be the recorded result of the step
+  # it is said to come from (whole results only; memo copies kept for speed are
+  # left out). A mismatch is kept in the log and shown in the script.
+  .lg  <- shiny::isolate(rv[[key]])
+  .sid <- vapply(.lg$steps, `[[`, "", "id")
+  # A source step that is no longer in the log (the data were summarized again
+  # since): the result is not from the recorded data, so it is not recorded.
+  gone <- unique(vapply(from, function(r) r$step, ""))
+  gone <- gone[!gone %in% .sid]
+  if (length(gone)) {
+    if (!is.null(logger)) logger(paste0("[Step log] ", id, ": not recorded; it uses ", paste(gone, collapse = ", "),
+                                        ", which is no longer in the step record (the data changed since)."))
+    return(res)
+  }
+  bad <- character(0)
+  for (nm in names(from)) {
+    r <- from[[nm]]
+    if (!(r$step %in% .sid) || is.null(args[[nm]])) next
+    src  <- .lg$steps[[match(r$step, .sid)]]
+    want <- if (!length(r$path)) src$result_hash
+            else if (length(r$path) == 1L) src$part_hashes[[r$path]]   # a table of that result
+    if (is.null(want)) next
+    if (!identical(.osmss_hash(.osmss_strip_memo(args[[nm]])), want))
+      bad <- c(bad, paste0(nm, " (from ", r$step, if (length(r$path)) paste0(", ", paste(r$path, collapse = "$")), ")"))
+  }
+  if (length(bad)) {
+    rec$link_mismatch <- bad
+    if (!is.null(logger)) logger(paste0("[Step log] ", id, ": ", paste(bad, collapse = ", "),
+                                        " differs from the recorded step result."))
+  }
+  big <- names(rec$args)[vapply(rec$args, function(a) utils::object.size(a) > 2e5, logical(1))]
+  if (length(big) && !is.null(logger))
+    logger(paste0("[Step log] ", id, ": argument(s) ", paste(big, collapse = ", "),
+                  " recorded as data, not as a step: the script will be large."))
+  # packages loaded since the log began (a page's own, e.g. e1071, clusterProfiler):
+  # their versions as they were when this step ran
+  .lg <- osmss_log_add(.lg, rec)
+  pk  <- setdiff(loadedNamespaces(), c(names(.lg$session$packages), "base", "stats", "utils", "methods",
+                                       "graphics", "grDevices", "datasets"))
+  if (length(pk)) .lg$session$packages <- c(.lg$session$packages,
+    vapply(sort(pk), function(p) tryCatch(as.character(utils::packageVersion(p)), error = function(e) NA_character_), ""))
+  shiny::isolate(rv[[key]] <- .lg)
+  res
+}
+
+osmss_log_add <- function(log, rec) {
+  if (is.null(log)) log <- osmss_log_new()
+  ids <- vapply(log$steps, `[[`, "", "id")
+  old <- match(rec$id, ids)
+  if (!is.na(old)) {
+    same <- identical(log$steps[[old]][c("fn", "args", "from", "result_hash", "link_mismatch")],
+                      rec[c("fn", "args", "from", "result_hash", "link_mismatch")])
+    if (same) return(log)
+    drop <- c(rec$id, .osmss_log_dependents(log$steps, rec$id))
+    log$steps <- log$steps[!(ids %in% drop)]
+  }
+  log$steps[[length(log$steps) + 1L]] <- rec
+  log
+}
+
+# Reads an input file as a logged step. Returns list(result, log): the read
+# usually starts a new dataset, and the caller stores the log after resetting
+# the previous one (pass `log` to add a second file of the same dataset). The
+# file argument becomes input_N; the file's fingerprint (no name, no path) is
+# kept in log$files.
+# more_files: other file arguments of the same call, as
+# list(<argument> = list(path = ..., role = ...)) (e.g. MaxQuant's evidence.txt).
+osmss_run_read <- function(log = NULL, id, fn, path, role, file_arg = "file_path",
+                           args = list(), more_files = list(), logger = NULL, precomputed = NULL) {
+  if (is.null(log)) log <- osmss_log_new()
+  f <- get(fn, mode = "function")
+  all_files <- c(stats::setNames(list(list(path = path, role = role)), file_arg), more_files)
+  # `precomputed`: what fn(...) returns for these files, already built at upload by the
+  # same calls, so the files are not read a second time. The self-test's script
+  # replay reads the files again and fails if it differs.
+  res <- if (!is.null(precomputed)) precomputed else {
+    run_args <- c(lapply(all_files, `[[`, "path"), args)
+    if (!is.null(logger) && "logger" %in% names(formals(f))) run_args$logger <- logger
+    do.call(f, run_args)
+  }
+  file_refs <- list()
+  # An argument may hold several files (e.g. one per TMT plex): each is an input.
+  for (a in names(all_files)) {
+    pths <- all_files[[a]]$path; keys <- character(0)
+    for (j in seq_along(pths)) {
+      role <- all_files[[a]]$role
+      if (length(pths) > 1L) role <- paste0(role, ", file ", j, " of ", length(pths))
+      fp  <- osmss_file_fingerprint(pths[[j]], role)
+      hit <- which(vapply(log$files, function(x) identical(x$md5, fp$md5) && identical(x$role, fp$role), logical(1)))
+      k   <- if (length(hit)) names(log$files)[hit[1]] else paste0("input_", length(log$files) + 1L)
+      log$files[[k]] <- fp
+      keys <- c(keys, k)
+    }
+    file_refs[[a]] <- osmss_input(keys)
+  }
+  rec <- list(id = id, fn = fn, args = c(file_refs, args),
+              from = list(), result_hash = .osmss_hash(res),
+              time = format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+  list(result = res, log = osmss_log_add(log, rec))
+}
+
+# The steps needed for step `id`, in the order they ran.
+osmss_log_chain <- function(log, id) {
+  steps <- log$steps; ids <- vapply(steps, `[[`, "", "id")
+  need <- id; todo <- id
+  while (length(todo)) {
+    s <- steps[[match(todo[1], ids)]]; todo <- todo[-1]
+    if (is.null(s)) next
+    srcs <- setdiff(unique(vapply(s$from, function(r) r$step, "")), need)
+    need <- c(need, srcs); todo <- c(todo, srcs)
+  }
+  steps[ids %in% need]
+}
+
+# Reruns the log (or the chain behind step `upto`) on the given files, named
+# by their input keys: osmss_replay(log, c(input_1 = "path/report.tsv")).
+# Returns the results by step id; with check = TRUE, also whether each result
+# equals the one recorded (by hash, then numerically with all.equal).
+osmss_replay <- function(log, files, upto = NULL, check = TRUE, logger = function(...) NULL) {
+  steps <- if (is.null(upto)) log$steps else osmss_log_chain(log, upto)
+  for (k in names(log$files)) {
+    if (!k %in% names(files)) next
+    md5 <- unname(tools::md5sum(files[[k]]))
+    if (!identical(md5, log$files[[k]]$md5))
+      warning(k, " (", log$files[[k]]$role, ") is not the file that was analysed (checksum differs).")
+  }
+  res <- list(); same <- logical(0)
+  for (s in steps) {
+    a <- lapply(s$args, function(v) if (inherits(v, "osmss_input")) unname(unlist(files[v$input])) else v)
+    for (nm in names(s$from)) {
+      r <- s$from[[nm]]; v <- res[[r$step]]
+      for (p in r$path) v <- v[[p]]
+      a[[nm]] <- v
+    }
+    f <- get(s$fn, mode = "function")
+    if ("logger" %in% names(formals(f))) a$logger <- logger
+    res[[s$id]] <- do.call(f, a)
+    if (check) same[s$id] <- identical(.osmss_hash(res[[s$id]]), s$result_hash)
+  }
+  attr(res, "same_as_recorded") <- same
+  res
+}
+
+# DIA batch groups saved before 4.0 hold names like "Control1" (unlist() names of
+# the condition groups) instead of the sample names; map them back.
+dia_repair_batch_groups <- function(batch_groups, cond_groups) {
+  if (is.null(batch_groups) || is.null(cond_groups)) return(batch_groups)
+  smp <- unlist(cond_groups)
+  if (all(unlist(batch_groups) %in% smp)) return(batch_groups)
+  lapply(batch_groups, function(m) { v <- unname(smp[m]); ifelse(is.na(v), m, v) })
+}
+
+# Pages that work on a summary (QC, PCA, heatmap, trends, GSEA): the log of the
+# data they use, and the step whose result is that summary.
+OSMSS_ROUTE_LOG <- c(dia = "dia_step_log", lf_dda = "lf_step_log", tmt = "tmt_step_log",
+                     dia_ptm = "dia_ptm_step_log", tmt_ptm = "dia_ptm_step_log")
+.osmss_summary_candidates <- function(route)
+  switch(route, dia = c("covariates", "advanced", "summarize"), lf_dda = c("gene names", "finish"),
+         tmt = c("covariates", "finish"), dia_ptm = , tmt_ptm = c("covariates", "advanced", "summarize"),
+         character(0))
+osmss_summary_step <- function(log, route) {
+  ids  <- vapply(log$steps %||% list(), `[[`, "", "id")
+  cand <- .osmss_summary_candidates(route)
+  hit <- intersect(cand, ids)
+  if (length(hit)) hit[1] else NULL
+}
+# Of the candidate steps (in order of preference) in the log, the one whose
+# recorded result is `value` (the data a page or test is given); the first
+# candidate present when none matches (the link check then reports it).
+osmss_source_step <- function(log, candidates, value) {
+  ids  <- vapply(log$steps %||% list(), `[[`, "", "id")
+  cand <- intersect(candidates, ids)
+  if (!length(cand)) return(NULL)
+  if (length(cand) > 1L && !is.null(value)) {
+    h <- .osmss_hash(.osmss_strip_memo(value))
+    for (cid in cand) if (identical(log$steps[[match(cid, ids)]]$result_hash, h)) return(cid)
+  }
+  cand[1]
+}
+# Runs a page's analysis fn(args) as a logged step on the summary of `route`
+# (args[[cache_arg]] must be that summary). Returns list(result, key, id): key
+# and id name the step for the Script tab, NULL when the summary has no log
+# (then the analysis runs as before, unrecorded).
+osmss_page_step <- function(rv, route, id, fn, args, cache_arg = "cache", logger = NULL, memo = list()) {
+  key <- if (!is.null(route) && route %in% names(OSMSS_ROUTE_LOG)) OSMSS_ROUTE_LOG[[route]] else NULL
+  src <- if (!is.null(key) && !is.null(osmss_summary_step(shiny::isolate(rv[[key]]), route)))
+    osmss_source_step(shiny::isolate(rv[[key]]), .osmss_summary_candidates(route), args[[cache_arg]]) else NULL
+  if (is.null(src)) {
+    f <- get(fn, mode = "function")
+    if (!is.null(logger) && "logger" %in% names(formals(f))) args$logger <- logger
+    return(list(result = do.call(f, c(args, memo)), key = NULL, id = NULL))
+  }
+  res <- osmss_step(rv, key, id, fn, args = args,
+                    from = stats::setNames(list(osmss_ref(src)), cache_arg), logger = logger, memo = memo)
+  ok <- !(is.list(res) && (!is.null(res[["error"]]) || identical(res[["success"]], FALSE)))
+  list(result = res, key = if (ok) key else NULL, id = if (ok) id else NULL)
+}
+
+# Small helper steps for what the app used to do inline, so they can be logged.
+# Covariates travel with the summary (they do not change the values).
+osmss_set_covariates <- function(cache, covariates) {
+  cache$covariates <- if (length(covariates)) covariates else NULL
+  cache
+}
+
+# === COMPUTE FUNCTIONS FOR LONG STEPS =========================================
+# Pure (side-effect-free) compute functions run through osmss_main_task().
 # They accept plain-R arguments (no reactiveValues) and return named lists.
 
 # compute_proda_de -------------------------------------------------------------
 # Runs the full ProDA probabilistic-dropout DE pipeline on a pre-built protein
 # matrix cache. Returns list(success, error, result_df, plot_data, acc_to_gene,
-# provenance, messages). Called from a future_promise() inside proda_de_task.
+# provenance, messages). Run through osmss_main_task() as proda_de_task.
 compute_proda_de <- function(
     cache,
     ctrl_label,
@@ -7432,8 +12614,7 @@ compute_proda_de <- function(
 
   # proDA initialises missing cells with rnorm() and sets no seed of its own
   # (proDA.R: Y_compl[is.na(Y)] <- rnorm(...)), so the same input returns
-  # different p-values on every run. Declared as a local, not a package-level
-  # constant, so it is captured when this function is sent to a future worker.
+  # different p-values on every run.
   .proda_seed <- 42L
 
   design_df      <- cache$design_df
@@ -7539,6 +12720,36 @@ compute_proda_de <- function(
                      .n_contrast_empty_removed,
                      " protein(s) with no observation in either ", ctrl_label,
                      " or ", cond_label, "; ", nrow(mat_sub), " retained"))
+  }
+  # OSMSS 4.0 advanced setting: a minimum share of samples with a value in BOTH
+  # compared conditions (default: none; proDA models the missing values).
+  .n_adv_cutoff_removed <- 0L
+  .adv_removed_df <- NULL
+  .adv_frac <- cache$advanced$min_valid_frac
+  if (!is.null(.adv_frac) && length(.ev_ctrl_samps) && length(.ev_cond_samps)) {
+    .k_ctrl <- ceiling(.adv_frac * length(.ev_ctrl_samps))
+    .k_cond <- ceiling(.adv_frac * length(.ev_cond_samps))
+    .keep_adv <- rowSums(!is.na(mat_sub[, .ev_ctrl_samps, drop = FALSE])) >= .k_ctrl &
+                 rowSums(!is.na(mat_sub[, .ev_cond_samps, drop = FALSE])) >= .k_cond
+    .n_adv_cutoff_removed <- as.integer(sum(!.keep_adv))
+    if (.n_adv_cutoff_removed > 0L) {
+      .rm <- rownames(mat_sub)[!.keep_adv]
+      .adv_removed_df <- data.frame(
+        Protein = .rm,
+        Gene    = unname(ifelse(is.na(acc_to_gene[.rm]), "", acc_to_gene[.rm])),
+        check.names = FALSE, stringsAsFactors = FALSE)
+      .adv_removed_df[[paste0(ctrl_label, " (samples with a value)")]] <- paste0(
+        rowSums(!is.na(mat_sub[.rm, .ev_ctrl_samps, drop = FALSE])), "/", length(.ev_ctrl_samps))
+      .adv_removed_df[[paste0(cond_label, " (samples with a value)")]] <- paste0(
+        rowSums(!is.na(mat_sub[.rm, .ev_cond_samps, drop = FALSE])), "/", length(.ev_cond_samps))
+      .adv_removed_df$Reason <- paste0("fewer than ", round(100 * .adv_frac),
+                                       "% of the samples of a compared condition have a value (advanced cutoff)")
+    }
+    if (!any(.keep_adv)) stop("No protein has values in at least ", round(100 * .adv_frac),
+                              "% of the samples of both conditions (advanced setting).")
+    mat_sub <- mat_sub[.keep_adv, , drop = FALSE]
+    logger_fn(paste0("[ProDA] Advanced cutoff (", round(100 * .adv_frac), "% in both conditions): removed ",
+                     .n_adv_cutoff_removed, " protein(s); ", nrow(mat_sub), " retained"))
   }
 
   logger_fn(paste0("[ProDA] Fitting model: ", nrow(mat_sub), " proteins \u00d7 ",
@@ -7785,11 +12996,29 @@ compute_proda_de <- function(
     else if (subject_in_model)             ~ subject + condition
     else                                   ~ condition
   }
+  # ── Covariates from the upload wizard (OSMSS 4.0, reviewer point A3) ─────
+  # Added as numeric model columns (dummies for categories, centred numbers);
+  # dropped with a reason when confounded for the samples fitted here.
+  .cov_res <- list(used = NULL, dropped = NULL)
+  if (length(cache$covariates)) {
+    .mm0 <- tryCatch(stats::model.matrix(design_formula, data = design_sub), error = function(e) NULL)
+    if (!is.null(.mm0)) {
+      .cov_res <- covariate_add_to_design(.mm0, cache$covariates, as.character(design_sub$sample_name),
+                                          logger = function(m) logger_fn(paste0("[ProDA] ", m)))
+      if (length(.cov_res$used)) {
+        .cm <- covariate_model_columns(cache$covariates, as.character(design_sub$sample_name))
+        for (.cn in colnames(.cm)) design_sub[[.cn]] <- unname(.cm[, .cn])
+        design_formula <- stats::update(design_formula,
+                                        stats::as.formula(paste("~ . +", paste(colnames(.cm), collapse = " + "))))
+      }
+    }
+  }
   logger_fn(paste0("[ProDA] Formula: ", deparse(design_formula),
                    if (is_factorial) paste0(" (",
                      if (use_interaction) "interaction" else "additive", ")") else ""))
 
   # ── Fit (phase 1: full moderated) ─────────────────────────────────────────
+  osmss_progress("Fitting the proDA model (the slowest step)", 0.3)
   fit <- tryCatch(
     .proda_fit(mat_sub, design_sub, design = design_formula,
                moderate_loc = TRUE, moderate_var = TRUE),
@@ -8026,6 +13255,7 @@ compute_proda_de <- function(
   })
 
   # ── Build result table ─────────────────────────────────────────────────────
+  osmss_progress("Building the result table", 0.9)
   build_result <- tryCatch({
     n_res     <- nrow(proda_res)
     all_prots <- as.character(proda_res$name)
@@ -8155,6 +13385,8 @@ compute_proda_de <- function(
          n_cond           = n_cond,
          batch_in_model   = batch_in_model,
          subject_in_model = subject_in_model,
+         covariates_used    = .cov_res$used,
+         covariates_dropped = .cov_res$dropped,
          n_zero_obs_ctrl    = sum(round(ctrl_detect * n_ctrl) == 0L),
          n_zero_obs_cond    = sum(round(cond_detect * n_cond) == 0L),
          n_test_proda_wald  = sum(test_source == "proda_wald"),
@@ -8300,6 +13532,10 @@ compute_proda_de <- function(
     factorial_f2         = if (isTRUE(is_factorial)) fd$f2_name %||% "" else character(),
     expect_mnar          = isTRUE(expect_mnar),
     ebn_fallback         = isTRUE(cache$ebn_fallback),
+    covariates_used      = build_result$covariates_used,
+    covariates_dropped   = build_result$covariates_dropped,
+    advanced             = cache$advanced,
+    n_adv_cutoff_removed = .n_adv_cutoff_removed,
     subject_pairing_used = isTRUE(build_result$subject_in_model),
     subject_n            = if (isTRUE(build_result$subject_in_model) &&
                                 "subject" %in% colnames(design_sub))
@@ -8330,6 +13566,7 @@ compute_proda_de <- function(
     plot_data   = build_result$plot_data,
     acc_to_gene = acc_to_gene,
     provenance  = provenance,
+    adv_cutoff_removed = .adv_removed_df,
     messages    = msgs
   )
 }
@@ -8407,6 +13644,15 @@ compute_lf_summarization <- function(
     return(list(success = FALSE, error = result$error, messages = msgs))
   }
 
+  # The log2 matrix as it came in, before OSMSS normalized it (QC page),
+  # restricted to the proteins and samples of the summarized matrix.
+  if (is.matrix(protein_matrix) && is.matrix(result$protein_matrix)) {
+    .r <- intersect(rownames(result$protein_matrix), rownames(protein_matrix))
+    .c <- intersect(colnames(result$protein_matrix), colnames(protein_matrix))
+    if (length(.r) > 1L && length(.c) > 1L)
+      result$protein_matrix_before_norm <- protein_matrix[.r, .c, drop = FALSE]
+  }
+
   # ── Replicate quality flag ─────────────────────────────────────────────────
   rep_quality_flag <- local({
     pm        <- result$protein_matrix
@@ -8475,10 +13721,64 @@ compute_lf_summarization <- function(
 }
 
 # compute_saint_de -------------------------------------------------------------
-# Runs the SAINTexpress DE pipeline in a background worker.
+# Runs the SAINTexpress DE pipeline (through osmss_main_task, saint_de_task).
 # All file I/O uses temp dirs (no reactive state needed).
 # Returns list(success, error, result_df, plot_data, acc_to_gene,
 #              provenance, messages).
+# SAINTexpress input (pulldown experiments): the bait and control columns,
+# proteins measured in fewer than 2 of them left out, the bait's own protein
+# left out of the preys, intensities back on the linear scale (scaled so the
+# largest is at most 1e8; detected values below 1 set to 1; undetected left
+# out). Returns the three SAINTexpress tables (bait, prey, interaction) and the
+# filtered protein matrix. saint_write_input() writes them as SAINTexpress reads them.
+saint_prepare_input <- function(cache, ctrl_cols, cond_cols, bait_gene) {
+  protein_matrix <- cache$protein_matrix
+  all_cols <- c(ctrl_cols, cond_cols)
+  miss <- setdiff(all_cols, colnames(protein_matrix))
+  if (length(miss)) return(list(error = paste0("Columns not found in matrix: ", paste(miss, collapse = ", "))))
+  pm_sub   <- protein_matrix[, all_cols, drop = FALSE]
+  zero_var <- apply(pm_sub, 1, function(r) length(r[!is.na(r)]) < 2)
+  if (sum(!zero_var) < 5) return(list(error = "Too few variable proteins for SAINT analysis."))
+  pm  <- pm_sub[!zero_var, , drop = FALSE]
+  out_matrix <- pm
+  a2g <- cache$acc_to_gene
+  preys      <- rownames(pm)
+  gene_names <- a2g[preys]
+  gene_names[is.na(gene_names) | gene_names == ""] <- preys[is.na(gene_names) | gene_names == ""]
+  bait_prey_idx <- which(gene_names == bait_gene)
+  if (length(bait_prey_idx) > 0) {
+    pm <- pm[-bait_prey_idx, , drop = FALSE]; preys <- preys[-bait_prey_idx]; gene_names <- gene_names[-bait_prey_idx]
+  }
+  bait <- data.frame(IP = c(cond_cols, ctrl_cols), Bait = bait_gene,
+                     Type = c(rep("T", length(cond_cols)), rep("C", length(ctrl_cols))), stringsAsFactors = FALSE)
+  prey <- data.frame(Accession = preys, Length = 1000L, GeneName = unname(gene_names), stringsAsFactors = FALSE)
+  ord_cols     <- c(cond_cols, ctrl_cols)
+  mat_sub      <- pm[, ord_cols, drop = FALSE]
+  was_detected <- is.finite(mat_sub)
+  mat_lin      <- 2^mat_sub
+  mat_lin[!was_detected] <- NA
+  global_max <- max(mat_lin, na.rm = TRUE)
+  if (is.finite(global_max) && global_max > 1e8) mat_lin <- mat_lin / global_max * 1e8
+  mat_lin[was_detected & !is.na(mat_lin) & mat_lin < 1] <- 1
+  interaction <- do.call(rbind, lapply(ord_cols, function(col) {
+    vals <- mat_lin[, col]; keep <- !is.na(vals)
+    data.frame(IP = col, Bait = bait_gene, Prey = preys[keep], Intensity = unname(vals[keep]), stringsAsFactors = FALSE)
+  }))
+  list(bait = bait, prey = prey, interaction = interaction, protein_matrix = out_matrix,
+       n_input = nrow(pm_sub), n_dropped = sum(zero_var, na.rm = TRUE), n_controls = length(ctrl_cols))
+}
+
+# Writes saint_prepare_input()'s tables as bait.dat, prey.dat and
+# interaction.dat in `dir`, ready for: SAINTexpress-int -L <n controls>
+# interaction.dat prey.dat bait.dat
+saint_write_input <- function(input, dir) {
+  dir.create(dir, showWarnings = FALSE, recursive = TRUE)
+  w <- function(df, f) utils::write.table(df, file.path(dir, f), sep = "\t", quote = FALSE,
+                                          row.names = FALSE, col.names = FALSE)
+  w(input$bait, "bait.dat"); w(input$prey, "prey.dat"); w(input$interaction, "interaction.dat")
+  invisible(file.path(dir, c("bait.dat", "prey.dat", "interaction.dat")))
+}
+
 compute_saint_de <- function(
     cache,
     ctrl_label,
@@ -8489,7 +13789,8 @@ compute_saint_de <- function(
     cond_groups,
     saint_binary_path,
     logs_dir       = NULL,
-    logger_fn      = message
+    logger_fn      = message,
+    prepared       = NULL     # saint_prepare_input() result (the logged step)
 ) {
   msgs <- character(0)
 
@@ -8497,66 +13798,20 @@ compute_saint_de <- function(
   acc_to_gene    <- cache$acc_to_gene
 
   # ── Generate SAINTexpress input files in temp dir ─────────────────────────
+  osmss_progress("Writing the SAINTexpress input files", 0.1)
   work_dir <- file.path(tempdir(),
                         paste0("saint_", format(Sys.time(), "%Y%m%d%H%M%S"),
                                "_", as.integer(Sys.getpid())))
   dir.create(work_dir, showWarnings = FALSE, recursive = TRUE)
 
-  # Inner helper: writes SAINTexpress input files (self-contained for worker isolation)
-  .gen_saint_files <- function(pm, a2g, ctrl_c, cond_c, bait, wdir) {
-    preys      <- rownames(pm)
-    gene_names <- a2g[preys]
-    gene_names[is.na(gene_names) | gene_names == ""] <-
-      preys[is.na(gene_names) | gene_names == ""]
-    bait_prey_idx <- which(gene_names == bait)
-    if (length(bait_prey_idx) > 0) {
-      pm         <- pm[-bait_prey_idx, , drop = FALSE]
-      preys      <- preys[-bait_prey_idx]
-      gene_names <- gene_names[-bait_prey_idx]
-    }
-    bait_rows <- data.frame(
-      IP   = c(cond_c, ctrl_c),
-      Bait = bait,
-      Type = c(rep("T", length(cond_c)), rep("C", length(ctrl_c))),
-      stringsAsFactors = FALSE
-    )
-    write.table(bait_rows, file.path(wdir, "bait.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    prey_rows <- data.frame(
-      Accession = preys, Length = 1000L, GeneName = gene_names,
-      stringsAsFactors = FALSE
-    )
-    write.table(prey_rows, file.path(wdir, "prey.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    all_cols     <- c(cond_c, ctrl_c)
-    mat_sub      <- pm[, all_cols, drop = FALSE]
-    was_detected <- is.finite(mat_sub)          # TRUE where protein was observed
-    mat_lin      <- 2^mat_sub
-    mat_lin[!was_detected] <- NA                # keep true absences as NA
-    global_max <- max(mat_lin, na.rm = TRUE)
-    if (is.finite(global_max) && global_max > 1e8)
-      mat_lin <- mat_lin / global_max * 1e8
-    mat_lin[was_detected & !is.na(mat_lin) & mat_lin < 1] <- 1   # floor only detected values
-    int_rows <- do.call(rbind, lapply(all_cols, function(col) {
-      vals  <- mat_lin[, col]
-      keep  <- !is.na(vals)                     # omit undetected proteins (NA)
-      data.frame(IP = col, Bait = bait, Prey = preys[keep],
-                 Intensity = vals[keep], stringsAsFactors = FALSE)
-    }))
-    write.table(int_rows, file.path(wdir, "interaction.dat"),
-                sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
-    invisible(pm)    # return trimmed matrix (bait row removed)
-  }
-
-  trimmed_matrix <- tryCatch(
-    .gen_saint_files(protein_matrix, acc_to_gene, ctrl_cols, cond_cols,
-                     bait_gene, work_dir),
-    error = function(e) {
-      return(list(error = paste0("SAINT input file generation failed: ", e$message)))
-    }
-  )
-  if (is.list(trimmed_matrix) && !is.null(trimmed_matrix$error)) {
-    return(list(success = FALSE, error = trimmed_matrix$error, messages = msgs))
+  # Input tables (saint_prepare_input), written as SAINTexpress reads them
+  wr <- tryCatch({
+    if (is.null(prepared)) prepared <- saint_prepare_input(cache, ctrl_cols, cond_cols, bait_gene)
+    if (!is.null(prepared$error)) stop(prepared$error)
+    saint_write_input(prepared, work_dir)
+  }, error = function(e) list(error = paste0("SAINT input file generation failed: ", conditionMessage(e))))
+  if (is.list(wr) && !is.null(wr$error)) {
+    return(list(success = FALSE, error = wr$error, messages = msgs))
   }
 
   ts <- format(Sys.time(), "%Y%m%d_%H%M%S")
@@ -8572,6 +13827,7 @@ compute_saint_de <- function(
   }
 
   # ── Execute SAINTexpress binary ───────────────────────────────────────────
+  osmss_progress("Running SAINTexpress", 0.3)
   binary <- tryCatch(normalizePath(saint_binary_path, mustWork = TRUE),
                      error = function(e) {
                        return(list(error = paste0("SAINT binary not found: ", e$message)))
@@ -8824,7 +14080,7 @@ compute_saint_de <- function(
 }
 
 # compute_tmt_summarization ----------------------------------------------------
-# Runs TMT protein summarization in a background worker.
+# Runs TMT protein summarization (through osmss_main_task, tmt_wiz_task).
 # Supports two routes: "limma_protein", "limma_qf".
 # Returns list(success, error, route, result, messages).
 # -----------------------------------------------------------------------------
@@ -8858,9 +14114,89 @@ tmt_normalization_check <- function(files, annotation_map, rv = list(),
     out$message <- paste0("The check could not read protein abundances: ", pm$error)
     return(out)
   }
-  dia_normalization_check(2^pm$protein_matrix, split(bio$ColumnName, bio$Condition),
-                          feature_label = "proteins", unit = "channel",
-                          normalized_label = "cross-channel normalized")
+  res <- dia_normalization_check(2^pm$protein_matrix, split(bio$ColumnName, bio$Condition),
+                                 feature_label = "proteins", unit = "channel",
+                                 normalized_label = "cross-channel normalized")
+  # The log2 matrix the check used, for the wizard's "Look at the data" plots.
+  .bc <- intersect(bio$ColumnName, colnames(pm$protein_matrix))
+  res$log2_matrix <- pm$protein_matrix[, .bc, drop = FALSE]
+  res$groups      <- split(.bc, bio$Condition[match(.bc, bio$ColumnName)])
+  res
+}
+
+# --- TMT input as logged steps (OSMSS 4.0, A8) -------------------------------
+# tmt_read_files() reads the uploaded files (one per plex) as the TMT upload
+# does (server_tmt_upload.R): Proteome Discoverer exports, or peptide tables
+# from other software with the column mapping chosen in the app. Files are
+# named "file 1", "file 2"... so no file name enters a result or the script.
+tmt_read_files <- function(file_paths, format = c("pd", "flat"), mappings = NULL, logger = message) {
+  format <- match.arg(format)
+  parsed <- vector("list", length(file_paths))
+  for (i in seq_along(file_paths)) {
+    nm <- paste0("file ", i)
+    if (identical(format, "pd")) {
+      lines <- readLines(file_paths[[i]], warn = FALSE)
+      if (length(lines) < 2) stop("Could not read ", nm, ".")
+      if (pd_is_tab_text(lines[1])) stop(nm, ": ", PD_TAB_TEXT_MESSAGE)
+      parsed[[i]] <- parse_tmt_file_structure(collapse_multiline_csv(lines), nm)
+    } else {
+      d <- readr::read_delim(file_paths[[i]],
+             delim = header_separator(tryCatch(readLines(file_paths[[i]], n = 1L, warn = FALSE),
+                                               error = function(e) "")),
+             col_types = readr::cols(.default = "c"), show_col_types = FALSE)
+      lines <- flat_tmt_build_mock_pd(d, mappings[[i]], plex_idx = i)
+      # Converted from another program: its "High" labels are placeholders, not
+      # PD's protein FDR, so the High-confidence filter is not applied.
+      parsed[[i]] <- parse_tmt_file_structure(lines, nm, high_confidence_only = FALSE)
+    }
+  }
+  tmt_disambiguate_plex_files(parsed, logger)
+}
+
+# What the wizard adds to a fresh TMT summary: the channel-normalization answer
+# and data check, the channels left out at the design step, and the advanced
+# settings (normalization choice applied now).
+tmt_finish_summary <- function(summary, norm_answer = NULL, excluded_channels = character(0),
+                               advanced = NULL, logger = message) {
+  for (k in names(norm_answer)) summary[[k]] <- norm_answer[[k]]
+  summary$excluded_channels <- excluded_channels %||% character(0)
+  advanced_apply(summary, advanced, logger)
+}
+
+# --- Phospho input as logged steps (OSMSS 4.0, A8) ---------------------------
+# ptm_read_inputs(): the DIA / label-free phospho wizard's two files, read as
+# its upload does (server_dia_ptm_upload.R). global_path NULL in PTM-only mode.
+ptm_read_inputs <- function(phospho_path, global_path = NULL, software = "spectronaut", logger = message) {
+  piv <- software %in% c("maxquant", "spectronaut_pivot")
+  ph  <- if (piv) parse_maxquant_ptm(phospho_path, logger = logger)
+         else parse_spectronaut_phospho(phospho_path, logger = logger)
+  if (!is.null(ph$error)) stop(ph$error)
+  gl <- NULL
+  if (!is.null(global_path)) {
+    gl <- if (piv) parse_maxquant_global(global_path, logger = logger)
+          else parse_spectronaut_pivot(global_path, dedup_order = "always", logger = logger)
+    if (!is.null(gl$error)) stop(gl$error)
+  }
+  list(phospho = ph, global = gl)
+}
+
+# tmt_ptm_read_files(): the TMT phospho wizard's files (Proteome Discoverer
+# exports, one phospho-enriched and one global file per plex), read as its
+# parse step does (server_tmt_ptm_upload.R). Files are named "phospho file 1",
+# "global file 1"..., so no file name enters a result or the script.
+tmt_ptm_read_files <- function(phospho_paths, global_paths) {
+  rd <- function(p, nm, phospho) {
+    lines <- collapse_multiline_csv(readLines(p, warn = FALSE))
+    if (phospho) {
+      # Phospho-enriched file: peptides are filtered on their own q-value or
+      # Confidence later, so the protein-confidence filter is not applied.
+      s <- parse_tmt_file_structure(lines, nm, high_confidence_only = FALSE)
+      s$.peptide_df_cache <- parse_pd_peptide_data(s)
+      s
+    } else parse_tmt_file_structure(lines, nm)
+  }
+  list(phospho = lapply(seq_along(phospho_paths), function(i) rd(phospho_paths[[i]], paste0("phospho file ", i), TRUE)),
+       global  = lapply(seq_along(global_paths),  function(i) rd(global_paths[[i]],  paste0("global file ", i), FALSE)))
 }
 
 compute_tmt_summarization <- function(
@@ -8912,6 +14248,9 @@ compute_tmt_summarization <- function(
   if (!is.null(result$error)) {
     return(list(success = FALSE, route = route, error = result$error, messages = msgs))
   }
+  # Proteome Discoverer High-confidence filter, applied when the files were read:
+  # carried in the cache for the methods text.
+  result$pd_confidence <- pd_conf_filter_totals(files)
 
   list(success = TRUE, route = route, result = result, error = NULL, messages = msgs)
 }
@@ -8943,7 +14282,10 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
                                       plex_min_obs_frac    = 0.5,
                                       zero_is_absence      = TRUE,
                                       knn_k                = 10L,
+                                      impute_knn           = FALSE,
                                       logger               = message) {
+  # impute_knn: OSMSS 4.0 fits limma on observed values by default (reviewer
+  # point B1); k-NN imputation runs only when the person turns it on.
 
   n_before        <- nrow(protein_matrix)
   n_global_filled <- 0L
@@ -9014,7 +14356,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
   # Neighbourhood = every annotated channel. Only meaningful when there is one
   # plex; with two or more, cross-plex neighbours carry the plex offset into
   # the fill. The multi-plex route uses the within-plex block below.
-  if (identical(as.integer(design_opt), 1L)) {
+  if (isTRUE(impute_knn) && identical(as.integer(design_opt), 1L)) {
 
     # Eligible only if lightly missing in EVERY condition, not just the two
     # being compared - which is what makes the imputed matrix independent of
@@ -9096,7 +14438,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
   # Impute independently within each plex so that k-NN borrows from proteins
   # measured in the same run rather than across runs. Proteins too sparse
   # within a plex retain their NAs; lmFit fits them on available observations.
-  if (identical(as.integer(design_opt), 3L) && !is.null(batch_groups) &&
+  if (isTRUE(impute_knn) && identical(as.integer(design_opt), 3L) && !is.null(batch_groups) &&
       requireNamespace("impute", quietly = TRUE)) {
     impute_pkg_ok    <- TRUE
     route_imputation <- "within_plex_knn"
@@ -9181,7 +14523,7 @@ tmt_prepare_matrix_for_de <- function(protein_matrix,
 
 
 # compute_tmt_de ---------------------------------------------------------------
-# Runs TMT differential expression in a background worker via limma.
+# Runs TMT differential expression via limma (through osmss_main_task, tmt_de_task).
 # All design options handled: 1=single-plex, 2=multi-plex IRS bridge,
 # 3=multi-plex run-covariate balanced.
 # Returns list(success, error, route, result_df, plot_data, analysis_mode,
@@ -9194,7 +14536,13 @@ compute_tmt_de <- function(
     cond_ref,
     tmt_analysis_route = NULL,
     acc_to_gene        = NULL,
-    logger_fn          = message
+    logger_fn          = message,
+    # OSMSS 4.0: off by default; limma fits observed values. The wizard's advanced
+    # settings (tmt_master_cache$advanced) can turn on k-NN or MinProb and change
+    # the cutoff; bridge (IRS) designs never impute.
+    knn_imputation     = identical(tmt_master_cache$advanced$imputation, "knn"),
+    minprob_imputation = identical(tmt_master_cache$advanced$imputation, "minprob"),
+    min_valid_frac     = tmt_master_cache$advanced$min_valid_frac %||% 0.5
 ) {
   msgs <- character(0)
   design_opt <- as.integer(design_opt %||% 1L)
@@ -9240,7 +14588,9 @@ compute_tmt_de <- function(
       # Peptides aggregated per protein. Reporting only - the
       # one-condition-missing table flags single-peptide proteins, which appear
       # there disproportionately for mechanical reasons. Never used in the model.
-      pep_count      = tmt_master_cache$pep_count_per_protein
+      pep_count      = tmt_master_cache$pep_count_per_protein,
+      # Covariates from the upload wizard, keyed by channel column (OSMSS 4.0)
+      covariates     = tmt_master_cache$covariates
     )
       # For design_opt=3: build run-covariate batch_groups from Mixture column
       if (identical(design_opt, 3L)) {
@@ -9280,11 +14630,12 @@ compute_tmt_de <- function(
       design_opt           = design_opt,
       batch_groups         = if (isTRUE(batch_for_model)) batch_groups else NULL,
       zero_origin_mask     = tmt_master_cache$zero_origin_mask,
-      min_valid_frac       = 0.5,
+      min_valid_frac       = min_valid_frac,
       max_missing_per_cond = 1L,
       plex_min_obs_frac    = plex_min_obs_frac,
       zero_is_absence      = .zero_is_absence,
       knn_k                = 10L,
+      impute_knn           = isTRUE(knn_imputation),
       logger               = logger_fn
     )
     tmt_cache$protein_matrix <- .prep$matrix
@@ -9299,6 +14650,15 @@ compute_tmt_de <- function(
     route_imputation         <- .prep$route_imputation
     # The spine always filters, on every route.
     global_filter_applied    <- TRUE
+    # OSMSS 4.0 advanced setting: left-censored (MinProb) fill of every missing
+    # value that passed the cutoff, once for all contrasts. Bridge designs never impute.
+    if (isTRUE(minprob_imputation) && !identical(as.integer(design_opt), 2L)) {
+      .mp <- advanced_minprob_fill(tmt_cache$protein_matrix)
+      tmt_cache$protein_matrix <- .mp$mat
+      n_global_filled  <- .mp$n_filled
+      route_imputation <- "minprob"
+      logger_fn(paste0("[DE TMT] Left-censored (MinProb) imputation: filled ", .mp$n_filled, " missing values."))
+    }
 
     # ---- Proteins not tested (reporting only) --------------------------------
     # Every protein a coverage filter removed, listed with the coverage it had so
@@ -9329,8 +14689,8 @@ compute_tmt_de <- function(
         .none <- rowSums(!is.na(.pm_all[.gf$Protein, .ann_cols, drop = FALSE])) == 0
         .gf <- data.frame(.gf[1:2], Stage = ifelse(.none, TMT_STAGE_NO_VALUES, "Before DE (missingness filter)"),
                           Reason = ifelse(.none, TMT_REASON_NO_VALUES,
-                                          paste0("Fewer than 50% of channels observed in every condition (best: ", .best,
-                                                 "); at least 50% in one condition required")),
+                                          paste0("Fewer than ", round(100 * min_valid_frac), "% of channels observed in every condition (best: ", .best,
+                                                 "); at least ", round(100 * min_valid_frac), "% in one condition required")),
                           .gf[-(1:2)], check.names = FALSE, stringsAsFactors = FALSE)
       }
       .cd <- tmt_master_cache$coverage_dropped
@@ -9359,8 +14719,8 @@ compute_tmt_de <- function(
       i_r   <- which(gv_p == cond_ref)
       f_t   <- rowSums(!is.na(pm_pre_impute[, i_t, drop = FALSE])) / length(i_t)
       f_r   <- rowSums(!is.na(pm_pre_impute[, i_r, drop = FALSE])) / length(i_r)
-      ok_t  <- f_t >= 0.5
-      ok_r  <- f_r >= 0.5
+      ok_t  <- f_t >= min_valid_frac
+      ok_r  <- f_r >= min_valid_frac
       testable <- ok_t & ok_r
       one_arm  <- xor(ok_t, ok_r)
 
@@ -9415,8 +14775,9 @@ compute_tmt_de <- function(
     # ---- Per-condition variance diagnostic ---------------------------------
     # fit_all_groups = TRUE pools residual variance across conditions. That is
     # the standard limma workflow and is what runs, but it assumes a common
-    # residual variance across groups. Measure the assumption and say so;
-    # arrayWeights (below) is what compensates when it is violated.
+    # residual variance across groups. Measure the assumption and say so; the
+    # advanced setting "Sample weights in the test" (arrayWeights) compensates
+    # when it is clearly violated.
     # Warn, never stop: nothing in the code branches on this value.
     residual_var_ratio <- NA_real_
     if (!is.null(pm_pre_impute)) {
@@ -9444,12 +14805,10 @@ compute_tmt_de <- function(
             if (residual_var_ratio < 2)
               paste0("Under 2x is unremarkable; pooling residual variance across ",
                      "conditions is well justified here.")
-            else if (residual_var_ratio <= 3)
-              paste0("Between 2x and 3x - worth a sentence in the methods ",
-                     "section; sample weights are absorbing the difference.")
             else
-              paste0("Above 3x - the array weights are doing substantial work ",
-                     "and that should be stated explicitly in the methods.")))
+              paste0("2x or more - one condition is clearly noisier; check it on the ",
+                     "Quality Control page (the advanced setting 'Sample weights in the ",
+                     "test' lets it count less).")))
         }
       }
     }
@@ -9549,7 +14908,9 @@ compute_tmt_de <- function(
       batch_groups             = batch_groups,
       batch_for_model          = batch_for_model,
       observed_mat             = pm_pre_impute,
-      use_array_weights        = TRUE,
+      # OSMSS 4.0: standard limma (unweighted); per-condition weights only
+      # when chosen in the wizard's advanced settings.
+      use_array_weights        = isTRUE(tmt_master_cache$advanced$weights),
       logger                   = logger_fn
     )
     if (!is.null(limma_res$error)) stop(limma_res$error)
@@ -9737,7 +15098,8 @@ compute_tmt_de <- function(
       interference_filtered  = tmt_master_cache$interference_filtered  %||% FALSE,
       interference_threshold = tmt_master_cache$interference_threshold %||% 50L,
       n_peptides_input       = tmt_master_cache$n_peptides_input,
-      within_plex_knn        = identical(design_opt, 3L) && isTRUE(batch_for_model),
+      within_plex_knn        = isTRUE(knn_imputation) && identical(design_opt, 3L) && isTRUE(batch_for_model),
+      knn_imputation         = isTRUE(knn_imputation),
       knn_k                      = 10L,
       cross_plex_impute_disabled = !identical(design_opt, 1L),
       n_plexes                   = if (!is.null(batch_groups)) length(batch_groups) else 1L,
@@ -9776,9 +15138,13 @@ compute_tmt_de <- function(
       route_imputation           = route_imputation,
       n_zero_origin_held         = n_zero_held,
       n_channels_over_colmax     = n_channels_over_colmax,
+      array_weights_requested    = isTRUE(limma_res$array_weights_requested),
       array_weights_applied      = isTRUE(limma_res$array_weights_applied),
       array_weights              = limma_res$array_weights %||% NA_real_,
       residual_var_ratio         = residual_var_ratio,
+      covariates_used            = limma_res$covariates_used,
+      covariates_dropped         = limma_res$covariates_dropped,
+      advanced                   = tmt_master_cache$advanced,
       # Silent-degradation counters (T12). Each records a fallback that was
       # previously logged but absent from the reported provenance.
       n_array_weights_failed     = limma_res$n_array_weights_failed %||% 0L,
@@ -9822,6 +15188,7 @@ compute_tmt_de <- function(
       norm_check_n_complete      = tmt_master_cache$norm_check_n_complete %||% NA_integer_,
       # Channels marked "Exclude" in the design grid (never in the matrix).
       excluded_channels          = tmt_master_cache$excluded_channels %||% character(0),
+      pd_confidence              = tmt_master_cache$pd_confidence,
       impute_pkg_available       = impute_pkg_ok,
       timestamp              = as.character(Sys.time())
     )
@@ -9860,6 +15227,7 @@ compute_tmt_de <- function(
 # === REUSABLE UI/SERVER MODULES ===============================================
 source("module_methods_text_ui.R",     local = FALSE)
 source("module_methods_text_server.R", local = FALSE)
+source("module_script.R",               local = FALSE)   # OSMSS 4.0: Script tab (A8)
 
 # =============================================================================
 # DIA LABEL-FREE FUNCTIONS
@@ -9982,17 +15350,27 @@ parse_spectronaut_pivot <- function(file_path, software = "spectronaut",
   dedup_order <- match.arg(dedup_order)
   logger(paste0("[DIA] Parsing Spectronaut pivot file: ", basename(file_path)))
 
-  # 1. Read header to identify columns
-  header_raw <- readLines(file_path, n = 1, warn = FALSE)
-  all_cols   <- strsplit(header_raw, "\t")[[1]]
+  # 1. Read header to identify columns. Tab is Spectronaut's default; a report
+  #    saved as .csv (comma or semicolon) is read with its own separator.
+  header_raw <- sub("^\ufeff", "", readLines(file_path, n = 1, warn = FALSE, encoding = "UTF-8"))
+  .sep <- header_separator(header_raw)
+  all_cols   <- gsub('^"|"$', "", strsplit(header_raw, .sep, fixed = TRUE)[[1]])
 
-  gene_col_idx  <- which(all_cols == "PG.Genes")[1]
+  # Accessions: PG.ProteinAccessions, or PG.ProteinGroups when a report scheme
+  # carries only that one (both hold the same UniProt accessions). Genes:
+  # PG.Genes, or the accession when the scheme has no gene column.
   acc_col_idx   <- which(all_cols == "PG.ProteinAccessions")[1]
-
-  if (is.na(gene_col_idx))
-    return(list(error = "Column 'PG.Genes' not found in file header."))
+  if (is.na(acc_col_idx)) {
+    acc_col_idx <- which(all_cols == "PG.ProteinGroups")[1]
+    if (!is.na(acc_col_idx)) logger("[DIA] No PG.ProteinAccessions column: accessions taken from PG.ProteinGroups")
+  }
   if (is.na(acc_col_idx))
-    return(list(error = "Column 'PG.ProteinAccessions' not found in file header."))
+    return(list(error = "Neither 'PG.ProteinAccessions' nor 'PG.ProteinGroups' was found in the file header."))
+  gene_col_idx  <- which(all_cols == "PG.Genes")[1]
+  if (is.na(gene_col_idx)) {
+    gene_col_idx <- acc_col_idx
+    logger("[DIA] No PG.Genes column: protein accessions are used as gene names")
+  }
 
   # 2. Find quantity columns: ends with .PG.Quantity
   quant_idx  <- grep("\\.PG\\.Quantity$", all_cols)
@@ -10008,14 +15386,16 @@ parse_spectronaut_pivot <- function(file_path, software = "spectronaut",
   sample_names  <- sub("\\.PG\\.Quantity$", "", sample_names)
 
   # 4. Read only needed columns via data.table::fread
-  cols_to_read <- c(gene_col_idx, acc_col_idx, quant_idx)
+  .same_col <- identical(gene_col_idx, acc_col_idx)
+  cols_to_read <- unique(c(gene_col_idx, acc_col_idx, quant_idx))
   dt <- tryCatch(
-    data.table::fread(file_path, select = cols_to_read,
+    data.table::fread(file_path, select = cols_to_read, sep = .sep,
                       na.strings = c("NA", "NaN", "", "Filtered"),
                       data.table = FALSE),
     error = function(e) list(error = paste0("File read error: ", conditionMessage(e)))
   )
   if (!is.null(dt$error)) return(dt)
+  if (.same_col) dt <- cbind(dt[, 1, drop = FALSE], dt)   # gene = accession
 
   # 5. Rename columns for clarity
   colnames(dt)[1] <- "Gene"
@@ -10260,7 +15640,9 @@ diann_run_name <- function(x) {
 parse_diann_pg_matrix <- function(file_path, logger = message) {
   logger(paste0("[DIA-NN] Parsing protein-group matrix: ", basename(file_path)))
   all_cols  <- strsplit(sub("\r$", "", readLines(file_path, n = 1L, warn = FALSE)), "\t")[[1]]
+  # Known annotation columns, plus DIA-NN's count columns ("N.<something>")
   run_files <- setdiff(all_cols, DIANN_PG_ANNOTATION_COLS)
+  run_files <- run_files[!grepl("^N\\.[A-Za-z.]+$", run_files)]
   if (length(run_files) < 2L)
     return(list(error = "Fewer than 2 run columns found next to Protein.Group."))
   sample_names <- diann_run_name(run_files)
@@ -10274,10 +15656,24 @@ parse_diann_pg_matrix <- function(file_path, logger = message) {
                       na.strings = c("NA", "NaN", ""), data.table = FALSE, showProgress = FALSE),
     error = function(e) list(error = paste0("File read error: ", conditionMessage(e))))
   if (!is.null(dt$error)) return(dt)
-  not_num <- run_files[!vapply(dt[run_files], is.numeric, logical(1))]
-  if (length(not_num) > 0L)
-    return(list(error = paste0("These columns are neither DIA-NN annotation columns nor numeric run ",
-                               "quantities: ", paste(utils::head(not_num, 5L), collapse = ", "), ".")))
+  # A text column OSMSS does not know (an annotation added by a newer DIA-NN) is
+  # set aside, not refused, as long as at least 2 numeric run columns remain.
+  # An all-empty column is kept as a run (an empty sample shows in QC), and
+  # every column set aside is returned so the upload can show it on screen:
+  # a damaged run column must not vanish with only a log line.
+  not_num <- run_files[!vapply(dt[run_files], function(v) is.numeric(v) || all(is.na(v)), logical(1))]
+  set_aside <- character(0)
+  if (length(not_num) > 0L) {
+    set_aside <- not_num
+    if (length(run_files) - length(not_num) < 2L)
+      return(list(error = paste0("These columns are neither DIA-NN annotation columns nor numeric run ",
+                                 "quantities: ", paste(utils::head(not_num, 5L), collapse = ", "), ".")))
+    logger(paste0("[DIA-NN] Text columns set aside as annotation (not runs): ",
+                  paste(utils::head(not_num, 5L), collapse = ", ")))
+    .keep_run    <- !run_files %in% not_num
+    run_files    <- run_files[.keep_run]
+    sample_names <- sample_names[.keep_run]
+  }
 
   dt$Accession_primary <- sub(";.*", "", dt$Protein.Group)
   genes <- if ("Genes" %in% names(dt)) sub(";.*", "", dt$Genes) else rep(NA_character_, nrow(dt))
@@ -10319,6 +15715,7 @@ parse_diann_pg_matrix <- function(file_path, logger = message) {
     n_samples      = ncol(mat),
     n_dup_removed  = n_dup_removed,
     multi_acc_map  = setNames(dt$Protein.Group, dt$Accession_primary),
+    set_aside      = set_aside,
     n_no_gene      = sum(dt$no_gene)
   )
 }
@@ -10343,6 +15740,45 @@ diann_norm_mode <- function(flags) {
   else if (any(c("global-norm", "no-rt-norm") %in% flags)) "global"
   else if ("sig-norm" %in% flags) "signal-dependent"
   else "RT-dependent"
+}
+
+# Spectronaut's settings file of an export or analysis (<name>.setup.txt):
+# first line "Spectronaut <version>", then a tree of "Setting:<TAB>value" lines.
+# Read for what OSMSS otherwise asks the user: cross-run normalization (and its
+# strategy), imputation, and the protein q-value cutoffs. Written as UTF-8 by
+# Spectronaut 18-21; UTF-16 copies are read too. Returns the fields
+# diann_read_log() returns (normalization, norm_mode, version, run_files, ...)
+# plus software, imputation, protein_q_experiment, protein_q_run, precursor_q.
+spectronaut_read_setup <- function(path) {
+  r <- tryCatch(readBin(path, "raw", file.size(path)), error = function(e) raw(0))
+  if (!length(r)) return(list(error = "The settings file could not be read."))
+  txt <- if (length(r) > 1L && r[1] == as.raw(0xff) && r[2] == as.raw(0xfe))
+           iconv(list(r[-(1:2)]), "UTF-16LE", "UTF-8")
+         else { x <- rawToChar(r[r != as.raw(0)]); Encoding(x) <- "UTF-8"; x }
+  x <- strsplit(gsub("\r", "", sub("^\ufeff", "", txt)), "\n")[[1]]
+  if (!length(x) || !grepl("^Spectronaut\\s+[0-9]", x[1]))
+    return(list(error = paste0("This is not a Spectronaut settings file (its first line should read ",
+                               "\u2018Spectronaut <version>\u2019; the file is <name>.setup.txt).")))
+  kv  <- x[grepl(":\t", x, fixed = FALSE)]
+  key <- trimws(gsub("^[^A-Za-z]*", "", sub(":\t.*$", "", kv)))
+  val <- trimws(sub("^[^\t]*:\t", "", kv))
+  get <- function(k) { i <- match(k, key); if (is.na(i)) NA_character_ else val[i] }
+  crn <- get("Cross-Run Normalization")
+  if (is.na(crn))
+    return(list(error = "No \u2018Cross-Run Normalization\u2019 setting was found in this settings file."))
+  num <- function(k) suppressWarnings(as.numeric(get(k)))
+  list(
+    software             = "Spectronaut",
+    version              = sub("^Spectronaut\\s+", "", trimws(x[1])),
+    normalization        = identical(tolower(crn), "true"),
+    norm_mode            = if (identical(tolower(crn), "true")) tolower(get("Normalization Strategy") %||% "automatic") else "off",
+    imputation           = get("Imputation Strategy"),
+    protein_q_experiment = num("Protein Qvalue Cutoff (Experiment)"),
+    protein_q_run        = num("Protein Qvalue Cutoff (Run)"),
+    precursor_q          = num("Precursor Qvalue Cutoff"),
+    run_files            = character(0),
+    run_within           = NA_character_,
+    source               = "setup.txt")
 }
 
 diann_read_log <- function(path) {
@@ -10423,15 +15859,49 @@ diann_read_fp_workflow <- function(path) {
 # unit / normalized_label only change the wording of the message (TMT passes
 # "channel" / "cross-channel normalized"); the defaults give the DIA wording.
 # -----------------------------------------------------------------------------
+# Run against reference across intensities (OSMSS 4.0, reviewer point on the
+# run-median check). For each condition with at least 2 runs, the reference is
+# the per-protein mean (log2) of its runs (a median would hide offsets when a
+# condition has 3 runs, as the middle run becomes the reference); each run's log2 ratio to that reference is
+# summarized as a median in n_bins intensity bins (quantiles of the protein's
+# mean log2 intensity over the runs used). Offsets are centred per condition and
+# bin. A normalized run is flat at 0 across intensities; a loading difference
+# moves the whole line, an intensity-dependent effect bends it.
+#   rms   root mean square of all run x bin offsets (overall deviation)
+#   level SD of each run's mean offset (what the run-median SD measured)
+#   bend  root mean square of the offsets after removing each run's level
+# x: log2 matrix of complete rows (features x runs); cond: condition per column.
+norm_run_profile <- function(x, cond, n_bins = 5L) {
+  ref <- x
+  for (g in unique(cond)) {
+    j <- which(cond == g)
+    ref[, j] <- rowMeans(x[, j, drop = FALSE])
+  }
+  ratio <- x - ref
+  a  <- rowMeans(x)
+  br <- unique(stats::quantile(a, seq(0, 1, length.out = n_bins + 1L), names = FALSE))
+  bin <- cut(a, br, include.lowest = TRUE, labels = FALSE)
+  off <- vapply(seq_len(ncol(x)), function(r) tapply(ratio[, r], bin, stats::median), numeric(length(unique(bin))))
+  off <- matrix(off, ncol = ncol(x), dimnames = list(paste0("bin", seq_len(nrow(as.matrix(off)))), colnames(x)))
+  for (g in unique(cond)) {
+    j <- which(cond == g)
+    off[, j] <- off[, j] - rowMeans(off[, j, drop = FALSE])
+  }
+  lvl <- colMeans(off)
+  list(offsets = off, rms = sqrt(mean(off^2)), level = stats::sd(lvl),
+       bend = sqrt(mean(sweep(off, 2, lvl)^2)), bin_breaks = br)
+}
+
 dia_normalization_check <- function(protein_matrix, cond_groups,
                                     sd_normalized = 0.02, sd_not_normalized = 0.03,
                                     min_complete_n = 100L, min_complete_frac = 0.05,
                                     feature_label = "proteins",
-                                    unit = "run", normalized_label = "cross-run normalized") {
+                                    unit = "run", normalized_label = "cross-run normalized",
+                                    bend_flag = 0.04, verdict = TRUE) {
   .unit_cap <- paste0(toupper(substr(unit, 1L, 1L)), substr(unit, 2L, nchar(unit)))
   out <- list(verdict = "inconclusive", within_sd = NA_real_, n_complete = 0L,
               n_needed = NA_integer_, n_runs_used = 0L, between_offsets = NULL,
-              message = "")
+              bend = NA_real_, level = NA_real_, bend_flagged = FALSE, message = "")
   if (is.null(protein_matrix) || length(cond_groups) < 1L) {
     out$message <- "No data or no condition groups yet."
     return(out)
@@ -10462,6 +15932,27 @@ dia_normalization_check <- function(protein_matrix, cond_groups,
   resid <- unlist(tapply(off, cond, function(v) v - mean(v)))
   out$within_sd <- stats::sd(resid)
   out$between_offsets <- tapply(off, cond, mean)
+  # Run against reference across intensities (norm_run_profile): the bend is
+  # not part of the verdict (normalized inputs bend up to 0.035, see above) but
+  # flags intensity-dependent differences that median centering cannot remove.
+  prof <- tryCatch(norm_run_profile(x[cc, , drop = FALSE], unname(cond)), error = function(e) NULL)
+  if (!is.null(prof)) {
+    out$bend <- prof$bend; out$level <- prof$level; out$profile_offsets <- prof$offsets
+    out$bend_flagged <- isTRUE(prof$bend > bend_flag)
+  }
+  .bend_sent <- if (isTRUE(out$bend_flagged)) paste0(
+    " Replicate ", unit, "s also differ by intensity (bend ", formatC(out$bend, format = "f", digits = 3),
+    " log2 across intensity fifths): median centering cannot remove this; quantile or loess normalization ",
+    "(Advanced settings) can.") else ""
+  if (!isTRUE(verdict)) {
+    out$verdict <- "descriptive"
+    out$message <- paste0(
+      .unit_cap, " medians of the ", out$n_complete, " ", feature_label, " quantified in every ", unit, " differ between ",
+      "replicate ", unit, "s of the same condition by SD ", formatC(out$within_sd, format = "f", digits = 3),
+      " log2. The thresholds OSMSS uses to judge this were calibrated on DIA protein data, so for these data the ",
+      "number is descriptive.", .bend_sent)
+    return(out)
+  }
   out$verdict <- if (out$within_sd <= sd_normalized) "normalized"
                  else if (out$within_sd <= sd_not_normalized) "borderline"
                  else "not_normalized"
@@ -10472,7 +15963,8 @@ dia_normalization_check <- function(protein_matrix, cond_groups,
     switch(out$verdict,
       normalized     = paste0("This is consistent with ", normalized_label, " input."),
       borderline     = paste0("This is borderline: well-loaded ", unit, "s can look normalized without being normalized."),
-      not_normalized = paste0("This suggests the input was NOT ", normalized_label, ".")))
+      not_normalized = paste0("This suggests the input was NOT ", normalized_label, ".")),
+    .bend_sent)
   out
 }
 
@@ -10601,7 +16093,13 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
                                  norm_min_complete_n    = 100L,
                                  norm_min_complete_frac = 0.05,
                                  apply_centering        = TRUE,
+                                 min_valid_frac         = 0.5,
                                  logger = message) {
+  # The pre-filter keeps a protein with this share of values in at least one
+  # condition. 50% by default; a lower advanced cutoff (the per-comparison test
+  # filter) lowers it too, so this filter does not undo the person's choice.
+  .pre_frac <- min(0.5, suppressWarnings(as.numeric(min_valid_frac %||% 0.5)), na.rm = TRUE)
+  if (!is.finite(.pre_frac) || .pre_frac <= 0) .pre_frac <- 0.5
   logger(paste0("[DIA] Starting summarization (log2",
                 if (isTRUE(apply_centering)) " + median centering" else
                   "; no median centering: input already cross-run normalized", ")..."))
@@ -10625,12 +16123,12 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
     any(vapply(cond_groups, function(g_samples) {
       s  <- intersect(g_samples, colnames(mat))
       ns <- length(s)
-      ns > 0 && (sum(!is.na(row[s])) / ns) >= 0.5
+      ns > 0 && (sum(!is.na(row[s])) / ns) >= .pre_frac
     }, logical(1)))
   })
   mat <- mat[keep_global, , drop = FALSE]
   logger(paste0("[DIA] Removed ", n_prots_input - nrow(mat),
-                " proteins failing the \u226550% valid-in-\u22651-group filter (",
+                " proteins failing the \u2265", round(100 * .pre_frac), "% valid-in-\u22651-group filter (",
                 n_prots_input, " \u2192 ", nrow(mat), ")."))
 
   # 4. Column-wise median centering
@@ -10681,6 +16179,7 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
   global_median <- median(col_medians, na.rm = TRUE)
   # Largest per-sample shift the centering applies (or would apply), log2 units
   .center_max_shift <- max(abs(col_medians - global_median), na.rm = TRUE)
+  .mat_before_norm  <- mat   # log2, filtered, before centering (QC page)
   if (isTRUE(apply_centering)) {
     mat <- sweep(mat, 2, col_medians - global_median)
     logger(paste0("[DIA] Median centering constants computed on ", .norm_basis, "."))
@@ -10751,12 +16250,16 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
   list(
     processed          = list(ProteinLevelData = pld),
     protein_matrix     = mat_out,
+    # Same proteins and samples before median centering (QC page); equal to
+    # protein_matrix when centering was not applied.
+    protein_matrix_before_norm = .mat_before_norm[, valid_samples, drop = FALSE],
     design_df          = design_df,
     acc_to_gene        = acc_to_gene,
     pipeline_label     = if (isTRUE(apply_centering)) "DIA (limma, median-centered)"
                          else "DIA (limma, input cross-run normalized upstream)",
     n_prots_input      = n_prots_input,
     n_prots_processed  = n_prots_processed,
+    prefilter_frac     = .pre_frac,
     software           = "spectronaut",
     normalization      = if (isTRUE(apply_centering)) "median_centering" else "none_upstream_normalized",
     normalization_applied      = isTRUE(apply_centering),
@@ -10769,55 +16272,6 @@ dia_limma_summarize <- function(parsed_data, cond_groups,
 }
 
 # -----------------------------------------------------------------------------
-# dia_fit_scope_guard()
-# Decides the model scope for dia_limma_de(fit_all_groups = "auto"): fit all
-# conditions in one model (pooled residual variance, more degrees of freedom)
-# unless the conditions differ clearly in typical within-condition variability.
-# Per condition with >= min_n samples: median, over proteins with >= 2 values in
-# that condition, of the within-condition SD (log2). ratio = max / min over those
-# conditions. ratio <= threshold (1.5) -> all conditions; otherwise only the two
-# compared conditions are fitted. Fewer than 2 conditions with >= min_n samples:
-# the ratio cannot be assessed and the two compared conditions are fitted.
-# Two-condition designs give the same fit either way.
-# Returns list(all_groups, ratio, threshold, n_conditions, n_assessed,
-#              median_sd (named), reason, message).
-# -----------------------------------------------------------------------------
-dia_fit_scope_guard <- function(mat, design_df, threshold = 1.5, min_n = 3L) {
-  ok    <- !is.na(design_df$condition) & nzchar(design_df$condition) & design_df$sample_name %in% colnames(mat)
-  dd    <- design_df[ok, , drop = FALSE]
-  conds <- unique(dd$condition)
-  sizes <- table(dd$condition)[conds]
-  big   <- conds[sizes >= min_n]
-  med   <- vapply(big, function(cn) {
-    x  <- mat[, dd$sample_name[dd$condition == cn], drop = FALSE]
-    nv <- rowSums(!is.na(x))
-    s  <- apply(x[nv >= 2L, , drop = FALSE], 1, stats::sd, na.rm = TRUE)
-    stats::median(s, na.rm = TRUE)
-  }, numeric(1))
-  ratio <- if (length(med) >= 2L && all(is.finite(med)) && min(med) > 0) max(med) / min(med) else NA_real_
-  out <- list(threshold = threshold, n_conditions = length(conds), n_assessed = length(big),
-              median_sd = med, ratio = ratio)
-  if (length(conds) <= 2L) {
-    out$all_groups <- TRUE; out$reason <- "two_conditions"
-    out$message <- "two conditions in the design, so all-conditions and two-condition fits coincide."
-  } else if (is.na(ratio)) {
-    out$all_groups <- FALSE; out$reason <- "not_assessable"
-    out$message <- paste0("within-condition variability could not be compared (fewer than 2 conditions with >= ",
-                          min_n, " samples); only the two compared conditions are fitted.")
-  } else if (ratio <= threshold) {
-    out$all_groups <- TRUE; out$reason <- "homogeneous"
-    out$message <- paste0("all ", length(conds), " conditions fitted in one model (typical within-condition SD ",
-                          "differs between conditions by a factor of ", formatC(ratio, format = "f", digits = 2),
-                          ", within ", threshold, ").")
-  } else {
-    out$all_groups <- FALSE; out$reason <- "heterogeneous"
-    out$message <- paste0("only the two compared conditions fitted (typical within-condition SD differs between ",
-                          "conditions by a factor of ", formatC(ratio, format = "f", digits = 2), ", above ", threshold, ").")
-  }
-  out
-}
-
-# -----------------------------------------------------------------------------
 # dia_limma_de()
 # Differential expression for DIA protein-level data using limma.
 # eBayes(trend=TRUE, robust=TRUE). Supports pairing (duplicateCorrelation),
@@ -10825,19 +16279,30 @@ dia_fit_scope_guard <- function(mat, design_df, threshold = 1.5, min_n = 3L) {
 # Returns: list(result_df, fit_object, contrast, n_tested, n_imputed, comparison)
 # -----------------------------------------------------------------------------
 dia_limma_de <- function(cache, cond_test, cond_ref,
-                          min_valid_frac   = 0.5,
+                          # OSMSS 4.0 (A6): the wizard's advanced settings, kept with
+                          # the summary, can change the cutoff and the imputation
+                          min_valid_frac   = cache$advanced$min_valid_frac %||% 0.5,
                           require_both     = TRUE,
                           fit_all_groups   = FALSE,
                           impute_max_miss_per_cond = NULL,   # DEPRECATED - see max_missing_per_cond
                           max_missing_per_cond     = 1L,
                           knn_k                    = 10L,
+                          # OSMSS 4.0 (reviewer point B1): no k-NN imputation unless
+                          # the person turns it on; limma fits observed values.
+                          knn_imputation           = identical(cache$advanced$imputation, "knn"),
+                          minprob_imputation       = identical(cache$advanced$imputation, "minprob"),
                           batch_groups     = NULL,
                           batch_for_model  = FALSE,
                           subject_pairing  = NULL,
                           factorial_design = NULL,
                           perseus_lod      = FALSE,
                           observed_mat     = NULL,
-                          use_array_weights = FALSE,
+                          # OSMSS 4.0: unweighted (standard limma) unless the wizard's
+                          # advanced settings ask for per-condition sample weights
+                          use_array_weights = isTRUE(cache$advanced$weights),
+                          # OSMSS 4.0 (reviewer point A3): sample covariates from the
+                          # upload wizard, kept with the summary; list() turns them off
+                          covariates       = cache$covariates,
                           logger           = message) {
   if (is.null(cache) || is.null(cache$protein_matrix))
     return(list(error = "No DIA summarization cache found. Please run the wizard first."))
@@ -10864,31 +16329,22 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   # extracts only the requested contrast. This substantially increases residual df
   # and gives every comparison one consistent empirical Bayes prior.
   #
-  # CURRENT STATE - read before changing the default:
-  #   - TMT (compute_tmt_de) passes TRUE. Enabled and validated.
-  #   - DIA passes FALSE (the default). This is DELIBERATE, not an oversight.
-  #     DIA routes proteins failing the comparison filter to dia_nmar_fisher()
-  #     for presence/absence analysis. Fitting across all conditions changes
-  #     which contrasts are estimable and therefore which proteins are routed
-  #     where, so enabling it for DIA requires re-validating that interaction.
-  #     It also strengthens the common-residual-variance assumption across a
-  #     larger and more heterogeneous set of conditions.
-  #
-  # Do not flip the default without scoping that work separately.
-  #
-  # fit_all_groups = "auto" (passed by the DIA DE screen since 2026-10-04): fit all
-  # conditions unless dia_fit_scope_guard() finds that the conditions differ clearly
-  # in typical within-condition variability (max / min ratio > 1.5), in which case
-  # only the two compared conditions are fitted. The scoped interactions above were
-  # handled as follows: the test filter (and therefore NMAR routing) is evaluated on
-  # the two compared conditions in either scope, and k-NN imputation fills only the
-  # compared conditions' columns, so other conditions enter the fit as observed.
-  fit_scope_guard <- NULL
-  if (identical(fit_all_groups, "auto")) {
-    fit_scope_guard <- dia_fit_scope_guard(mat, design_df)
-    fit_all_groups  <- isTRUE(fit_scope_guard$all_groups)
-    logger(paste0("[DIA] Model scope: ", fit_scope_guard$message))
-  }
+  # CURRENT STATE:
+  #   - TMT (compute_tmt_de), the DIA DE screen and the PTM routes (OSMSS 4.0+)
+  #     fit one model over every condition: standard limma, unweighted. Per-
+  #     condition sample weights (limma::arrayWeights, var.group = condition) are
+  #     an advanced setting (cache$advanced$weights), off by default.
+  #     This replaced the DIA "auto" rule of OSMSS 3.1 (fit all conditions only when
+  #     their typical within-condition SD differed by at most 1.5-fold, else only
+  #     the two compared ones): choosing the model scope after looking at the data
+  #     is model selection on the outcome (reviewer point B4). A first 4.0 draft
+  #     weighted by default; the benchmark reruns (2026-12-22) showed the weights
+  #     adding sensitivity mostly to tiny background shifts, and one standard rule
+  #     for every limma route was chosen instead.
+  #   - The test filter (and therefore NMAR routing) is evaluated on the two
+  #     compared conditions in either scope, and k-NN imputation (opt-in) fills
+  #     only the compared conditions' columns.
+  #   - Perseus LOD mode is a two-group Welch test and is called with FALSE.
   .is_factorial <- !is.null(factorial_design) && isTRUE(factorial_design$enabled)
   if (!is.null(factorial_design) && isTRUE(factorial_design$enabled)) {
     use_samples <- colnames(mat)
@@ -10959,7 +16415,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
       if (isTRUE(perseus_lod))
         "(Perseus LOD mode: all proteins are 100% missing?)"
       else
-        "(Standard mode: needs \u226550% valid in BOTH compared conditions)")))
+        paste0("(Standard mode: needs \u2265", round(100 * min_valid_frac),
+               "% valid in BOTH compared conditions)"))))
 
   # 2. Imputation for remaining NAs
   #    Perseus LOD mode : per-column downshifted Gaussian (mean - 1.8*SD, width 0.3*SD)
@@ -10970,8 +16427,8 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
   n_left_na    <- 0L
   # Resolved eligibility count for provenance. Overridden below when the
   # deprecated fraction is supplied; initialised here so the return value is
-  # defined even when the k-NN branch never runs.
-  .max_miss    <- max_missing_per_cond
+  # defined even when the k-NN branch never runs. 0 when k-NN is off.
+  .max_miss    <- if (isTRUE(knn_imputation)) max_missing_per_cond else 0L
   if (isTRUE(perseus_lod)) {
     if (n_before_imp > 0) {
       set.seed(42L)
@@ -11005,6 +16462,22 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
                       "filled (columns with fewer than two observed values) and were ",
                       "retained."))
     }
+} else if (n_before_imp > 0 && isTRUE(minprob_imputation) && !isTRUE(knn_imputation)) {
+    # OSMSS 4.0 advanced setting: left-censored (MinProb) fill of every missing
+    # value that passed the cutoff, in the compared conditions' columns (as k-NN).
+    .imp_cols_mp <- if (isTRUE(fit_all_groups) && !.is_factorial)
+                      sort(c(which(group_vec == cond_test), which(group_vec == cond_ref)))
+                    else seq_len(ncol(sub_mat))
+    .mp <- advanced_minprob_fill(sub_mat, ref = cache$protein_matrix, cols = .imp_cols_mp)
+    sub_mat      <- .mp$mat
+    n_knn_values <- .mp$n_filled
+    n_left_na    <- sum(is.na(sub_mat))
+    logger(paste0("[DIA] Left-censored (MinProb) imputation: filled ", n_knn_values,
+                  " of ", n_before_imp, " missing values."))
+} else if (n_before_imp > 0 && !isTRUE(knn_imputation)) {
+    n_left_na <- n_before_imp
+    logger(paste0("[DIA] No imputation (default): ", n_left_na,
+                  " missing values retained; limma fits observed values."))
 } else if (n_before_imp > 0) {
 
     if (!requireNamespace("impute", quietly = TRUE)) {
@@ -11218,7 +16691,10 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
       raw_mat     = orig_sub_mat,   # legacy key, retained for existing consumers
       imputed_mat = sub_mat,        # post-imputation (NAs filled)
       observed_mat = orig_sub_mat,  # nothing was imputed upstream on this exit
-      model_mat   = sub_mat         # exactly what the LOD t-test consumed
+      model_mat   = sub_mat,        # exactly what the LOD t-test consumed
+      covariates_used    = NULL,
+      covariates_dropped = if (length(covariates))
+        "Perseus LOD mode compares two groups with a t-test, which cannot adjust for covariates" else NULL
     ))
   }
 
@@ -11266,7 +16742,12 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     colnames(design_mat) <- make.names(levels(group_f))
   }
 
-  # 3b. Sample/group variance weights (opt-in; DIA leaves this FALSE)
+  # 3a. Covariates (additive terms; dropped with a reason if confounded here)
+  .cov_res   <- covariate_add_to_design(design_mat, covariates, use_samples,
+                                        logger = function(m) logger(paste0("[DIA] ", m)))
+  design_mat <- .cov_res$design
+
+  # 3b. Sample/group variance weights (advanced setting; off by default)
   # eBayes with a single fit assumes a common residual variance across groups.
   # If one condition is genuinely noisier, the pooled prior is contaminated in
   # both directions. The field's answer is weighting (Ritchie et al. 2006), not
@@ -11451,9 +16932,13 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     n_knn_rows   = n_knn_rows,
     n_left_na    = n_left_na,
     knn_k        = knn_k,
+    knn_imputation = isTRUE(knn_imputation),
+    imputation_method = if (isTRUE(perseus_lod)) "perseus_lod" else if (isTRUE(knn_imputation)) "knn"
+                        else if (isTRUE(minprob_imputation)) "minprob" else "none",
     max_missing_per_cond = .max_miss,
     min_valid_frac       = min_valid_frac,
     require_both         = require_both,
+    array_weights_requested = isTRUE(use_array_weights),
     array_weights_applied = !is.null(aw),
     array_weights         = if (!is.null(aw)) aw else NA_real_,
     n_array_weights_failed = n_array_weights_failed,
@@ -11462,11 +16947,20 @@ dia_limma_de <- function(cache, cond_test, cond_ref,
     n_test_samples = length(i_test),
     n_ref_samples  = length(i_ref),
     comparison   = comp_label,
-    # Model scope ("auto" guard): what was fitted and why
+    # Model scope: what was fitted
     fit_all_groups          = isTRUE(fit_all_groups) || .is_factorial,
-    fit_scope_guard         = fit_scope_guard,
+    # Per-condition weight (arrayWeights with var.group gives one value per condition)
+    # A condition with one sample has no residual, so its weight means nothing: NA
+    array_weights_by_condition = if (!is.null(aw)) {
+      .w <- vapply(split(as.numeric(aw), group_vec), function(w) w[1], numeric(1))
+      .n <- table(group_vec)[names(.w)]
+      .w[.n < 2L] <- NA_real_
+      .w
+    } else NULL,
     n_samples_fitted        = length(use_samples),
     n_conditions_fitted     = length(unique(group_vec)),
+    covariates_used         = .cov_res$used,
+    covariates_dropped      = .cov_res$dropped,
     # Exported per-sample abundances stay on the two compared conditions in an
     # all-conditions fit (the model matrix below keeps every fitted sample).
     raw_mat      = if (isTRUE(fit_all_groups) && !.is_factorial)
@@ -11791,8 +17285,13 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
                                #                              cancel in the subtraction up to a constant
                                ptm_input_normalized    = FALSE,
                                global_input_normalized = FALSE,
+                               # Share of a condition's samples a site needs in at least one condition
+                               # (OSMSS 4.0): 0.5 = the default rule; an advanced cutoff below 50% lowers it
+                               # so the test's own cutoff is not undone here (a higher one applies at DE).
+                               min_valid_frac  = 0.5,
                                logger          = message) {
   site_summarization <- match.arg(site_summarization)
+  .pre_frac <- min(0.5, as.numeric(min_valid_frac %||% 0.5), na.rm = TRUE)
 
   logger(paste0("[DIA PTM] Starting summarization (prob_threshold=", prob_threshold, "%)..."))
 
@@ -12205,7 +17704,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     intersect(cond_groups[[cond]], matched_samples))
   names(.cond_sample_sets) <- .cond_names
   min_valid_per_cond_effective <- vapply(.cond_sample_sets, function(samps)
-    max(.min_valid, as.integer(ceiling(0.5 * length(samps)))), integer(1))
+    max(.min_valid, as.integer(ceiling(.pre_frac * length(samps)))), integer(1))
   names(min_valid_per_cond_effective) <- .cond_names
   .cond_valid <- vapply(.cond_names, function(cond) {
     samps <- .cond_sample_sets[[cond]]
@@ -12233,6 +17732,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
   .ptm_col_med <- apply(ptm_abs_mat, 2, median, na.rm = TRUE)
   .ptm_grd_med <- median(.ptm_col_med, na.rm = TRUE)
   ptm_centering_max_shift <- max(abs(.ptm_grd_med - .ptm_col_med), na.rm = TRUE)
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering
   if (!isTRUE(ptm_input_normalized)) {
     for (.j in seq_len(ncol(ptm_abs_mat)))
       if (!is.na(.ptm_col_med[.j]))
@@ -12274,6 +17774,7 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     global_mat <- global_cache$protein_matrix  # log2, median-centered, proteins × samples
     # Restrict to matched_samples
     global_mat <- global_mat[, intersect(colnames(global_mat), matched_samples), drop = FALSE]
+    .glob_before_norm <- global_cache$protein_matrix_before_norm   # QC page
 
     # ---------------------------------------------------------------------------
     # STEP 6: Stoichiometric adjustment + shared peptide expansion
@@ -12426,6 +17927,10 @@ dia_ptm_summarize <- function(phospho_parsed, global_parsed, cond_groups,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = global_cache$acc_to_gene,
@@ -12672,6 +18177,7 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   .ptm_col_med <- apply(ptm_abs_mat, 2, median, na.rm = TRUE)
   .ptm_grd_med <- median(.ptm_col_med, na.rm = TRUE)
   ptm_centering_max_shift <- max(abs(.ptm_grd_med - .ptm_col_med), na.rm = TRUE)
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering (and before MinProb)
   if (!.ptm_norm) {
     for (.j in seq_len(ncol(ptm_abs_mat)))
       if (!is.na(.ptm_col_med[.j]))
@@ -12720,11 +18226,16 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   # Select and align global matrix columns to matched_samples.
   # In the positional-match case, global columns have different names (e.g. wp_01
   # vs pp_01); rename them to PTM sample names so downstream indexing is consistent.
+  .glob_before_norm <- global_cache$protein_matrix_before_norm   # QC page, same columns below
   if (!is.null(ptm_to_global_map)) {
     global_cols_ordered <- ptm_to_global_map[matched_samples]  # PTM->global name
     global_cols_ordered <- global_cols_ordered[global_cols_ordered %in% colnames(global_mat)]
     global_mat <- global_mat[, global_cols_ordered, drop = FALSE]
     colnames(global_mat) <- names(global_cols_ordered)         # rename to PTM names
+    if (is.matrix(.glob_before_norm) && all(global_cols_ordered %in% colnames(.glob_before_norm))) {
+      .glob_before_norm <- .glob_before_norm[, global_cols_ordered, drop = FALSE]
+      colnames(.glob_before_norm) <- names(global_cols_ordered)
+    }
   } else {
     global_mat <- global_mat[, intersect(colnames(global_mat), matched_samples), drop = FALSE]
   }
@@ -12733,6 +18244,9 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
   sec2pri <- global_parsed$secondary_to_primary %||% character(0)
 
   # ── DDA: MinProb imputation on both matrices before stoichiometric subtraction ──
+  # NOTE (OSMSS 4.0): this DDA branch is not reachable from the interface (the MaxQuant / Perseus DDA PTM
+  # route was removed from the wizard on 2026-10-10, untested). If the route is rebuilt, follow 4.0's default
+  # of no imputation (limma on observed values) and offer this fill only as an advanced option.
   # Applied independently per matrix using the Perseus-style per-column downshifted
   # Gaussian: values drawn from N(mean(col) - 1.8*sd(col), (0.3*sd(col))^2).
   # This handles MNAR missingness characteristic of DDA data.
@@ -12887,6 +18401,10 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = global_cache$acc_to_gene,
@@ -12911,7 +18429,7 @@ maxquant_ptm_summarize <- function(ptm_parsed, global_parsed, cond_groups,
     prob_threshold    = prob_threshold,
     has_probability   = has_prob,
     pipeline_label    = if (identical(acquisition_mode, "dda"))
-                          "MaxQuant PTM DDA (MinProb imputation + limma, stoichiometric adjustment)"
+                          "MaxQuant PTM DDA (left-censored imputation + limma, stoichiometric adjustment)"
                         else
                           "MaxQuant PTM DIA (limma, intensity summation + stoichiometric adjustment)",
     software          = "maxquant",
@@ -13441,6 +18959,7 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
     return(list(error = paste0("Global protein summarization failed: ", glob_result$error)))
 
   global_mat  <- glob_result$protein_matrix   # log2, normalized, proteins x all_cols
+  .glob_before_norm <- glob_result$protein_matrix_before_norm   # QC page
   acc_to_gene <- glob_result$gene_names        # named char: accession -> gene
 
   # ── F. Normalize PTM abs matrix (IRS or median centering) ─────────────────
@@ -13488,6 +19007,7 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
   for (.cn in setdiff(colnames(ptm_abs_mat), .norm_cols))
     if (!is.na(.all_sm[[.cn]])) .shift_of[[.cn]] <- gm_target - .all_sm[[.cn]]
 
+  .ptm_before_norm <- ptm_abs_mat   # QC page: sites before centering and IRS
   for (j in seq_len(ncol(ptm_abs_mat))) {
     .shift <- .shift_of[[colnames(ptm_abs_mat)[j]]]
     if (!is.na(.shift)) ptm_abs_mat[, j] <- ptm_abs_mat[, j] + .shift
@@ -13689,6 +19209,10 @@ tmt_ptm_limma_summarize <- function(ptm_parsed_files,
     ptm_abs_matrix    = ptm_abs_mat,
     ptm_adj_matrix    = ptm_adj_mat,
     global_matrix     = global_mat,
+    # QC page: the same sites / proteins before OSMSS normalization
+    ptm_abs_matrix_before_norm = qc_align_before(.ptm_before_norm, ptm_abs_mat),
+    global_matrix_before_norm  = if (exists(".glob_before_norm", inherits = FALSE))
+                                   qc_align_before(.glob_before_norm, global_mat) else NULL,
     design_df         = design_df,
     cond_groups       = cond_groups,
     acc_to_gene       = acc_to_gene,
@@ -13853,6 +19377,33 @@ dia_ptm_impute_cache <- function(cache, k = 10L,
   )
 }
 
+# Methods sentence on the PTM model scope and weights (OSMSS 4.0). "" for results
+# made before 4.0, which fitted only the two compared conditions and carry no
+# n_fit_conditions.
+ptm_model_scope_sentence <- function(pd) {
+  nc <- suppressWarnings(as.integer(pd$n_fit_conditions %||% NA))
+  if (!length(nc) || is.na(nc)) return("")
+  ns <- suppressWarnings(as.integer(pd$n_fit_samples %||% NA))
+  w  <- Filter(function(x) length(x) > 0, lapply(pd$array_weights %||% list(), function(x) x[!is.na(x)]))
+  paste0(
+    if (nc > 2L)
+      paste0("Each model was fitted across all ", nc, " conditions",
+             if (!is.na(ns)) paste0(" (", ns, " samples)") else "",
+             " and the comparison was extracted as a contrast (standard limma), so every condition ",
+             "contributed to the residual variance; the missing-value filter used only the two compared conditions. ")
+    else paste0("Each model was fitted to the two conditions",
+                if (!is.na(ns)) paste0(" (", ns, " samples)") else "", ". "),
+    if (length(w))
+      paste0("As an advanced setting, sample weights were estimated per condition with limma::arrayWeights ",
+             "(var.group = condition) and applied to the fit (",
+             paste(vapply(names(w), function(m) paste0(m, ": ",
+               paste0(names(w[[m]]), " ", formatC(as.numeric(w[[m]]), format = "f", digits = 2), collapse = ", ")), ""),
+               collapse = "; "), ").")
+    else if (isTRUE(pd$array_weights_requested))
+      "Per-condition sample weights were requested (advanced setting) but could not be estimated, so every sample was weighted equally."
+    else "Every sample was weighted equally (unweighted fit).")
+}
+
 # -----------------------------------------------------------------------------
 # dia_ptm_limma_de()
 # Run limma-trend DE on DIA PTM data (adjusted, absolute, and protein matrices).
@@ -13871,7 +19422,28 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                               batch_groups     = NULL,
                               batch_for_model  = FALSE,
                               subject_pairing  = NULL,
+                              # OSMSS 4.0 (reviewer point B1): k-NN only when the
+                              # person turns it on; limma fits observed values.
+                              # OSMSS 4.0 (A6): the wizard's advanced settings, kept
+                              # with the summary, choose k-NN or MinProb and the cutoff.
+                              knn_imputation   = identical(cache$advanced$imputation, "knn"),
+                              minprob_imputation = identical(cache$advanced$imputation, "minprob"),
+                              # OSMSS 4.0 (reviewer point A3): covariates from the
+                              # upload wizard, keyed by design_df$sample_name
+                              covariates       = cache$covariates,
+                              # OSMSS 4.0: standard limma - one model over every
+                              # condition, unweighted. Per-condition sample weights
+                              # (limma::arrayWeights, var.group) only when chosen in
+                              # the wizard's advanced settings.
+                              use_array_weights = isTRUE(cache$advanced$weights),
+                              # TRUE (OSMSS 4.0 default): one model over every
+                              # condition. FALSE fits only the two compared
+                              # conditions (the 3.x behaviour; kept for comparisons).
+                              fit_all_groups   = TRUE,
                               logger           = message) {
+  .cov_info <- list()   # per model: what covariate_add_to_design() did
+  .aw_info  <- list()   # per model: the weights used, or why none
+  .pair_fallback <- list()   # per model: TRUE when a paired design fell back to an unpaired fit
 
   if (is.null(cache) || is.null(cache$ptm_abs_matrix))
     return(list(error = "No DIA PTM cache found. Please run the upload wizard first."))
@@ -13883,7 +19455,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
   # natively on available data, which is statistically more honest than filling
   # in with k-NN neighbours.  DIA data tends toward MCAR/MAR (stochastic
   # peptide sampling), so k-NN imputation is defensible there.
-  use_knn_imputation <- !isTRUE(cache$software == "pd_tmt")
+  use_knn_imputation <- isTRUE(knn_imputation) && !isTRUE(cache$software == "pd_tmt")
 
   # The Adjusted table is produced by fitting limma on cache$ptm_adj_matrix, the
   # per-sample difference (PTM log2 minus protein log2).
@@ -13995,7 +19567,8 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
 
   .run_limma_on_mat <- function(mat, mat_label, use_knn = use_knn_imputation,
                                 detect_mat = NULL, use_trend = TRUE,
-                                imputed_mat = NULL) {
+                                imputed_mat = NULL,
+                                use_minprob = isTRUE(minprob_imputation)) {
     groups_needed <- c(cond_test, cond_ref)
     use_samples   <- design_df$sample_name[design_df$condition %in% groups_needed]
     use_samples   <- use_samples[use_samples %in% colnames(mat)]
@@ -14024,8 +19597,13 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     .scale_thr    <- !isTRUE(cache$software == "pd_tmt") &&
                      !identical(cache$acquisition_mode, "dda")
     .grp_sizes    <- table(group_vec)
+    # OSMSS 4.0 (A6): an advanced cutoff replaces the 50% share on every route,
+    # keeping the floor of de_min_valid_per_cond.
+    .adv_frac     <- cache$advanced$min_valid_frac
     de_min_valid_effective <- vapply(names(.grp_sizes), function(.g)
-      if (.scale_thr)
+      if (!is.null(.adv_frac))
+        max(.de_min_valid, as.integer(ceiling(.adv_frac * .grp_sizes[[.g]])))
+      else if (.scale_thr)
         max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
       else
         .de_min_valid,
@@ -14108,8 +19686,17 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_before_imp       <- sum(is.na(sub_mat))
     n_knn_rows_skipped <- 0L
     n_knn_values       <- 0L
+    n_minprob_values   <- 0L
     knn_scope          <- "none"
-    if (use_knn && !is.null(imputed_mat) &&
+    if (isTRUE(use_minprob) && !use_knn && n_before_imp > 0) {
+      # OSMSS 4.0 advanced setting: left-censored (MinProb) fill; the column
+      # statistics come from the whole matrix (every site of that sample).
+      .mp <- advanced_minprob_fill(sub_mat, ref = mat)
+      sub_mat          <- .mp$mat
+      n_minprob_values <- .mp$n_filled
+      logger(paste0("[DIA PTM DE] ", mat_label, ": left-censored (MinProb) imputation filled ",
+                    n_minprob_values, " of ", n_before_imp, " missing values."))
+    } else if (use_knn && !is.null(imputed_mat) &&
         all(rownames(orig_sub_mat) %in% rownames(imputed_mat)) &&
         all(colnames(orig_sub_mat) %in% colnames(imputed_mat))) {
       # Cache-scoped imputation already done over every sample: just subset it.
@@ -14164,42 +19751,90 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
                     ") and kept their NAs."))
     }
 
+    # OSMSS 4.0: standard limma - ONE model over every condition of the design,
+    # the comparison taken as a contrast (limma User's Guide, "Several groups"),
+    # as on the DIA and TMT protein routes. The filter, the detection columns and
+    # any imputation above stay on the two compared conditions; the other
+    # conditions enter with their observed values and only add residual degrees
+    # of freedom to the variance estimate. A site absent from them is fitted on
+    # the compared conditions alone.
+    fit_samples <- if (isTRUE(fit_all_groups))
+                     design_df$sample_name[!is.na(design_df$condition) & nzchar(design_df$condition)]
+                   else use_samples
+    fit_samples <- fit_samples[fit_samples %in% colnames(mat)]
+    fit_mat     <- mat[rownames(sub_mat), fit_samples, drop = FALSE]
+    fit_mat[, colnames(sub_mat)] <- sub_mat
+    fit_group   <- design_df$condition[match(fit_samples, design_df$sample_name)]
+
     # Build design matrix
-    group_f    <- factor(group_vec)
+    group_f    <- factor(fit_group)
 
     if (!is.null(batch_groups) && isTRUE(batch_for_model)) {
       batch_map  <- setNames(
         rep(names(batch_groups), times = vapply(batch_groups, length, integer(1))),
         unlist(batch_groups)
       )
-      batch_vec  <- factor(batch_map[use_samples])
+      batch_vec  <- factor(batch_map[fit_samples])
       design_mat <- model.matrix(~ 0 + group_f + batch_vec)
       colnames(design_mat) <- make.names(sub("^group_f", "", colnames(design_mat)))
     } else {
       design_mat <- model.matrix(~ 0 + group_f)
       colnames(design_mat) <- make.names(levels(group_f))
     }
+    .cr <- covariate_add_to_design(design_mat, covariates, fit_samples,
+                                   logger = function(m) logger(paste0("[DIA PTM DE] ", mat_label, ": ", m)))
+    design_mat <- .cr$design
+    .cov_info[[mat_label]] <<- .cr[c("used", "dropped")]
+
+    # Per-condition sample weights: advanced setting only (default unweighted).
+    # Estimated on the sites with a value in every sample, as on the protein routes.
+    aw <- NULL
+    if (isTRUE(use_array_weights)) {
+      .cc <- stats::complete.cases(fit_mat)
+      if (sum(.cc) >= 50L && length(unique(fit_group)) >= 2L) {
+        aw <- tryCatch(limma::arrayWeights(fit_mat[.cc, , drop = FALSE], design_mat,
+                                           var.group = fit_group),
+                       error = function(e) NULL)
+        if (!is.null(aw) && (!all(is.finite(aw)) || any(aw <= 0))) aw <- NULL
+      }
+      if (is.null(aw)) {
+        logger(paste0("[DIA PTM DE] ", mat_label, ": sample weights could not be estimated ",
+                      "(fewer than 50 sites with a value in every sample, or no usable estimate) - unweighted fit."))
+        .aw_info[[mat_label]] <<- list(weights = NULL, requested = TRUE)
+      } else {
+        .w <- tapply(aw, fit_group, function(x) x[1])
+        # A condition with one sample has no residual: its weight means nothing (as on the protein routes)
+        .nw <- table(fit_group)[names(.w)]
+        .w[.nw < 2L] <- NA_real_
+        logger(paste0("[DIA PTM DE] ", mat_label, ": per-condition weights ",
+                      paste0(names(.w), " = ", round(.w, 2), collapse = ", ")))
+        .aw_info[[mat_label]] <<- list(weights = .w, requested = TRUE)
+      }
+    }
 
     # Fit model (with optional duplicateCorrelation for pairing)
     if (!is.null(subject_pairing)) {
-      block_vec <- subject_pairing[use_samples]
+      block_vec <- as.character(subject_pairing[fit_samples])
+      # A sample without a subject (e.g. in a condition that is not paired) is its own block
+      .nob <- is.na(block_vec) | !nzchar(block_vec)
+      if (any(.nob)) block_vec[.nob] <- paste0(".unpaired_", fit_samples[.nob])
       corfit    <- tryCatch(
-        limma::duplicateCorrelation(sub_mat, design_mat, block = block_vec),
+        limma::duplicateCorrelation(fit_mat, design_mat, block = block_vec, weights = aw),
         error = function(e) NULL
       )
       cc <- if (!is.null(corfit)) corfit$consensus.correlation else NA_real_
       if (!is.null(corfit) && is.finite(cc) && abs(cc) < 0.99) {
-        fit <- limma::lmFit(sub_mat, design_mat,
+        fit <- limma::lmFit(fit_mat, design_mat,
                             block = block_vec,
-                            correlation = cc)
+                            correlation = cc, weights = aw)
       } else {
-        if (!is.null(corfit))
-          logger(paste0("[DIA PTM] Unusable duplicateCorrelation consensus (", cc,
-                        ") - falling back to unpaired fit."))
-        fit <- limma::lmFit(sub_mat, design_mat)
+        logger(paste0("[DIA PTM] ", mat_label, ": no usable duplicateCorrelation consensus (", cc,
+                      ") - falling back to unpaired fit."))
+        .pair_fallback[[mat_label]] <<- TRUE
+        fit <- limma::lmFit(fit_mat, design_mat, weights = aw)
       }
     } else {
-      fit <- limma::lmFit(sub_mat, design_mat)
+      fit <- limma::lmFit(fit_mat, design_mat, weights = aw)
     }
 
     # Contrasts
@@ -14245,8 +19880,11 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
          n_detect_fallback = n_detect_fallback,
          n_knn_rows_skipped = n_knn_rows_skipped,
          n_knn_values = n_knn_values,
+         n_minprob_values = n_minprob_values,
          knn_scope = knn_scope,
-         de_min_valid_effective = de_min_valid_effective)
+         de_min_valid_effective = de_min_valid_effective,
+         n_fit_conditions = length(unique(fit_group)),
+         n_fit_samples = length(fit_samples))
   }
 
   # ── Tier C: sites that cannot be tested by limma ──────────────────────────
@@ -14276,8 +19914,10 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     .scale_thr    <- !isTRUE(cache$software == "pd_tmt") &&
                      !identical(cache$acquisition_mode, "dda")
     .grp_sizes    <- table(group_vec)
+    .adv_frac <- cache$advanced$min_valid_frac
     .thr <- vapply(names(.grp_sizes), function(.g)
-      if (.scale_thr) max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
+      if (!is.null(.adv_frac)) max(.de_min_valid, as.integer(ceiling(.adv_frac * .grp_sizes[[.g]])))
+      else if (.scale_thr) max(.de_min_valid, as.integer(ceiling(0.5 * .grp_sizes[[.g]])))
       else .de_min_valid, integer(1))
     names(.thr) <- names(.grp_sizes)
 
@@ -14348,7 +19988,7 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
   # matrix: only the Absolute PTM fit runs, and the other two results are NULL.
   .layers   <- ptm_layers(cache)
   adj_res   <- if ("adjusted" %in% .layers)
-                 .run_limma_on_mat(cache$ptm_adj_matrix,  "Adjusted",     use_knn = FALSE,
+                 .run_limma_on_mat(cache$ptm_adj_matrix,  "Adjusted",     use_knn = FALSE, use_minprob = FALSE,
                                    detect_mat = cache$ptm_abs_matrix,
                                    use_trend  = FALSE)
   unadj_res <- .run_limma_on_mat(cache$ptm_abs_matrix,  "Absolute PTM",
@@ -14379,12 +20019,26 @@ dia_ptm_limma_de <- function(cache, cond_test, cond_ref,
     n_estimable_unadjusted = unadj_res$n_estimable,
     n_estimable_protein    = prot_res$n_estimable,
     n_detect_fallback_adjusted = adj_res$n_detect_fallback,
+    # Covariates: the first model that used them, and any model that dropped them
+    covariates_used    = { .u <- Filter(function(x) length(x$used), .cov_info)
+                           if (length(.u)) .u[[1]]$used else NULL },
+    covariates_dropped = { .d <- Filter(function(x) !is.null(x$dropped), .cov_info)
+                           if (length(.d)) paste0(.d[[1]]$dropped, " (", paste(names(.d), collapse = ", "), ")") else NULL },
+    # Model scope and weights (OSMSS 4.0: one model over all conditions)
+    n_fit_conditions   = unadj_res$n_fit_conditions,
+    n_fit_samples      = unadj_res$n_fit_samples,
+    array_weights_requested = isTRUE(use_array_weights),
+    array_weights      = lapply(.aw_info, function(x) x$weights),
+    pairing_fallback   = if (length(.pair_fallback)) names(.pair_fallback) else NULL,
     knn_max_missing_per_cond   = knn_max_missing_per_cond,
     n_knn_rows_skipped_unadjusted = unadj_res$n_knn_rows_skipped,
     n_knn_rows_skipped_protein    = prot_res$n_knn_rows_skipped,
     n_knn_values_unadjusted       = unadj_res$n_knn_values,
     n_knn_values_protein          = prot_res$n_knn_values,
+    n_minprob_values_unadjusted   = unadj_res$n_minprob_values,
+    n_minprob_values_protein      = prot_res$n_minprob_values,
     knn_scope                     = unadj_res$knn_scope,
+    knn_imputation                = use_knn_imputation,
     imputed_cache                 = imputed_cache,
     de_min_valid_per_cond         = as.integer(de_min_valid_per_cond),
     de_require_both_arms          = isTRUE(cache$software == "pd_tmt"),
@@ -15178,4 +20832,794 @@ save_prerun_preview <- function(bundle, download_filename, logger_fn = message) 
     logger_fn(paste0("Warning: could not save prerun preview to cache \u2014 ", e$message))
   })
   invisible(preview)
+}
+
+# =============================================================================
+# Kinase-Site Analysis (PhosR algorithm). OSMSS 4.0 (A8): moved out of
+# server_ks_scoring.R unchanged, so the page and its Script call the same code.
+# =============================================================================
+ks_score_motif <- function(seqwin_vec, pwm) {
+  aa_order <- rownames(pwm)
+  vapply(seqwin_vec, function(seq15) {
+    if (nchar(seq15) < 15L) return(0)
+    score <- 0
+    for (pos in seq_len(15L)) {
+      aa <- substr(seq15, pos, pos)
+      if (aa %in% aa_order) score <- score + pwm[aa, pos]
+    }
+    score
+  }, numeric(1L))
+}
+
+ks_minmax <- function(mat) {
+  result <- apply(mat, 2L, function(x) {
+    rng <- range(x, na.rm = TRUE)
+    if (rng[2L] == rng[1L]) return(rep(0, length(x)))
+    (x - rng[1L]) / (rng[2L] - rng[1L])
+  })
+  # apply on a 1-row matrix returns a named vector (dims dropped); restore shape
+  if (!is.matrix(result))
+    matrix(result, nrow = nrow(mat), dimnames = dimnames(mat))
+  else
+    result
+}
+
+# ---------------------------------------------------------------------------
+# Core scoring pipeline
+#   mat_filt  : pre-filtered (and deduplicated) sites × samples matrix
+#   seqs_filt : named character PhosR_ID -> 15-mer
+# Returns a named list with all score matrices and kinase summary.
+# ---------------------------------------------------------------------------
+ks_run_pipeline <- function(mat_filt, seqs_filt, ref) {
+  motif_list     <- ref$motif_list
+  substrate_list <- ref$substrate_list
+  num_input_seq  <- ref$num_input_seq
+  NUM_MOTIF <- 5L
+  NUM_SUB   <- 1L
+
+  # 1. Impute remaining NAs (column mean)
+  mat_imp <- mat_filt
+  for (j in seq_len(ncol(mat_imp))) {
+    col    <- mat_imp[, j]
+    na_idx <- which(is.na(col))
+    if (length(na_idx) > 0L)
+      mat_imp[na_idx, j] <- mean(col, na.rm = TRUE)
+  }
+
+  # 2. Row-wise Z-score
+  row_means <- rowMeans(mat_imp)
+  row_sds   <- apply(mat_imp, 1L, sd)
+  row_sds[row_sds == 0 | is.na(row_sds)] <- 1
+  mat_std   <- sweep(sweep(mat_imp, 1L, row_means, "-"), 1L, row_sds, "/")
+
+  # 3. Extract 15-mer windows (centre ±7)
+  seq_win <- vapply(seqs_filt[rownames(mat_std)], function(s) {
+    if (is.na(s) || nchar(s) < 15L)
+      return(paste(rep("_", 15L), collapse = ""))
+    mid <- (nchar(s) + 1L) %/% 2L
+    substr(s, max(1L, mid - 7L), min(nchar(s), mid + 7L))
+  }, character(1L))
+
+  # 4. Motif scoring
+  motif_kinases  <- names(num_input_seq)[num_input_seq >= NUM_MOTIF]
+  motif_filtered <- motif_list[motif_kinases]
+  motif_mat      <- matrix(NA_real_, nrow(mat_std), length(motif_kinases),
+                           dimnames = list(rownames(mat_std), motif_kinases))
+  for (i in seq_along(motif_kinases)) {
+    k   <- motif_kinases[i]
+    pwm <- motif_filtered[[k]]
+    if (!is.matrix(pwm) || ncol(pwm) < 15L) next
+    motif_mat[, i] <- ks_score_motif(seq_win, pwm)
+  }
+  motif_mat <- ks_minmax(motif_mat)
+
+  # 5. Profile scoring
+  n_subs_detected <- vapply(substrate_list, function(subs)
+    sum(subs %in% rownames(mat_std)), integer(1L))
+
+  ks_profiles <- lapply(substrate_list, function(subs) {
+    present <- intersect(subs, rownames(mat_std))
+    if (length(present) == 0L) return(NA_real_)
+    if (length(present) == 1L) return(mat_std[present, ])
+    apply(mat_std[present, , drop = FALSE], 2L, median)
+  })
+
+  profile_kinases  <- names(n_subs_detected)[n_subs_detected >= NUM_SUB]
+  profile_profiles <- ks_profiles[profile_kinases]
+  valid_profiles   <- !vapply(profile_profiles,
+                              function(x) all(is.na(x)), logical(1L))
+  profile_kinases  <- profile_kinases[valid_profiles]
+  profile_profiles <- profile_profiles[profile_kinases]
+
+  if (length(profile_kinases) == 0L) {
+    # No PSP substrates in this site set — skip profile scoring entirely.
+    # Combined scoring will fall back to motif-only via the supplement step.
+    profile_mat_ref <- matrix(NA_real_, 0L, ncol(mat_std),
+                              dimnames = list(NULL, colnames(mat_std)))
+    profile_mat     <- matrix(NA_real_, nrow(mat_std), 0L,
+                              dimnames = list(rownames(mat_std), character(0)))
+  } else {
+    profile_mat_ref <- do.call(rbind, profile_profiles)
+    rownames(profile_mat_ref) <- profile_kinases
+    profile_mat <- matrix(NA_real_, nrow(mat_std), length(profile_kinases),
+                          dimnames = list(rownames(mat_std), profile_kinases))
+    for (i in seq_len(nrow(mat_std))) {
+      site_vec <- mat_std[i, ]
+      cors     <- apply(profile_mat_ref, 1L,
+                        function(kin_vec) suppressWarnings(cor(site_vec, kin_vec)))
+      cors[is.na(cors)] <- 0
+      profile_mat[i, ]  <- (cors + 1) / 2
+    }
+  }
+
+  # 6. Combined score (log-rank weighted average)
+  shared_kinases <- intersect(colnames(motif_mat), colnames(profile_mat))
+  w1 <- log(rank(num_input_seq[shared_kinases]) + 1)
+  w2 <- log(rank(n_subs_detected[shared_kinases]) + 1)
+  w3 <- w1 + w2
+  combined_mat <- matrix(NA_real_, nrow(mat_std), length(shared_kinases),
+                         dimnames = list(rownames(mat_std), shared_kinases))
+  for (i in seq_along(shared_kinases)) {
+    k <- shared_kinases[i]
+    combined_mat[, i] <- (w1[i] / w3[i]) * motif_mat[, k] +
+                         (w2[i] / w3[i]) * profile_mat[, k]
+  }
+
+  # 7. Motif fallback: supplement combined with motif-only kinases
+  motif_supplement <- setdiff(colnames(motif_mat), colnames(combined_mat))
+  if (length(motif_supplement) > 0L) {
+    extra       <- motif_mat[rownames(combined_mat), motif_supplement, drop = FALSE]
+    score_mat   <- cbind(combined_mat, extra)
+    score_label <- "KS Score (combined + motif fallback)"
+  } else {
+    score_mat   <- combined_mat
+    score_label <- "KS Combined Score"
+  }
+
+  # 8. Kinase activity matrix: kinases × samples (median substrate Z-score)
+  #    For kinases with PSP substrates in data: use true median profile.
+  #    For all other scored kinases (motif-fallback): compute proxy profile =
+  #    mean Z-score of the top-3 highest-scoring sites. This lets the activity
+  #    heatmap show all scored kinases, not just the PSP-confirmed few.
+  TOP_PROXY_SITES <- 3L
+  all_scored_kinases <- colnames(score_mat)
+  psp_kinases  <- intersect(shared_kinases, rownames(profile_mat_ref))
+  proxy_needed <- setdiff(all_scored_kinases, psp_kinases)
+
+  # Build base: PSP-confirmed rows
+  psp_mat <- if (length(psp_kinases) > 0L)
+    profile_mat_ref[psp_kinases, , drop = FALSE]
+  else
+    matrix(NA_real_, 0L, ncol(mat_std),
+           dimnames = list(character(0), colnames(mat_std)))
+
+  # Build proxy rows for motif-fallback kinases
+  proxy_mat <- matrix(NA_real_, length(proxy_needed), ncol(mat_std),
+                      dimnames = list(proxy_needed, colnames(mat_std)))
+  if (length(proxy_needed) > 0L && nrow(mat_std) > 0L) {
+    for (k in proxy_needed) {
+      if (!(k %in% colnames(score_mat))) next
+      kin_scores  <- score_mat[, k]
+      top_sorted  <- sort(kin_scores, decreasing = TRUE, na.last = NA)
+      n_top       <- min(TOP_PROXY_SITES, length(top_sorted))
+      if (n_top == 0L) next                  # all-NA column (e.g. mouse kinase missing PWM)
+      top_sites   <- names(top_sorted[seq_len(n_top)])
+      proxy_mat[k, ] <- colMeans(mat_std[top_sites, , drop = FALSE], na.rm = TRUE)
+    }
+  }
+
+  ks_activity_mat  <- rbind(psp_mat, proxy_mat)
+  ks_activity_type <- c(rep("PSP confirmed",  nrow(psp_mat)),
+                        rep("Proxy (top sites)", nrow(proxy_mat)))
+  names(ks_activity_type) <- rownames(ks_activity_mat)
+
+  # 9. Kinase summary — covers ALL scored kinases (combined + motif fallback)
+  #    so that the activity heatmap renderer can intersect against it.
+  all_scored_for_summary <- colnames(score_mat)
+  mean_all <- colMeans(score_mat[, all_scored_for_summary, drop = FALSE], na.rm = TRUE)
+  kin_summary   <- data.frame(
+    Kinase        = all_scored_for_summary,
+    N_Motif_Seqs  = num_input_seq[all_scored_for_summary],
+    N_Subs_Det    = n_subs_detected[all_scored_for_summary],
+    Mean_Combined = mean_all,
+    stringsAsFactors = FALSE
+  )
+  kin_summary <- kin_summary[order(kin_summary$Mean_Combined, decreasing = TRUE), ]
+
+  list(
+    score_mat        = score_mat,
+    motif_mat        = motif_mat,
+    combined_mat     = combined_mat,
+    profile_mat      = profile_mat,
+    ks_activity_mat  = ks_activity_mat,
+    ks_activity_type = ks_activity_type,
+    kin_summary      = kin_summary,
+    score_label      = score_label,
+    n_subs_detected  = n_subs_detected,
+    shared_kinases   = shared_kinases
+  )
+}
+# The PhosR reference (kinase motifs and known substrates) for one species, from
+# the files ensure_phosr_reference() builds out of the installed PhosR package.
+# mouse_weights: "human" (default: the human motif weights) or "mouse" (PhosR's own).
+ks_reference <- function(species = "human", mouse_weights = "human", logger = NULL) {
+  lg <- logger %||% function(...) NULL
+  if (!ensure_phosr_reference(lg))
+    stop("Kinase-Site Analysis needs the PhosR package: BiocManager::install('PhosR').")
+  ml <- readRDS(file.path(PHOSR_REF_DIR, paste0("phosr_motif_",    species, ".rds")))
+  sl <- readRDS(file.path(PHOSR_REF_DIR, paste0("phosr_substrate_", species, ".rds")))
+  if (species == "mouse" && identical(mouse_weights, "mouse"))
+    ml$NumInputSeq <- readRDS(phosr_ref_files()[["weights_mouse_native"]])
+  list(motif_list = ml, substrate_list = sl, num_input_seq = ml$NumInputSeq,
+       all_kinase_ids = names(ml$NumInputSeq))
+}
+
+# Reads the PhosR export of PTM DE (one row per site: PhosR_ID, 15-mer flanking
+# sequence, per-sample values, optionally log2FC / adj.pvalue, and for TMT the
+# "__plex__" / "__condition__" rows). Sites listed twice get their per-sample median.
+ks_read_csv <- function(file_path) {
+  df <- read.csv(file_path, stringsAsFactors = FALSE, check.names = FALSE)
+  required <- c("PhosR_ID", "Flanking_Sequence_15mer")
+  if (!all(required %in% colnames(df)))
+    return(list(error = paste0("Missing required columns: ",
+                               paste(setdiff(required, colnames(df)), collapse = ", "))))
+  meta_cols   <- c("PhosR_ID", "Gene", "Protein", "Residue",
+                   "Flanking_Sequence_15mer", "log2FC", "adj.pvalue")
+  sample_cols <- setdiff(colnames(df), meta_cols)
+  if (length(sample_cols) == 0L)
+    return(list(error = "No sample columns found. Expected columns beyond metadata."))
+
+  # TMT plex row (PhosR_ID == "__plex__") and condition row ("__condition__"),
+  # written by the TMT PTM DE export
+  plex_row_idx <- which(df$PhosR_ID == "__plex__")
+  cond_row_idx <- which(df$PhosR_ID == "__condition__")
+  meta_row_idx <- c(plex_row_idx, cond_row_idx)
+  plex_labels <- NULL; condition_labels <- NULL
+  if (length(plex_row_idx) > 0L) {
+    plex_labels <- setNames(as.character(unlist(df[plex_row_idx[1L], sample_cols, drop = FALSE][1L, ])), sample_cols)
+    plex_labels <- plex_labels[!is.na(plex_labels)]
+  }
+  if (length(cond_row_idx) > 0L) {
+    condition_labels <- setNames(as.character(unlist(df[cond_row_idx[1L], sample_cols, drop = FALSE][1L, ])), sample_cols)
+    condition_labels <- condition_labels[!is.na(condition_labels)]
+  }
+  if (length(meta_row_idx) > 0L) {
+    df <- df[-meta_row_idx, , drop = FALSE]
+    # the metadata rows made read.csv read the sample columns as text
+    df[, sample_cols] <- lapply(df[, sample_cols], function(x) suppressWarnings(as.numeric(x)))
+  }
+
+  mat_raw <- as.matrix(df[, sample_cols, drop = FALSE])
+  rownames(mat_raw) <- df$PhosR_ID
+  if (anyDuplicated(rownames(mat_raw))) {
+    uid     <- unique(rownames(mat_raw))
+    mat_raw <- do.call(rbind, lapply(uid, function(pid) {
+      rows <- mat_raw[rownames(mat_raw) == pid, , drop = FALSE]
+      if (nrow(rows) == 1L) return(rows)
+      matrix(apply(rows, 2L, function(x) if (all(is.na(x))) NA_real_ else median(x, na.rm = TRUE)),
+             nrow = 1L, dimnames = list(pid, colnames(rows)))
+    }))
+    df <- df[!duplicated(df$PhosR_ID), , drop = FALSE]
+  }
+  list(df = df, mat_raw = mat_raw,
+       seqs_all = setNames(df$Flanking_Sequence_15mer, df$PhosR_ID),
+       has_de_cols = all(c("log2FC", "adj.pvalue") %in% colnames(df)),
+       plex_labels = plex_labels, condition_labels = condition_labels,
+       sample_cols = sample_cols)
+}
+
+# Sites with values in at least half the samples; for TMT with two or more plexes,
+# plex effects removed with RUVIII (ruv package, k = 1, every site a pseudo-control,
+# conditions kept as the variation to preserve). Missing values stay missing.
+ks_prepare_sites <- function(input, logger = NULL, tag = "[KS RUV]") {
+  lg <- logger %||% function(...) NULL
+  mat_raw <- input$mat_raw
+  pct_valid <- rowMeans(!is.na(mat_raw))
+  mat_filt  <- mat_raw[pct_valid >= 0.5, , drop = FALSE]
+  seqs_filt <- input$seqs_all[rownames(mat_filt)]
+  plex_labels <- input$plex_labels; condition_labels <- input$condition_labels
+  ruv_applied <- FALSE
+  lg(paste0(tag, " plex_labels present: ", !is.null(plex_labels),
+            " | ruv available: ", requireNamespace("ruv", quietly = TRUE)))
+  if (!is.null(plex_labels) && length(plex_labels) >= 2L && requireNamespace("ruv", quietly = TRUE)) {
+    tryCatch({
+      common_cols <- intersect(colnames(mat_filt), names(plex_labels))
+      lg(paste0(tag, " common_cols matched: ", length(common_cols), " / ", ncol(mat_filt)))
+      if (length(common_cols) >= 2L) {
+        mat_for_ruv <- mat_filt[, common_cols, drop = FALSE]
+        na_mask     <- is.na(mat_for_ruv)
+        mat_imputed <- mat_for_ruv
+        for (j in seq_len(ncol(mat_imputed))) {
+          col <- mat_imputed[, j]
+          mat_imputed[is.na(col), j] <- mean(col, na.rm = TRUE)
+        }
+        keep_rows   <- rowSums(!is.na(mat_imputed)) > 0L
+        mat_imputed <- mat_imputed[keep_rows, , drop = FALSE]
+        na_mask_sub <- na_mask[keep_rows, , drop = FALSE]
+        cond_vec <- condition_labels[common_cols]
+        if (!is.null(cond_vec) && length(unique(cond_vec[!is.na(cond_vec)])) >= 2L) {
+          cond_fac <- factor(cond_vec)
+          M_design <- model.matrix(~ cond_fac - 1)   # one-hot: required by RUVIII
+          lg(paste0(tag, " using condition design matrix (one-hot)"))
+        } else {
+          M_design <- matrix(1, nrow = ncol(mat_imputed), ncol = 1)
+          lg(paste0(tag, " using intercept-only matrix"))
+        }
+        ctl_idx       <- seq_len(nrow(mat_imputed))
+        mat_corrected <- t(ruv::RUVIII(Y = t(mat_imputed), M = M_design, ctl = ctl_idx, k = 1L))
+        mat_corrected[na_mask_sub] <- NA_real_
+        mat_filt[rownames(mat_corrected), common_cols] <- mat_corrected
+        ruv_applied <- TRUE
+        lg(paste0(tag, " RUVphospho plex correction applied (k=1)"))
+      }
+    }, error = function(e) lg(paste0(tag, " RUVphospho failed, proceeding without correction: ", e$message)))
+  }
+  list(mat_filt = mat_filt, seqs_filt = seqs_filt, ruv_applied = ruv_applied)
+}
+
+# Kinase-substrate scoring of the Kinase-Site Analysis page (Run PhosR Predictions).
+# With selected sites (pre_filter_on): those sites. Else, with log2FC / adj.pvalue in
+# the file: the significant sites (adj.p < 0.05), up and down scored separately, the
+# top 50 by |log2FC| unless show_all_sig_sites. Else: every site (the 50 most variable
+# shown). Kinases: those selected, or the top 60 by mean score unless show_all_kinases.
+ks_score <- function(input, species = "human", mouse_weights = "human",
+                     pre_filter_on = FALSE, selected_sites = NULL, selected_kinases = NULL,
+                     show_all_kinases = FALSE, show_all_sig_sites = FALSE, logger = NULL) {
+  df <- input$df
+  pr <- ks_prepare_sites(input, logger, "[KS RUV]")
+  mat_filt <- pr$mat_filt; seqs_filt <- pr$seqs_filt
+  ref <- ks_reference(species, mouse_weights, logger)
+  pre_filter_on <- isTRUE(pre_filter_on)
+  TOP_K       <- if (isTRUE(show_all_kinases)) Inf else 60L
+  TOP_N_SITES <- if (isTRUE(show_all_sig_sites)) Inf else 50L
+  .top_kinases <- function(res) {
+    kin_mean_sorted <- sort(colMeans(res$score_mat, na.rm = TRUE), decreasing = TRUE, na.last = NA)
+    n_keep <- min(if (is.finite(TOP_K)) TOP_K else length(kin_mean_sorted), length(kin_mean_sorted))
+    names(kin_mean_sorted[seq_len(n_keep)])
+  }
+
+  if (pre_filter_on && length(selected_sites) > 0L) {
+    found <- selected_sites[selected_sites %in% rownames(mat_filt)]
+    if (length(found) == 0L)
+      return(list(error = paste0("None of the ", length(selected_sites),
+                                 " selected sites passed the 50% missingness filter.")))
+    res <- ks_run_pipeline(mat_filt[found, , drop = FALSE], seqs_filt[found], ref)
+    # Mean across sites ranks kinases (after per-kinase min-max every max is 1)
+    if (length(selected_kinases) > 0L) {
+      found_kin <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+      user_kinase_filter <- TRUE
+    } else {
+      found_kin <- .top_kinases(res)
+      user_kinase_filter <- FALSE
+    }
+    missing_sites <- setdiff(selected_sites, rownames(mat_filt))
+    res$selected_sites <- found; res$selected_kinases <- found_kin
+    res$missing_sites <- missing_sites; res$mode <- "prefilter"
+    res$cluster_rows <- FALSE; res$cluster_cols <- !user_kinase_filter
+    n_miss <- length(missing_sites)
+    return(list(result_up = res, result_down = NULL, mode = "prefilter",
+                status = paste0("Done. ", length(found), " site(s) scored",
+                                if (n_miss > 0L) paste0(" (", n_miss, " not in dataset)") else "",
+                                ", ", length(found_kin), " kinase(s) shown.")))
+  }
+
+  if (isTRUE(input$has_de_cols)) {
+    df_sig  <- df[!is.na(df$adj.pvalue) & !is.na(df$log2FC) & df$adj.pvalue < 0.05 &
+                  df$PhosR_ID %in% rownames(mat_filt), ]
+    df_up   <- df_sig[df_sig$log2FC > 0, ]
+    df_down <- df_sig[df_sig$log2FC < 0, ]
+    df_up   <- df_up[order(abs(df_up$log2FC), decreasing = TRUE), ]
+    df_down <- df_down[order(abs(df_down$log2FC), decreasing = TRUE), ]
+    ids_up   <- df_up$PhosR_ID[seq_len(min(if (is.finite(TOP_N_SITES)) TOP_N_SITES else nrow(df_up), nrow(df_up)))]
+    ids_down <- df_down$PhosR_ID[seq_len(min(if (is.finite(TOP_N_SITES)) TOP_N_SITES else nrow(df_down), nrow(df_down)))]
+    .score_directional <- function(ids, dir_mode) {
+      if (length(ids) == 0L) return(NULL)
+      res <- ks_run_pipeline(mat_filt[ids, , drop = FALSE], seqs_filt[ids], ref)
+      if (pre_filter_on && length(selected_kinases) > 0L) {
+        found_kin  <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+        clust_cols <- FALSE
+      } else {
+        found_kin  <- .top_kinases(res)
+        clust_cols <- TRUE
+      }
+      res$selected_sites <- ids; res$selected_kinases <- found_kin
+      res$missing_sites <- character(0); res$mode <- dir_mode
+      res$cluster_rows <- TRUE; res$cluster_cols <- clust_cols
+      res
+    }
+    return(list(result_up = .score_directional(ids_up, "auto_up"),
+                result_down = .score_directional(ids_down, "auto_down"), mode = "auto",
+                status = paste0("Done. Up: ", length(ids_up), " site(s), Down: ", length(ids_down),
+                                " site(s) (padj<0.05",
+                                if (isTRUE(show_all_sig_sites)) ", all sig sites" else ", top 50 by |log2FC|", ").")))
+  }
+
+  # No DE columns: every site is scored; the most variable are shown
+  res <- ks_run_pipeline(mat_filt, seqs_filt, ref)
+  all_site_ids <- rownames(mat_filt)
+  if (is.finite(TOP_N_SITES) && length(all_site_ids) > TOP_N_SITES) {
+    row_vars <- apply(mat_filt, 1L, var, na.rm = TRUE)
+    row_vars[is.na(row_vars)] <- 0
+    display_sites <- names(sort(row_vars, decreasing = TRUE)[seq_len(TOP_N_SITES)])
+    site_note <- paste0("top ", TOP_N_SITES, " by variance")
+  } else {
+    display_sites <- all_site_ids
+    site_note <- "all sites"
+  }
+  if (pre_filter_on && length(selected_kinases) > 0L) {
+    display_kinases <- selected_kinases[selected_kinases %in% colnames(res$score_mat)]
+    clust_cols <- FALSE
+  } else {
+    display_kinases <- .top_kinases(res)
+    clust_cols <- TRUE
+  }
+  res$selected_sites <- display_sites; res$selected_kinases <- display_kinases
+  res$missing_sites <- character(0); res$mode <- "all"
+  res$cluster_rows <- TRUE; res$cluster_cols <- clust_cols
+  list(result_up = res, result_down = NULL, mode = "all",
+       status = paste0("Done. ", length(display_sites), " site(s) shown (", site_note,
+                       ", no DE columns in CSV \u2014 run PTM DE before exporting to enable DE-guided mode)."))
+}
+
+# Kinase activity from every quantified site (the "all PTMs" rerun of the
+# Kinase Activity tab), ignoring the DE filter.
+ks_full_activity <- function(input, species = "human", mouse_weights = "human",
+                             show_all_kinases = FALSE, logger = NULL) {
+  pr  <- ks_prepare_sites(input, logger, "[KS Full Activity RUV]")
+  ref <- ks_reference(species, mouse_weights, logger)
+  res_full <- ks_run_pipeline(pr$mat_filt, pr$seqs_filt, ref)
+  TOP_K <- if (isTRUE(show_all_kinases)) Inf else 60L
+  kin_mean_sorted <- sort(colMeans(res_full$score_mat, na.rm = TRUE), decreasing = TRUE, na.last = NA)
+  n_keep <- min(if (is.finite(TOP_K)) TOP_K else length(kin_mean_sorted), length(kin_mean_sorted))
+  res_full$selected_sites   <- rownames(pr$mat_filt)
+  res_full$selected_kinases <- names(kin_mean_sorted[seq_len(n_keep)])
+  res_full$missing_sites    <- character(0)
+  res_full$mode             <- "all"
+  res_full$cluster_rows     <- TRUE
+  res_full$cluster_cols     <- TRUE
+  res_full
+}
+
+# =============================================================================
+# Cross-Experiment Comparison (proteins and PTM sites). OSMSS 4.0 (A8): moved out
+# of server_cross_exp.R / server_ptm_cross_exp.R unchanged, so each page and its
+# Script call the same code. A gene (or site) is regulated in an experiment when
+# log2FC > 1 (up) or < -1 (down) with adjusted P (or BFDR / permutation FDR) < 0.05.
+# =============================================================================
+CE_FC_UP <- 1; CE_FC_DOWN <- -1; CE_P_THRESH <- 0.05
+
+# The gene-name, log2FC and significance columns of an OSMSS DE table; the lists
+# run from most to least specific (MSstats, SAINT, DIA limma, proDA exports).
+ce_detect_de_cols <- function(df) {
+  nms <- names(df)
+  gene_col <- NA_character_
+  for (cn in c("GeneName", "Gene", "Prey", "Protein")) if (cn %in% nms) { gene_col <- cn; break }
+  fc_col <- NA_character_
+  for (cn in c("Log2FC", "log2FC", "log2fc")) if (cn %in% nms) { fc_col <- cn; break }
+  sig_col <- NA_character_; sig_label <- NA_character_
+  for (cn in c("Adj.Pvalue", "AdjP_BH", "AdjPValue", "AdjPvalue", "BFDR", "PermFDR")) {
+    if (cn %in% nms) {
+      sig_col   <- cn
+      sig_label <- switch(cn, "Adj.Pvalue" = "Adj. P-value (BH)", "AdjP_BH" = "Adj. P-value (BH)",
+                          "AdjPValue" = "Adj. P-value", "AdjPvalue" = "Adj. P-value",
+                          "BFDR" = "BFDR (SAINTexpress)", "PermFDR" = "Permutation FDR", cn)
+      break
+    }
+  }
+  list(gene_col = gene_col, fc_col = fc_col, sig_col = sig_col, sig_label = sig_label)
+}
+
+ce_classify_genes <- function(df, gene_col, fc_col, sig_col) {
+  fc   <- suppressWarnings(as.numeric(df[[fc_col]]))
+  sig  <- suppressWarnings(as.numeric(df[[sig_col]]))
+  gene <- trimws(as.character(df[[gene_col]]))
+  sig[is.na(sig)] <- 1                                   # a missing P counts as not significant
+  gene[gene == "" | gene == "NA"] <- NA_character_
+  valid     <- !is.na(gene) & !is.na(fc) & is.finite(fc)
+  up_mask   <- valid & fc >  CE_FC_UP   & sig < CE_P_THRESH
+  down_mask <- valid & fc <  CE_FC_DOWN & sig < CE_P_THRESH
+  list(up = unique(gene[up_mask]), down = unique(gene[down_mask]),
+       nonsig = unique(gene[valid & !up_mask & !down_mask]), n_total = sum(valid))
+}
+
+# Reads OSMSS DE tables (one per experiment). files: one entry per file, in the
+# order given (NULL for a file that could not be used); problems: why.
+ce_read_de_files <- function(file_path) {
+  files <- vector("list", length(file_path)); problems <- character(0)
+  for (i in seq_along(file_path)) {
+    df <- tryCatch(read.csv(file_path[[i]], check.names = FALSE, stringsAsFactors = FALSE),
+                   error = function(e) NULL)
+    if (is.null(df) || nrow(df) == 0) { problems[as.character(i)] <- "Failed to read or empty CSV."; next }
+    cols <- ce_detect_de_cols(df)
+    if (is.na(cols$gene_col)) {
+      problems[as.character(i)] <- "Could not find gene name column (expected GeneName, Gene, Prey, or Protein)."; next
+    }
+    if (is.na(cols$fc_col)) { problems[as.character(i)] <- "Could not find Log2FC column."; next }
+    if (is.na(cols$sig_col)) {
+      problems[as.character(i)] <- paste0("Could not find a significance column. ",
+        "Expected one of: Adj.Pvalue, AdjP_BH, AdjPValue, AdjPvalue, BFDR, PermFDR."); next
+    }
+    files[[i]] <- c(cols[c("gene_col", "fc_col", "sig_col", "sig_label")],
+                    ce_classify_genes(df, cols$gene_col, cols$fc_col, cols$sig_col))
+  }
+  list(files = files, problems = problems)
+}
+
+# The membership table of up- and down-regulated sets across experiments.
+.ce_overlap <- function(sets, exp_names, id_col = "Gene") {
+  exp_letters <- LETTERS[seq_along(exp_names)]
+  all_up  <- unique(unlist(lapply(sets, `[[`, "up")))
+  all_dn  <- unique(unlist(lapply(sets, `[[`, "down")))
+  all_reg <- union(all_up, all_dn)
+  if (length(all_reg) == 0) return(data.frame())
+  mat <- data.frame(ID = all_reg,
+                    Consensus = ifelse(all_reg %in% all_up & all_reg %in% all_dn, "Discordant",
+                                       ifelse(all_reg %in% all_up, "Up", "Down")),
+                    stringsAsFactors = FALSE)
+  names(mat)[1] <- id_col
+  for (i in seq_along(sets))
+    mat[[exp_names[i]]] <- ifelse(all_reg %in% sets[[i]]$up, "Up",
+                                  ifelse(all_reg %in% sets[[i]]$down, "Down", ""))
+  mat$Up_Group <- vapply(all_reg, function(g) {
+    present <- which(vapply(sets, function(s) g %in% s$up, logical(1)))
+    if (length(present) == 0) "\u2014" else paste(exp_letters[present], collapse = "\u2229")
+  }, character(1))
+  mat$Down_Group <- vapply(all_reg, function(g) {
+    present <- which(vapply(sets, function(s) g %in% s$down, logical(1)))
+    if (length(present) == 0) "\u2014" else paste(exp_letters[present], collapse = "\u2229")
+  }, character(1))
+  mat$N_Exp_Regulated <- rowSums(mat[, exp_names, drop = FALSE] != "", na.rm = TRUE)
+  mat[order(-mat$N_Exp_Regulated, mat$Consensus, mat[[id_col]]), ]
+}
+
+# Per-experiment counts, and the membership table. exp_names: the labels shown
+# (one per usable file, in order).
+ce_compare <- function(files, exp_names) {
+  fps <- Filter(Negate(is.null), files)
+  rows <- lapply(seq_along(fps), function(i) {
+    fp <- fps[[i]]
+    other_up   <- unique(unlist(lapply(fps[-i], `[[`, "up")))
+    other_down <- unique(unlist(lapply(fps[-i], `[[`, "down")))
+    data.frame(Experiment = exp_names[i], Total_Detected = fp$n_total,
+               Upregulated = length(fp$up), Up_Unique = sum(!fp$up %in% other_up),
+               Downregulated = length(fp$down), Down_Unique = sum(!fp$down %in% other_down),
+               Non_Significant = length(fp$nonsig), Sig_Column = fp$sig_label,
+               stringsAsFactors = FALSE)
+  })
+  list(summary = do.call(rbind, rows), overlap = .ce_overlap(fps, exp_names, "Gene"))
+}
+
+# PTM DE Master tables: the four layers compared (site-level adjusted / absolute,
+# protein only, adjusted collapsed by protein).
+CPTM_LAYERS <- list(
+  adj      = list(label = "Adjusted PTM", id_col = "PTM_Label", fc_col = "Adjusted_log2FC",
+                  p_col = "Adjusted_adj.pvalue", dedup = FALSE, id_type = "PTM site"),
+  abs      = list(label = "Absolute PTM", id_col = "PTM_Label", fc_col = "Absolute_log2FC",
+                  p_col = "Absolute_adj.pvalue", dedup = FALSE, id_type = "PTM site"),
+  prot     = list(label = "Protein Only", id_col = "Gene", fc_col = "ProteinOnly_log2FC",
+                  p_col = "ProteinOnly_adj.pvalue", dedup = TRUE, id_type = "protein"),
+  collprot = list(label = "Adjusted \u2014 Collapsed by Protein", id_col = "Gene",
+                  fc_col = "Adjusted_log2FC", p_col = "Adjusted_adj.pvalue", dedup = TRUE,
+                  id_type = "protein"))
+
+cptm_classify_layer <- function(df, layer) {
+  id  <- trimws(as.character(df[[layer$id_col]]))
+  fc  <- suppressWarnings(as.numeric(df[[layer$fc_col]]))
+  sig <- suppressWarnings(as.numeric(df[[layer$p_col]]))
+  sig[is.na(sig)] <- 1
+  id[id == "" | id == "NA"] <- NA_character_
+  valid     <- !is.na(id) & !is.na(fc) & is.finite(fc)
+  up_mask   <- valid & fc >  CE_FC_UP   & sig < CE_P_THRESH
+  down_mask <- valid & fc <  CE_FC_DOWN & sig < CE_P_THRESH
+  up_ids <- unique(id[up_mask]); dn_ids <- unique(id[down_mask])
+  if (isTRUE(layer$dedup)) {
+    # collapsed layers: a protein is regulated when any of its sites is
+    all_valid_ids <- unique(id[valid])
+    ns_ids  <- setdiff(all_valid_ids, union(up_ids, dn_ids))
+    n_total <- length(all_valid_ids)
+  } else {
+    ns_ids  <- unique(id[valid & !up_mask & !down_mask])
+    n_total <- length(unique(id[valid]))
+  }
+  list(up = up_ids, down = dn_ids, nonsig = ns_ids, n_total = n_total)
+}
+
+cptm_read_files <- function(file_path) {
+  files <- vector("list", length(file_path)); problems <- character(0)
+  for (i in seq_along(file_path)) {
+    df <- tryCatch(read.csv(file_path[[i]], check.names = FALSE, stringsAsFactors = FALSE),
+                   error = function(e) NULL)
+    if (is.null(df) || nrow(df) == 0) { problems[as.character(i)] <- "Failed to read or empty CSV."; next }
+    avail <- Filter(function(lk) { l <- CPTM_LAYERS[[lk]]; all(c(l$id_col, l$fc_col, l$p_col) %in% names(df)) },
+                    names(CPTM_LAYERS))
+    if (length(avail) == 0) {
+      problems[as.character(i)] <- paste0("Not recognised as a PTM DE Master CSV. ",
+        "Expected columns like Adjusted_log2FC, Absolute_log2FC, ProteinOnly_log2FC."); next
+    }
+    files[[i]] <- list(avail_layers = avail,
+                       layer_sets = stats::setNames(lapply(avail, function(lk) cptm_classify_layer(df, CPTM_LAYERS[[lk]])), avail))
+  }
+  list(files = files, problems = problems)
+}
+
+# Per layer: NULL when a file lacks it, else the per-experiment counts and the
+# membership table.
+cptm_compare <- function(files, exp_names) {
+  fps <- Filter(Negate(is.null), files)
+  out <- lapply(stats::setNames(names(CPTM_LAYERS), names(CPTM_LAYERS)), function(lk) {
+    if (!all(vapply(fps, function(fp) lk %in% fp$avail_layers, logical(1)))) return(NULL)
+    sets <- lapply(fps, function(fp) fp$layer_sets[[lk]])
+    rows <- lapply(seq_along(sets), function(i) {
+      s <- sets[[i]]
+      other_up <- unique(unlist(lapply(sets[-i], `[[`, "up")))
+      other_dn <- unique(unlist(lapply(sets[-i], `[[`, "down")))
+      data.frame(Experiment = exp_names[i], Total_Detected = s$n_total,
+                 Upregulated = length(s$up), Up_Unique = sum(!s$up %in% other_up),
+                 Downregulated = length(s$down), Down_Unique = sum(!s$down %in% other_dn),
+                 Non_Significant = length(s$nonsig), stringsAsFactors = FALSE)
+    })
+    list(summary = do.call(rbind, rows), overlap = .ce_overlap(sets, exp_names, "ID"))
+  })
+  out
+}
+
+# =============================================================================
+# Protein Coverage (Proteome Discoverer proteins with nested peptides). OSMSS 4.0
+# (A8): moved out of server_protein_coverage.R unchanged, so the page and its
+# Script call the same code.
+# =============================================================================
+
+# The peptide table (nested rows) and the protein coverage column of a PD export,
+# from its lines (multi-line fields joined, High-confidence proteins kept).
+pd_coverage_tables <- function(all_lines, protein_idx = pd_protein_row_idx(all_lines, all_lines[1])) {
+  peptides <- NULL
+  pep_hdr_idx    <- grep("^,.*Annotated Sequence", all_lines)
+  pep_data_idx   <- setdiff(grep("^,", all_lines), pep_hdr_idx)
+  if (length(pep_hdr_idx) > 0 && length(pep_data_idx) > 0) {
+    pep_block <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]), collapse = "\n")
+    peptides <- tryCatch(read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
+                                  check.names = FALSE, na.strings = c("", "NA")),
+                         error = function(e) NULL)
+    if (is.null(peptides) || nrow(peptides) == 0) peptides <- "Failed to parse peptide data."
+  }
+  proteins <- NULL
+  if (length(protein_idx) > 0) {
+    protein_df <- tryCatch(read.csv(text = paste(c(all_lines[1], all_lines[protein_idx]), collapse = "\n"),
+                                    header = TRUE, stringsAsFactors = FALSE, check.names = FALSE,
+                                    na.strings = c("", "NA")),
+                           error = function(e) NULL)
+    if (!is.null(protein_df)) {
+      cov_col <- grep("Coverage \\[%\\]", colnames(protein_df), value = TRUE)[1]
+      acc_col <- grep("^Accession$", colnames(protein_df), value = TRUE)[1]
+      if (!is.na(cov_col) && !is.na(acc_col))
+        proteins <- data.frame(Accession = protein_df[[acc_col]],
+                               Coverage = suppressWarnings(as.numeric(protein_df[[cov_col]])),
+                               stringsAsFactors = FALSE)
+    }
+  }
+  list(peptides = peptides, proteins = proteins)
+}
+
+# Reads a Proteome Discoverer protein export (with peptides) for Protein Coverage.
+pd_coverage_read <- function(file_path) {
+  all_lines <- collapse_multiline_csv(readLines(file_path, warn = FALSE))
+  all_lines <- pd_filter_high_confidence(all_lines)$lines
+  pd_coverage_tables(all_lines)
+}
+
+# The peptides of one protein, placed on its sequence: start and end, sequence,
+# unique (one protein) or shared, PSMs and the mean abundance per condition; the
+# protein length (UniProt, else the last covered residue), the coverage (from the
+# export, else from the peptides) and the UniProt domains.
+protein_coverage_compute <- function(pd, accession, pos_col, cond_groups = NULL, logger = NULL) {
+  lg <- logger %||% function(...) NULL
+  pep_df <- pd$peptides
+  if (is.character(pep_df)) return(list(error = pep_df))
+  if (is.null(pep_df) || nrow(pep_df) == 0) return(list(error = "No peptide-level data found in this CSV."))
+  if (!(pos_col %in% colnames(pep_df)))
+    return(list(error = paste0("Column '", pos_col, "' not found in peptide data.")))
+  seq_col    <- grep("Annotated Sequence", colnames(pep_df), value = TRUE)[1]
+  master_col <- grep("Master Protein Accessions", colnames(pep_df), value = TRUE)[1]
+  psm_col    <- grep("^#\\s*PSMs$|^X\\.\\.PSMs$", colnames(pep_df), value = TRUE)[1]
+
+  # Peptides of the target: its accession in the positions column, or in
+  # Master Protein Accessions ("P60709 [40-50]; Q562R1 [41-51]", or "[40-50]")
+  pos_data <- pep_df[[pos_col]]; pos_data[is.na(pos_data)] <- ""
+  has_target_pos <- grepl(accession, pos_data, fixed = TRUE)
+  has_target_master <- logical(nrow(pep_df))
+  if (!is.na(master_col) && master_col %in% colnames(pep_df)) {
+    master_data <- pep_df[[master_col]]; master_data[is.na(master_data)] <- ""
+    has_target_master <- grepl(accession, master_data, fixed = TRUE)
+  }
+  target_pep <- pep_df[has_target_pos | has_target_master, , drop = FALSE]
+  if (nrow(target_pep) == 0) return(list(error = paste0("No peptides found for accession '", accession, "'.")))
+  lg(paste0("Protein Coverage: Found ", nrow(target_pep), " peptide rows for ", accession))
+
+  # Peptide abundance columns per condition (else each column on its own)
+  pep_abund_cols <- grep("^Abundance", colnames(pep_df), value = TRUE)
+  pep_abund_cols <- pep_abund_cols[!grepl("Ratio|P-Value|Variability|Normalized|Normalised|Count|Grouped",
+                                          pep_abund_cols, ignore.case = TRUE)]
+  pep_cond_map <- list()
+  if (length(cond_groups) > 0 && length(pep_abund_cols) > 0) {
+    for (gname in names(cond_groups)) {
+      matched <- intersect(cond_groups[[gname]], pep_abund_cols)
+      if (length(matched) > 0) pep_cond_map[[gname]] <- matched
+    }
+  }
+  if (length(pep_cond_map) == 0 && length(pep_abund_cols) > 0)
+    pep_cond_map <- setNames(as.list(pep_abund_cols), gsub("^Abundance:\\s*", "", pep_abund_cols))
+
+  records <- list()
+  for (i in seq_len(nrow(target_pep))) {
+    pos_str    <- as.character(target_pep[[pos_col]][i])
+    seq_str    <- if (!is.na(seq_col)) as.character(target_pep[[seq_col]][i]) else ""
+    psm_val    <- if (!is.na(psm_col)) suppressWarnings(as.integer(target_pep[[psm_col]][i])) else NA_integer_
+    if (is.na(psm_val)) psm_val <- 0L
+    clean_seq <- gsub("^\\[.*?\\]\\.", "", seq_str)          # flanking residues off
+    clean_seq <- gsub("\\.\\[.*?\\]$", "", clean_seq)
+    if (is.na(pos_str) || nchar(pos_str) == 0) next
+    pos_str <- chartr("\u2013\u2014", "--", pos_str)           # en/em dash (PD on Windows)
+    entries <- trimws(strsplit(pos_str, ";")[[1]])
+    entries <- entries[!is.na(entries) & nchar(entries) > 0]
+    target_entry <- grep(paste0("\\b", accession, "\\b"), entries, value = TRUE)
+    if (length(target_entry) == 0) target_entry <- entries[grepl("^\\s*\\[\\s*\\d+", entries)]
+    all_accessions <- trimws(gsub("\\s*\\[.*\\]", "", entries))
+    all_accessions <- all_accessions[nchar(all_accessions) > 0]
+    is_unique <- length(all_accessions) == 1
+    abund_text <- ""
+    if (length(pep_cond_map) > 0) {
+      abund_parts <- vapply(names(pep_cond_map), function(gname) {
+        vals <- suppressWarnings(as.numeric(target_pep[i, pep_cond_map[[gname]], drop = TRUE]))
+        if (all(is.na(vals))) paste0(gname, ": N/A")
+        else paste0(gname, ": ", format(round(mean(vals, na.rm = TRUE), 1), big.mark = ","))
+      }, character(1))
+      abund_text <- paste(abund_parts, collapse = "<br>")
+    }
+    for (te in target_entry) {
+      range_match <- regmatches(te, regexpr("\\[(\\d+)\\s*-\\s*(\\d+)\\]", te))
+      if (length(range_match) == 1) {
+        nums <- as.integer(regmatches(range_match, gregexpr("\\d+", range_match))[[1]])
+        records[[length(records) + 1]] <- data.frame(
+          Start = nums[1], End = nums[2], Sequence = clean_seq, IsUnique = is_unique,
+          AllProteins = paste(all_accessions, collapse = ", "), PSMs = psm_val,
+          AbundanceText = abund_text, stringsAsFactors = FALSE)
+      }
+    }
+  }
+  if (length(records) == 0) return(list(error = paste0("Could not parse positions for '", accession, "'.")))
+  plot_df <- unique(do.call(rbind, records))
+
+  protein_len <- tryCatch(get_uniprot_length(accession), error = function(e) {
+    lg(paste0("!!! [Coverage] UniProt length fetch error: ", e$message)); NA_integer_ })
+  if (is.na(protein_len) || protein_len < 1) {
+    fallback <- suppressWarnings(max(plot_df$End, na.rm = TRUE))
+    if (!(is.finite(fallback) && fallback >= 1))
+      return(list(error = "Could not determine protein length from UniProt or peptide data."))
+    protein_len <- as.integer(fallback)
+    lg(paste0("Protein Coverage: UniProt length unavailable, using max peptide end = ", protein_len))
+  }
+
+  csv_coverage <- NA_real_
+  if (!is.null(pd$proteins)) {
+    match_row <- which(pd$proteins$Accession == accession)
+    if (length(match_row) > 0) csv_coverage <- pd$proteins$Coverage[match_row[1]]
+  }
+  if (!is.na(csv_coverage)) {
+    coverage_pct <- csv_coverage
+  } else {
+    covered <- rep(FALSE, protein_len)
+    for (r in seq_len(nrow(plot_df))) {
+      s <- max(1, plot_df$Start[r]); e <- min(protein_len, plot_df$End[r])
+      if (s <= e) covered[s:e] <- TRUE
+    }
+    coverage_pct <- round(sum(covered) / protein_len * 100, 1)
+  }
+
+  domains_df <- tryCatch(fetch_uniprot_domains(accession), error = function(e) {
+    lg(paste0("!!! [Coverage] Domain fetch error: ", e$message))
+    data.frame(type = character(0), begin = integer(0), end = integer(0),
+               description = character(0), label = character(0))
+  })
+  list(plot_data = plot_df, protein_len = protein_len, coverage_pct = coverage_pct,
+       accession = accession, domains_df = domains_df)
 }

@@ -43,8 +43,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   .dia_log_ok <- function() !is.null(rv$dia_diann_log) && is.null(rv$dia_diann_log$error)
   # e.g. "DIA-NN 1.8.1", "DIA-NN 1.9, run within FragPipe", "FragPipe 22.0"
   .dia_log_who <- function(lg)
-    paste(c(if (!is.na(lg$version)) paste("DIA-NN", lg$version), if (!is.na(lg$run_within)) lg$run_within),
+    paste(c(if (!is.na(lg$version)) paste(lg$software %||% "DIA-NN", lg$version), if (!is.na(lg$run_within)) lg$run_within),
           collapse = ", run within ")
+  .dia_log_sw <- function() if (identical(rv$dia_diann_log$software, "Spectronaut")) "Spectronaut" else "DIA-NN"
 
   # ── Build wizard modal shell ──
   .dia_wiz_build_modal <- function() {
@@ -58,12 +59,18 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   }
 
   observeEvent(input$dia_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(dia_cov$get()) && length(rv$dia_master_cache$covariates)) dia_cov$set(rv$dia_master_cache$covariates)
+    if (is.null(dia_adv$get()) && !is.null(rv$dia_master_cache$advanced)) dia_adv$set(advanced_store_from(rv$dia_master_cache$advanced))
     rv$dia_wizard_step       <- 1L
     rv$dia_wizard_modal_open <- TRUE
     showModal(.dia_wiz_build_modal())
   })
 
   observeEvent(input$dia_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(dia_cov$get()) && length(rv$dia_master_cache$covariates)) dia_cov$set(rv$dia_master_cache$covariates)
+    if (is.null(dia_adv$get()) && !is.null(rv$dia_master_cache$advanced)) dia_adv$set(advanced_store_from(rv$dia_master_cache$advanced))
     rv$dia_wizard_step       <- 1L
     rv$dia_wizard_modal_open <- TRUE
     showModal(.dia_wiz_build_modal())
@@ -74,7 +81,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     step    <- rv$dia_wizard_step
     n_steps <- 6L
     step_labels <- c("File Upload", "Condition Groups",
-                     "Paired Samples", "Factorial Design",
+                     "Pairing & Covariates", "Factorial Design",
                      "Summary & Summarize", "Batch Correction")
     lbl <- if (step >= 1L && step <= n_steps) step_labels[[step]] else ""
     tagList(
@@ -145,13 +152,47 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                 accept = c(".tsv", ".txt", ".csv")),
       uiOutput("dia_wiz_qval_ui"),
       uiOutput("dia_wiz_parse_status"),
-      uiOutput("dia_wiz_diann_log_ui")
+      uiOutput("dia_wiz_diann_log_ui"),
+      uiOutput("dia_wiz_sn_setup_ui")
     )
   }
+
+  # Spectronaut: optional settings file (<name>.setup.txt, written next to every
+  # export), read like DIA-NN's log: normalization, imputation, q-value cutoffs.
+  output$dia_wiz_sn_setup_ui <- renderUI({
+    req(rv$dia_software %in% c("spectronaut", "perseus"), !is.null(rv$dia_raw_data), is.null(rv$dia_raw_data$error))
+    tagList(
+      fileInput("dia_wiz_sn_setup",
+                "Optional: upload the export\u2019s settings file from Spectronaut (<name>.setup.txt):",
+                accept = c(".txt"), width = "100%"),
+      helpText(class = "small text-muted mt-0",
+        "Spectronaut writes it next to every report. It records whether the quantities were cross-run ",
+        "normalized, whether missing values were imputed, and the protein q-value cutoffs, so OSMSS can ",
+        "read them instead of asking."),
+      uiOutput("dia_wiz_diann_log_status"))
+  })
+
+  observeEvent(input$dia_wiz_sn_setup, {
+    req(input$dia_wiz_sn_setup, rv$dia_software %in% c("spectronaut", "perseus"))
+    f  <- input$dia_wiz_sn_setup
+    lg <- spectronaut_read_setup(f$datapath)
+    rv$dia_diann_log          <- lg
+    rv$dia_diann_log_filename <- f$name
+    if (is.null(lg$error) && !is.na(lg$imputation) && !identical(tolower(lg$imputation), "none"))
+      showNotification(paste0("Spectronaut imputed missing values in this export (Imputation Strategy: ",
+                              lg$imputation, "). OSMSS expects values without imputation: export again with ",
+                              "imputation set to None, or keep in mind that missing values were filled."),
+                       type = "warning", duration = NULL)
+    logger(paste0("[DIA] Spectronaut settings ", f$name, ": ",
+                  if (!is.null(lg$error)) paste0("rejected - ", lg$error)
+                  else paste0("Spectronaut ", lg$version, ", normalization ", lg$norm_mode,
+                              ", imputation ", lg$imputation, ", protein q (experiment) ", lg$protein_q_experiment)))
+  })
 
   # Spectronaut's Q-value filtering is the user's to report; DIA-NN filters its matrix itself
   output$dia_wiz_qval_ui <- renderUI({
     if (identical(rv$dia_software, "diann")) return(NULL)
+    if (.dia_log_ok()) return(NULL)   # read from Spectronaut's settings file
     checkboxInput("dia_wiz_qval_applied",
                   "Q-value filtering (PG Q-value < 0.01) was applied in Spectronaut",
                   value = TRUE)
@@ -179,21 +220,27 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     lg <- rv$dia_diann_log
     if (is.null(lg))
       return(tags$div(class = "alert alert-secondary py-2 px-3 small mt-2",
-        icon("circle-info"), " No log or workflow uploaded (optional)."))
+        icon("circle-info"), " No settings file, log or workflow uploaded (optional)."))
     if (!is.null(lg$error))
       return(tags$div(class = "alert alert-danger py-2 px-3 small mt-2",
         icon("circle-xmark"), " ", lg$error, " You can continue without it."))
     tags$div(class = "alert alert-success py-2 px-3 small mt-2",
       icon("circle-check"), tags$b(paste0(" ", rv$dia_diann_log_filename, " (", .dia_log_who(lg), "): ")),
       if (isTRUE(lg$normalization))
-        paste0("DIA-NN cross-run normalization was ON (", lg$norm_mode, "), so OSMSS will not normalize ",
+        paste0(.dia_log_sw(), " cross-run normalization was ON (", lg$norm_mode, "), so OSMSS will not normalize ",
                "the quantities again.")
-      else "DIA-NN cross-run normalization was OFF (--no-norm), so OSMSS will apply median centering.",
+      else paste0(.dia_log_sw(), " cross-run normalization was OFF",
+                  if (identical(.dia_log_sw(), "DIA-NN")) " (--no-norm)" else "",
+                  ", so OSMSS will apply median centering."),
+      if (identical(lg$software, "Spectronaut"))
+        tags$div(class = "mt-1", paste0(
+          "Protein q-value cutoff: ", lg$protein_q_experiment %||% NA, " (experiment), ",
+          lg$protein_q_run %||% NA, " (per run). Imputation: ", lg$imputation %||% "not recorded", ".")),
       if (length(lg$runs_not_in_matrix) > 0L)
         tags$div(class = "text-muted mt-1", paste0(
           length(lg$runs_not_in_matrix), " run(s) in the log are not in the matrix (DIA-NN could not ",
           "load them or found nothing in them): ", paste(lg$runs_not_in_matrix, collapse = ", "), ".")),
-      if (length(lg$run_files) == 0L)
+      if (length(lg$run_files) == 0L && !identical(lg$software, "Spectronaut"))
         tags$div(class = "text-muted mt-1",
           "This file does not list the runs, so it could not be matched to the matrix\u2019s runs."))
   })
@@ -259,7 +306,9 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         ),
         uiOutput("dia_wiz_pairing_inputs"),
         uiOutput("dia_wiz_pairing_validation")
-      )
+      ),
+      tags$hr(),
+      covariate_step_ui("dia_wiz")
     )
   }
 
@@ -326,6 +375,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         )
       ),
       .dia_wiz_norm_question_ui(),
+      advanced_settings_ui("dia_wiz"),
+      tags$div(class = "mt-3"),
       actionButton("dia_wiz_summarize_btn", "Summarize",
                    class = "btn-success w-100", icon = icon("play")),
       uiOutput("dia_wiz_summarize_status")
@@ -349,13 +400,14 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       lg <- rv$dia_diann_log
       return(tags$div(class = "card mb-3",
         tags$div(class = "card-body",
-          tags$strong("Cross-run normalization in DIA-NN"),
+          tags$strong(paste("Cross-run normalization in", .dia_log_sw())),
           tags$p(class = "small mb-2 mt-1",
             paste0("From ", rv$dia_diann_log_filename, " (", .dia_log_who(lg), "): "),
             if (isTRUE(lg$normalization))
               paste0("normalization was on (", lg$norm_mode, "). ", why,
                      " OSMSS therefore uses the quantities as they are and does not apply its own median centering.")
-            else "DIA-NN was run with --no-norm. OSMSS applies column-wise median centering (log2)."),
+            else if (identical(.dia_log_sw(), "DIA-NN")) "DIA-NN was run with --no-norm. OSMSS applies column-wise median centering (log2)."
+            else "Cross-run normalization was switched off in Spectronaut. OSMSS applies column-wise median centering (log2)."),
           uiOutput("dia_wiz_norm_check"))))
     }
     tags$div(class = "card mb-3",
@@ -399,13 +451,28 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                   not_normalized = "alert-danger", "alert-secondary")
     ic  <- switch(chk$verdict, normalized = "circle-check", inconclusive = "circle-info",
                   "triangle-exclamation")
-    tags$div(class = paste("alert py-2 px-3 small", cls),
-      icon(ic), tags$strong(" Data check: "), chk$message,
-      if (chk$verdict %in% c("borderline", "not_normalized") && !.dia_log_ok())
-        tags$span(paste0(" If cross-run normalization was switched off in ",
-                         if (identical(rv$dia_software, "diann")) "DIA-NN" else "Spectronaut",
-                         ", untick the box below.")))
+    tagList(
+      tags$div(class = paste("alert py-2 px-3 small mb-1", cls),
+        icon(ic), tags$strong(" Data check: "), chk$message,
+        if (chk$verdict %in% c("borderline", "not_normalized") && !.dia_log_ok())
+          tags$span(paste0(" If cross-run normalization was switched off in ",
+                           if (identical(rv$dia_software, "diann")) "DIA-NN" else "Spectronaut",
+                           ", untick the box below."))),
+      actionLink("dia_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"), class = "small"),
+      uiOutput("dia_wiz_norm_look_ui"))
   })
+
+  # "Look at the data" (B3): the plots behind the data check
+  dia_norm_look <- reactiveVal(FALSE)
+  observeEvent(input$dia_wiz_norm_look, dia_norm_look(!isTRUE(dia_norm_look())))
+  dia_norm_look_qc <- reactive({
+    req(!is.null(rv$dia_raw_data), is.null(rv$dia_raw_data$error))
+    m <- rv$dia_raw_data$protein_matrix; m[!is.finite(m) | m <= 0] <- NA
+    qc_from_matrix(log2(m), rv$dia_cond_groups)
+  })
+  output$dia_wiz_norm_look_ui <- renderUI({ req(isTRUE(dia_norm_look())); qc_wizard_look_ui("dia_wiz_norm_look") })
+  output$dia_wiz_norm_look_ref <- plotly::renderPlotly({ qc <- dia_norm_look_qc(); req(qc); qc_plot_vs_reference(qc, "after") })
+  output$dia_wiz_norm_look_box <- plotly::renderPlotly({ qc <- dia_norm_look_qc(); req(qc); qc_plot_distributions(qc) })
 
   # Will OSMSS apply its own median centering? DIA-NN with its log: as the log
   # records; otherwise as the user answered in step 5.
@@ -488,22 +555,31 @@ server_dia_upload <- function(input, output, session, rv, logger) {
   # ── File input observer: parse on upload ──
   observeEvent(input$dia_wiz_file, {
     req(input$dia_wiz_file)
+    dia_cov$set(list())   # a new file: covariates of the previous one no longer apply
+    dia_adv$set(list())
     f   <- input$dia_wiz_file
     det <- detect_dia_upload_type(f$datapath)
     logger(paste0("[DIA] Upload detected as: ", det$kind))
     sw  <- switch(det$kind, spectronaut_perseus = "perseus", spectronaut_pivot = "spectronaut",
                   diann_pg_matrix = "diann", NULL)
-    result <- if (is.null(sw)) {
-      list(error = det$message)
+    # OSMSS 4.0 (A8): the read is the first step of the step log
+    rd <- if (is.null(sw)) {
+      list(result = list(error = det$message), log = NULL)
     } else {
       tryCatch(
-        switch(sw,
-          perseus     = parse_maxquant_global(f$datapath, logger = logger),
-          diann       = parse_diann_pg_matrix(f$datapath, logger = logger),
-          spectronaut = parse_spectronaut_pivot(f$datapath, logger = logger)),
-        error = function(e) list(error = conditionMessage(e))
+        osmss_run_read(
+          id   = "read",
+          fn   = switch(sw, perseus = "parse_maxquant_global", diann = "parse_diann_pg_matrix",
+                        spectronaut = "parse_spectronaut_pivot"),
+          path = f$datapath,
+          role = switch(sw, perseus = "Spectronaut report exported through Perseus (.txt)",
+                        diann = "DIA-NN protein-group matrix (report.pg_matrix.tsv)",
+                        spectronaut = "Spectronaut protein pivot report (.tsv)"),
+          logger = logger),
+        error = function(e) list(result = list(error = conditionMessage(e)), log = NULL)
       )
     }
+    result <- rd$result
     # New data replaces the whole experiment (all data types, every module's
     # results). The wizard's own progress is kept.
     if (is.null(result$error)) {
@@ -511,6 +587,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         "^dia_wizard_step$", "^dia_wizard_modal_open$"))
       logger("[DIA] New file uploaded - previous experiment state reset")
       rv$dia_software <- sw
+      rv$dia_step_log <- rd$log
     }
     rv$dia_raw_data       <- result
     rv$dia_filename       <- f$name
@@ -520,6 +597,13 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       rv$dia_gene_names     <- result$gene_names
       rv$dia_accessions     <- result$accessions
       rv$dia_cond_groups    <- list()
+      if (length(result$set_aside))
+        showNotification(paste0(
+          "These columns are not numbers and were not read as samples: ",
+          paste(utils::head(result$set_aside, 5L), collapse = ", "),
+          if (length(result$set_aside) > 5L) paste0(" and ", length(result$set_aside) - 5L, " more") else "",
+          ". If one of them is a sample, its values are damaged in this file: check the file before going on."),
+          type = "warning", duration = NULL)
     }
   })
 
@@ -589,6 +673,16 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     tags$div(class = "alert alert-success py-2 mt-2",
              icon("circle-check"), " ", n_grps, " groups defined. Ready to proceed.")
   })
+
+  # ── Step 3: Covariates (shared step, global.R) ──
+  .dia_cov_samples <- reactive(unlist(rv$dia_cond_groups, use.names = FALSE))
+  dia_cov <- covariate_step_server(input, output, "dia_wiz",
+    samples_fn = function() .dia_cov_samples(),
+    cond_fn    = function() rep(names(rv$dia_cond_groups), lengths(rv$dia_cond_groups)))
+
+  # ── Step 5: Advanced settings (shared panel, global.R) ──
+  dia_adv <- advanced_settings_server(input, output, "dia_wiz", route_fn = function() "dia")
+  isolate(rv$on_experiment_reset)(function() { dia_cov$set(list()); dia_adv$set(list()) })
 
   # ── Step 3: Pairing inputs ──
   output$dia_wiz_pairing_inputs <- renderUI({
@@ -736,14 +830,16 @@ server_dia_upload <- function(input, output, session, rv, logger) {
                          error = function(e) list(verdict = "inconclusive", message = conditionMessage(e)))
     withProgress(message = "Summarizing DIA data...", value = 0.3, {
       result <- tryCatch(
-        dia_limma_summarize(
-          parsed_data      = raw,
-          cond_groups      = rv$dia_cond_groups,
-          subject_pairing  = subj_pairing,
-          factorial_design = fac_design,
-          apply_centering  = apply_centering,
-          logger           = logger
-        ),
+        osmss_step(rv, "dia_step_log", "summarize", "dia_limma_summarize",
+          args = list(
+            parsed_data      = raw,
+            cond_groups      = rv$dia_cond_groups,
+            subject_pairing  = subj_pairing,
+            factorial_design = fac_design,
+            apply_centering  = apply_centering,
+            min_valid_frac   = dia_adv$get()$min_valid_frac %||% 0.5),
+          from = list(parsed_data = osmss_ref("read")),
+          logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.7)
@@ -754,7 +850,10 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    rv$dia_master_cache <- result
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
+    rv$dia_master_cache <- osmss_step(rv, "dia_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = dia_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     rv$dia_master_cache_meta <- list(
       pipeline      = "dia",
       software      = rv$dia_software %||% "spectronaut",
@@ -771,14 +870,20 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     log_ok      <- .dia_log_ok()
     rv$provenance$dia_global <- list(
       input_file           = rv$dia_filename,
+      prefilter_frac       = result$prefilter_frac %||% 0.5,
       software             = if (is_diann) "DIA-NN" else "Spectronaut",
       software_version     = if (log_ok) rv$dia_diann_log$version else NA_character_,
+      protein_q_experiment = if (log_ok) rv$dia_diann_log$protein_q_experiment %||% NA_real_ else NA_real_,
+      protein_q_run        = if (log_ok) rv$dia_diann_log$protein_q_run %||% NA_real_ else NA_real_,
+      upstream_imputation  = if (log_ok) rv$dia_diann_log$imputation %||% NA_character_ else NA_character_,
       run_within           = if (log_ok) rv$dia_diann_log$run_within else NA_character_,
       exported_via         = if (via_perseus) "Perseus" else NA_character_,
       input_log2           = isTRUE(raw$input_log2),
       data_level           = "protein",
       # DIA-NN filters report.pg_matrix.tsv itself (1% protein-group FDR)
-      qvalue_filtered      = if (is_diann) NA else isTRUE(input$dia_wiz_qval_applied),
+      qvalue_filtered      = if (is_diann) NA
+                             else if (log_ok) isTRUE(rv$dia_diann_log$protein_q_experiment <= 0.01)
+                             else isTRUE(input$dia_wiz_qval_applied),
       normalization_source = if (log_ok) rv$dia_diann_log$source else "user",
       upstream_norm_mode   = if (log_ok) rv$dia_diann_log$norm_mode else NA_character_,
       n_proteins_input     = result$n_prots_input,
@@ -794,6 +899,8 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       norm_check_verdict           = norm_chk$verdict %||% NA_character_,
       norm_check_within_sd         = norm_chk$within_sd %||% NA_real_,
       norm_check_n_complete        = norm_chk$n_complete %||% NA_integer_,
+      norm_check_bend              = norm_chk$bend %||% NA_real_,
+      norm_check_bend_flagged      = isTRUE(norm_chk$bend_flagged),
       normalization_max_shift_log2 = result$normalization_max_shift_log2 %||% NA_real_,
       normalization_basis      = result$normalization_basis      %||% NA_character_,
       normalization_used_cc    = result$normalization_used_cc    %||% NA,
@@ -830,9 +937,17 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     pcs$Sample <- rownames(pcs)
     pcs$Group  <- cond_map[pcs$Sample]
     var_exp    <- round(100 * summary(pca_res)$importance[2, 1:2], 1)
-    plotly::plot_ly(pcs, x = ~PC1, y = ~PC2, color = ~Group,
-                    text = ~Sample, type = "scatter", mode = "markers+text",
-                    textposition = "top center") |>
+    # Same look as the other PCA plots (osmss_pca_scatter): no sample names, and
+    # once batches are assigned, colour = batch and shape = condition, so a batch
+    # effect is visible before deciding to correct it.
+    .batched <- isTRUE(input$dia_wiz_batch_enabled)
+    if (.batched) {
+      pcs$Batch <- vapply(pcs$Sample, function(sn)
+        input[[paste0("dia_wiz_batch_sel_", make.names(sn))]] %||% "Batch 1", character(1))
+    }
+    osmss_pca_scatter(pcs, show_labels = FALSE,
+                      color_by  = if (.batched) "Batch" else "Group",
+                      symbol_by = if (.batched) "Group" else NULL) |>
       plotly::layout(
         xaxis = list(title = paste0("PC1 (", var_exp[1], "%)")),
         yaxis = list(title = paste0("PC2 (", var_exp[2], "%)")),
@@ -909,6 +1024,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       }
       rv$dia_wizard_step <- 3L
     } else if (step == 3L) {
+      .ck <- dia_cov$check()
+      if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+        showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+        return()
+      }
       rv$dia_wizard_step <- 4L
     } else if (step == 4L) {
       rv$dia_wizard_step <- 5L
@@ -920,6 +1040,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       # The normalization answer was changed after summarizing: the cache no longer matches it
       if (!identical(isTRUE(rv$dia_master_cache$normalization_applied %||% TRUE), .dia_apply_centering())) {
         showNotification("The normalization setting changed after summarizing. Please click Summarize again.",
+                         type = "warning")
+        return()
+      }
+      if (!advanced_same(rv$dia_master_cache$advanced, dia_adv$get())) {
+        showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
                          type = "warning")
         return()
       }
@@ -940,7 +1065,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     if (isTRUE(input$dia_wiz_batch_enabled)) {
       n_batches   <- as.integer(input$dia_wiz_batch_n %||% 2L)
       bat_choices <- paste0("Batch ", seq_len(n_batches))
-      samples     <- unlist(rv$dia_cond_groups)
+      samples     <- unname(unlist(rv$dia_cond_groups))   # names, not "Control1"-style list names (4.0 fix)
       bat_assign  <- vapply(samples, function(sn)
         input[[paste0("dia_wiz_batch_sel_", make.names(sn))]] %||% bat_choices[1],
         character(1))
@@ -963,6 +1088,20 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       rv$dia_batch_groups    <- NULL
       rv$dia_batch_corrected <- FALSE
       rv$dia_batch_for_model <- FALSE
+    }
+
+    # Covariates travel with the summary (keyed by its sample columns), so tests,
+    # PCA and saved experiments all see the same set. They do not change the summary.
+    .covs <- dia_cov$get()
+    .ck   <- dia_cov$check()
+    if (!is.null(rv$dia_master_cache)) {
+      .mc <- osmss_step(rv, "dia_step_log", "covariates", "osmss_set_covariates",
+        args = list(cache = rv$dia_master_cache,
+                    covariates = if (length(.covs) && isTRUE(.ck$ok)) .covs else NULL),
+        from = list(cache = osmss_ref("advanced")), logger = logger)
+      rv$dia_master_cache <- .mc
+      if (length(.mc$covariates))
+        logger(paste0("[DIA] Covariates: ", paste(vapply(.covs, `[[`, "", "name"), collapse = ", ")))
     }
 
     rv$dia_wizard_completed  <- TRUE
@@ -1022,10 +1161,13 @@ server_dia_upload <- function(input, output, session, rv, logger) {
     withProgress(message = "Loading DIA experiment...", value = 0.3, {
       rv$dia_master_cache      <- bundle$cache
       rv$dia_master_cache_meta <- bundle$meta
+      rv$dia_step_log          <- bundle$step_log   # NULL in saves before 4.0
       rv$dia_cond_groups       <- bundle$cond_groups
       rv$dia_subject_pairing   <- bundle$subject_pairing
       rv$dia_factorial_design  <- bundle$factorial_design
-      rv$dia_batch_groups      <- bundle$batch_groups
+      # Saves before 4.0 stored batch members as list names ("Control1") instead of
+      # sample names, which left batch out of the model: map them back.
+      rv$dia_batch_groups      <- dia_repair_batch_groups(bundle$batch_groups, bundle$cond_groups)
       rv$dia_batch_corrected   <- bundle$batch_corrected
       rv$dia_batch_for_model   <- bundle$batch_for_model
       rv$dia_sample_names      <- colnames(bundle$cache$protein_matrix)
@@ -1074,6 +1216,7 @@ server_dia_upload <- function(input, output, session, rv, logger) {
         factorial_design = rv$dia_factorial_design,
         batch_groups     = rv$dia_batch_groups,
         batch_corrected  = rv$dia_batch_corrected,
+        step_log         = rv$dia_step_log,   # OSMSS 4.0 (A8): what ran, for the Script tab
         batch_for_model  = rv$dia_batch_for_model,
         provenance_dia_global = rv$provenance$dia_global
       )
@@ -1081,8 +1224,11 @@ server_dia_upload <- function(input, output, session, rv, logger) {
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))

@@ -34,7 +34,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     "Input Type",
     "File Upload",
     "Condition Groups",
-    "Paired Samples",
+    "Pairing & Covariates",
     "Probability Threshold",
     "Summary & Summarize",
     "Review"
@@ -76,12 +76,24 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
   }
 
   observeEvent(input$dia_ptm_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && !identical(.pc$software, "pd_tmt")) {
+      if (!length(ptm_cov$get()) && length(.pc$covariates)) ptm_cov$set(.pc$covariates)
+      if (is.null(ptm_adv$get()) && !is.null(.pc$advanced)) ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     rv$dia_ptm_wizard_step       <- 1L
     rv$dia_ptm_wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
   })
 
   observeEvent(input$dia_ptm_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && !identical(.pc$software, "pd_tmt")) {
+      if (!length(ptm_cov$get()) && length(.pc$covariates)) ptm_cov$set(.pc$covariates)
+      if (is.null(ptm_adv$get()) && !is.null(.pc$advanced)) ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     rv$dia_ptm_wizard_step       <- 1L
     rv$dia_ptm_wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
@@ -176,7 +188,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                   tags$p(class = "text-muted small mb-0 mt-1",
                     "Precursor-level phospho report. ",
                     "Highest quantitative resolution: TMP normalization, ",
-                    "per-precursor localization probabilities, kNN imputation.")
+                    "per-precursor localization probabilities, no imputation.")
                 )
               ),
               if (current_sw == "spectronaut")
@@ -190,7 +202,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       ),
       tags$div(class = "alert alert-info mt-2",
         icon("circle-info"),
-        tags$strong(" DIA Spectronaut (precursor): "), "TMP normalization + kNN imputation + limma eBayes. Highest quality."
+        tags$strong(" DIA Spectronaut (precursor): "), "TMP normalization + limma eBayes on observed values (no imputation). Highest quality."
       )
     )
   }
@@ -278,7 +290,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
           tags$em("DIA \u2014 Spectronaut"),
           " option instead.",
           tags$br(), tags$br(),
-          "The pivot format is supported and uses kNN imputation + limma eBayes, ",
+          "The pivot format is supported and uses limma eBayes on observed values, ",
           "but will produce less precise stoichiometric ratios."
         ),
         tags$div(class = "alert alert-secondary mb-3",
@@ -290,7 +302,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
             tags$li("Global ID columns: T: PG.ProteinGroups, T: PG.Genes"),
             tags$li("Non-Phospho rows (e.g., Carbamidomethyl) will be auto-removed"),
             tags$li(tags$strong("DIA pipeline: "),
-                    "kNN imputation on both matrices before stoichiometric adjustment (no MinProb downshift).")
+                    "no imputation; both matrices are used as measured for the stoichiometric adjustment and fitted on observed values.")
           )
         ),
         fluidRow(
@@ -324,7 +336,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
             tags$li("Probability column (PTM.LocalizationProbability) is optional — ",
                     "if absent, all sites are treated as passing the threshold"),
             tags$li(tags$strong("DDA pipeline: "),
-                    "MinProb imputation (Perseus-style, per-column downshifted Gaussian) ",
+                    "Left-censored imputation as in Perseus (per-column down-shifted normal distribution) ",
                     "applied to both matrices before stoichiometric adjustment.")
           )
         ),
@@ -410,6 +422,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
     rv$dia_ptm_phospho_raw      <- result
     rv$dia_ptm_phospho_filename <- f$name
+    rv$dia_ptm_phospho_path     <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
   })
 
   observeEvent(input$dia_ptm_wiz_global_file, {
@@ -429,6 +442,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
     }
     rv$dia_ptm_global_raw      <- result
     rv$dia_ptm_global_filename <- f$name
+    rv$dia_ptm_global_path     <- f$datapath   # OSMSS 4.0 (A8)
   })
 
   # ---------------------------------------------------------------------------
@@ -543,9 +557,22 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
         ),
         uiOutput("dia_ptm_wiz_pairing_inputs"),
         uiOutput("dia_ptm_wiz_pairing_validation")
-      )
+      ),
+      tags$hr(),
+      covariate_step_ui("dia_ptm_wiz", note = "Used in all three models (adjusted sites, sites, global proteome).")
     )
   }
+
+  # Covariates (shared step, global.R), keyed by sample name as in the summary
+  ptm_cov <- covariate_step_server(input, output, "dia_ptm_wiz",
+    samples_fn = function() unlist(rv$dia_ptm_cond_groups, use.names = FALSE),
+    cond_fn    = function() rep(names(rv$dia_ptm_cond_groups), lengths(rv$dia_ptm_cond_groups)))
+  isolate(rv$on_experiment_reset)(function() ptm_cov$set(list()))
+
+  # Advanced settings (shared panel, global.R)
+  ptm_adv <- advanced_settings_server(input, output, "dia_ptm_wiz",
+    route_fn = function() if (identical(rv$dia_ptm_software, "maxquant")) "none" else "dia_ptm")
+  isolate(rv$on_experiment_reset)(function() ptm_adv$set(list()))
 
   output$dia_ptm_wiz_pairing_inputs <- renderUI({
     req(isTRUE(input$dia_ptm_wiz_pairing_enabled))
@@ -755,6 +782,8 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
         )
       ),
       if (sw %in% c("spectronaut", "spectronaut_pivot")) .ptm_norm_question_ui(),
+      advanced_settings_ui("dia_ptm_wiz"),
+      tags$div(class = "mt-3"),
       actionButton("dia_ptm_wiz_summarize_btn", "Summarize",
                    class = "btn-success w-100", icon = icon("play")),
       uiOutput("dia_ptm_wiz_summarize_status")
@@ -958,35 +987,53 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                         dia_normalization_check(global_raw$protein_matrix,
                           .ptm_global_groups(rv$dia_ptm_cond_groups, phospho_raw$sample_names, global_raw$sample_names)))
       }), error = function(e) NULL) else NULL
+    # OSMSS 4.0 (A8): the uploaded files are read again as the first logged
+    # step and summarized from that, so the Script tab gives what ran.
+    rv$dia_ptm_step_log <- NULL
+    .gpath <- if (ptm_only) NULL else rv$dia_ptm_global_path
+    if (length(rv$dia_ptm_phospho_path) == 1L && file.exists(rv$dia_ptm_phospho_path) &&
+        (ptm_only || (length(.gpath) == 1L && file.exists(.gpath)))) {
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "ptm_read_inputs", path = rv$dia_ptm_phospho_path,
+        role = "phospho (PTM) report", file_arg = "phospho_path", args = list(software = sw),
+        more_files = if (ptm_only) list() else list(global_path = list(path = .gpath, role = "global protein report")),
+        logger = logger), error = function(e) { logger(paste0("[DIA PTM] logged read failed: ", e$message)); NULL }))
+      if (!is.null(.rd)) {
+        rv$dia_ptm_step_log <- .rd$log
+        phospho_raw <- .rd$result$phospho
+        if (!ptm_only) global_raw <- .rd$result$global
+      }
+    }
     withProgress(message = "Summarizing PTM data...", value = 0.1, {
       incProgress(0.1, detail = "Parsing observations...")
+      .glob_from <- if (ptm_only) list() else list(global_parsed = osmss_ref("read", "global"))
       result <- if (sw %in% c("maxquant", "spectronaut_pivot")) {
         tryCatch(
-          maxquant_ptm_summarize(
-            ptm_parsed      = phospho_raw,
-            global_parsed   = global_raw,
-            cond_groups     = rv$dia_ptm_cond_groups,
-            prob_threshold  = prob_thresh,
-            subject_pairing = subj_pairing,
-            acquisition_mode = if (sw == "maxquant") (rv$dia_ptm_acquisition %||% "dda") else "dia",
-            ptm_input_normalized    = norm_flags$ptm,
-            global_input_normalized = norm_flags$global,
-            logger          = logger
-          ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "maxquant_ptm_summarize",
+            args = list(
+              ptm_parsed      = phospho_raw,
+              global_parsed   = global_raw,
+              cond_groups     = rv$dia_ptm_cond_groups,
+              prob_threshold  = prob_thresh,
+              subject_pairing = subj_pairing,
+              acquisition_mode = if (sw == "maxquant") (rv$dia_ptm_acquisition %||% "dda") else "dia",
+              ptm_input_normalized    = norm_flags$ptm,
+              global_input_normalized = norm_flags$global),
+            from = c(list(ptm_parsed = osmss_ref("read", "phospho")), .glob_from), logger = logger),
           error = function(e) list(error = conditionMessage(e))
         )
       } else {
         tryCatch(
-          dia_ptm_summarize(
-            phospho_parsed  = phospho_raw,
-            global_parsed   = if (ptm_only) NULL else global_raw,
-            cond_groups     = rv$dia_ptm_cond_groups,
-            prob_threshold  = prob_thresh,
-            subject_pairing = subj_pairing,
-            ptm_input_normalized    = norm_flags$ptm,
-            global_input_normalized = norm_flags$global,
-            logger          = logger
-          ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "dia_ptm_summarize",
+            args = list(
+              phospho_parsed  = phospho_raw,
+              global_parsed   = if (ptm_only) NULL else global_raw,
+              cond_groups     = rv$dia_ptm_cond_groups,
+              prob_threshold  = prob_thresh,
+              subject_pairing = subj_pairing,
+              ptm_input_normalized    = norm_flags$ptm,
+              global_input_normalized = norm_flags$global,
+              min_valid_frac  = ptm_adv$get()$min_valid_frac %||% 0.5),
+            from = c(list(phospho_parsed = osmss_ref("read", "phospho")), .glob_from), logger = logger),
           error = function(e) list(error = conditionMessage(e))
         )
       }
@@ -999,7 +1046,10 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
-    rv$dia_ptm_master_cache <- result
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
+    rv$dia_ptm_master_cache <- osmss_step(rv, "dia_ptm_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = ptm_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     logger(paste0("[DIA PTM] Summarization stored (",
                   toupper(sw), if (ptm_only) ", PTM only" else "", "): ",
                   result$n_sites_output, " sites",
@@ -1048,8 +1098,8 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
                         "DIA \u2014 Spectronaut (Precursor-Level)"))),
               tags$tr(tags$td(tags$strong("Analysis pipeline")),
                       tags$td(switch(sw,
-                        "maxquant"          = "MinProb imputation \u2192 stoichiometric adj. \u2192 limma eBayes",
-                        "spectronaut_pivot" = "kNN imputation \u2192 stoichiometric adj. \u2192 limma eBayes",
+                        "maxquant"          = "left-censored imputation (Perseus) \u2192 stoichiometric adj. \u2192 limma eBayes",
+                        "spectronaut_pivot" = "stoichiometric adj. \u2192 limma eBayes (no imputation)",
                         if (ptm_has_global(cache)) "TMP summarization \u2192 stoichiometric adj. \u2192 limma eBayes"
                         else "TMP summarization \u2192 limma eBayes (absolute PTM)"))),
               tags$tr(tags$td(tags$strong("Input rows")),
@@ -1137,6 +1187,11 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       rv$dia_ptm_wizard_step <- 4L
 
     } else if (step == 4L) {
+      .ck <- ptm_cov$check()
+      if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+        showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+        return()
+      }
       rv$dia_ptm_wizard_step <- 5L
 
     } else if (step == 5L) {
@@ -1183,6 +1238,23 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       showNotification("Run Summarize first.", type = "warning")
       return()
     }
+    if (!advanced_same(cache$advanced, ptm_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
+                       type = "warning", duration = 10)
+      return()
+    }
+    # Covariates travel with the summary; they do not change it
+    .ck <- ptm_cov$check()
+    # OSMSS 4.0 (A8): logged as "covariates", from the summary
+    .base <- cache; .base$covariates <- NULL
+    cache <- osmss_step(rv, "dia_ptm_step_log", "covariates", "osmss_set_covariates",
+      args = list(cache = .base, covariates = if (!is.null(.ck) && isTRUE(.ck$ok)) ptm_cov$get() else NULL),
+      from = list(cache = osmss_ref("advanced")))
+    rv$dia_ptm_master_cache <- cache
+    # New phospho data: a reopened phospho experiment's version note no longer applies
+    if (identical(rv$provenance$loaded_summary_version$kind, "ptm")) rv$provenance$loaded_summary_version <- NULL
+    if (length(cache$covariates))
+      logger(paste0("[DIA PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
 
     # ── Set active data source ──
     rv$data_source              <- "dia_ptm"
@@ -1253,7 +1325,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       condition_names     = names(cache$cond_groups),
       imputation          = paste0(
                               "No imputation is performed at summarization on the DIA acquisition paths; ",
-                              "the DDA MaxQuant path applies MinProb at summarization before stoichiometric ",
+                              "the DDA MaxQuant path applies left-censored imputation at summarization before stoichiometric ",
                               "subtraction. All DE-stage imputation is recorded in the DE provenance block ",
                               "(rv$provenance$ptm_de: imputation_scope, imputation_eligibility_note, ",
                               "knn_max_missing_per_cond) - that block is the single owner of those parameters."),
@@ -1387,8 +1459,12 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
 
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "ptm")
+      bundle$step_log      <- rv$dia_ptm_step_log   # OSMSS 4.0 (A8): the steps, for the Script tab
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- osmss_save_version(rv$provenance, "ptm")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
@@ -1425,6 +1501,7 @@ server_dia_ptm_upload <- function(input, output, session, rv, logger) {
       incProgress(0.5, detail = "Restoring session\u2026")
 
       rv$dia_ptm_master_cache     <- cache
+      rv$dia_ptm_step_log         <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
       rv$dia_ptm_cond_groups      <- bundle$cond_groups
       rv$dia_ptm_software         <- bundle$software %||% "spectronaut"
       rv$dia_ptm_subject_pairing  <- bundle$subject_pairing

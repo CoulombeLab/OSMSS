@@ -22,21 +22,34 @@ server_gsea <- function(input, output, session, rv, logger) {
     gene_sets     = NULL,   # term2gene data.frame for clusterProfiler
     gsea_result   = NULL,   # clusterProfiler GSEA result object
     n_genes_input = 0L,
-    status_msg    = ""
+    source_label  = NULL,   # where the ranked list came from (file name or DE run)
+    status_msg    = "",
+    # OSMSS 4.0 (A8): where the input came from, for the step log and Script tab
+    from_de       = NULL,   # list(key, ranked_id, gsea_id): a ranked list logged from a DE result
+    rnk_path      = NULL,   # uploaded files (this session's temporary copies; never their names)
+    gct_path      = NULL,
+    cls_path      = NULL,
+    script        = NULL,   # list(key, id) of the logged GSEA step
+    script_note   = NULL
   )
   register_experiment_reset(rv, gsea_rv)
+
+  # OSMSS 4.0 (A8): Script tab, from the step log of the GSEA input
+  scriptServer("gsea_script",
+    log_fn    = reactive({ t <- gsea_rv$script; if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(gsea_rv$script$id),
+    note_fn   = reactive(if (!is.null(gsea_rv$gsea_result) && is.null(gsea_rv$script)) gsea_rv$script_note else NULL))
 
   # ===========================================================================
   # MSigDB cache helpers
   # ===========================================================================
   gsea_cache_dir <- file.path("data", "GSEA")
   if (!dir.exists(gsea_cache_dir)) dir.create(gsea_cache_dir, recursive = TRUE)
+  # the app's saved gene sets, read by gsea_gene_sets() (global.R)
+  options(osmss.gsea_cache_dir = gsea_cache_dir)
 
   gsea_cache_path <- function(species, db_species, category, subcategory) {
-    sp_str   <- gsub(" ", "", species)
-    sub_str  <- if (is.null(subcategory) || subcategory == "") "ALL" else gsub(":", "-", subcategory)
-    fname    <- paste0("msigdb_", sp_str, "_db", db_species, "_", category, "_", sub_str, ".rds")
-    file.path(gsea_cache_dir, fname)
+    gsea_cache_file(gsea_cache_dir, species, db_species, category, subcategory)
   }
 
   gsea_cache_info_for <- function(species, db_species, category, subcategory) {
@@ -97,22 +110,15 @@ server_gsea <- function(input, output, session, rv, logger) {
     fname <- input$gsea_rnk_file$name
 
     tryCatch({
-      rnk <- read.delim(fpath, header = FALSE, stringsAsFactors = FALSE,
-                        col.names = c("Gene", "Score"))
-      rnk <- rnk[!is.na(rnk$Gene) & nchar(trimws(rnk$Gene)) > 0, ]
-      rnk <- rnk[is.finite(rnk$Score), ]   # also drops NA
-
-      # Deduplicate: keep highest absolute score
-      rnk <- rnk[order(-abs(rnk$Score)), ]
-      rnk <- rnk[!duplicated(rnk$Gene), ]
-
-      ranked_vec <- setNames(rnk$Score, rnk$Gene)
-      ranked_vec <- sort(ranked_vec, decreasing = TRUE)
+      ranked_vec <- gsea_read_rnk(fpath)   # global.R
+      gsea_rv$rnk_path <- fpath
+      gsea_rv$from_de  <- NULL
 
       gsea_rv$ranked_vec    <- ranked_vec
       gsea_rv$n_genes_input <- length(ranked_vec)
       gsea_rv$mode          <- "ranked"
       gsea_rv$gsea_result   <- NULL
+      gsea_rv$source_label  <- paste0("file ", fname)
 
       logger(paste0("GSEA: Loaded .rnk '", fname, "' with ",
                     length(ranked_vec), " genes"))
@@ -134,24 +140,9 @@ server_gsea <- function(input, output, session, rv, logger) {
     fname <- input$gsea_gct_file$name
 
     tryCatch({
-      all_lines <- readLines(fpath, warn = FALSE)
-
-      # GCT v1.2: line 1 = "#1.2", line 2 = "nGenes\tnSamples", line 3+ = data
-      if (!grepl("^#1\\.2", all_lines[1])) {
-        showNotification("Invalid GCT file: missing #1.2 header.", type = "error")
-        return()
-      }
-
-      dims <- as.integer(strsplit(all_lines[2], "\t")[[1]])
-      data_text <- paste(all_lines[3:length(all_lines)], collapse = "\n")
-      gct_df <- read.delim(text = data_text, header = TRUE, stringsAsFactors = FALSE,
-                           check.names = FALSE)
-
-      gene_names <- gct_df$NAME
-      sample_cols <- setdiff(colnames(gct_df), c("NAME", "Description"))
-      expr_mat <- as.matrix(gct_df[, sample_cols, drop = FALSE])
-      rownames(expr_mat) <- gene_names
-      mode(expr_mat) <- "numeric"
+      expr_mat   <- gsea_read_gct(fpath)   # global.R (GCT 1.2)
+      gene_names <- rownames(expr_mat)
+      gsea_rv$gct_path <- fpath
 
       gsea_rv$gct_matrix    <- expr_mat
       gsea_rv$gct_genes     <- gene_names
@@ -178,21 +169,9 @@ server_gsea <- function(input, output, session, rv, logger) {
     fname <- input$gsea_cls_file$name
 
     tryCatch({
-      cls_lines <- readLines(fpath, warn = FALSE)
-      cls_lines <- cls_lines[nchar(trimws(cls_lines)) > 0]
-
-      if (length(cls_lines) < 3) {
-        showNotification("Invalid .cls file: expected 3 lines.", type = "error")
-        return()
-      }
-
-      # Line 2: # ClassName1 ClassName2
-      class_names <- strsplit(trimws(cls_lines[2]), "\\s+")[[1]]
-      class_names <- class_names[class_names != "#"]
-
-      # Line 3: 0 0 0 1 1 1
-      label_indices <- as.integer(strsplit(trimws(cls_lines[3]), "\\s+")[[1]])
-      labels <- factor(class_names[label_indices + 1], levels = class_names)
+      labels      <- gsea_read_cls(fpath)   # global.R
+      class_names <- levels(labels)
+      gsea_rv$cls_path <- fpath
 
       gsea_rv$cls_labels  <- labels
       gsea_rv$gsea_result <- NULL
@@ -211,15 +190,37 @@ server_gsea <- function(input, output, session, rv, logger) {
   })
 
   # ===========================================================================
+  # Ranked list sent from Differential Expression ("Run GSEA on these results")
+  # ===========================================================================
+  observeEvent(rv$gsea_incoming, {
+    inc <- rv$gsea_incoming
+    req(inc$ranked_vec)
+    gsea_rv$ranked_vec    <- inc$ranked_vec
+    gsea_rv$n_genes_input <- length(inc$ranked_vec)
+    gsea_rv$mode          <- "ranked"
+    gsea_rv$gsea_result   <- NULL
+    gsea_rv$source_label  <- inc$label
+    gsea_rv$from_de       <- inc$step   # NULL when the DE result has no step record
+    gsea_rv$rnk_path      <- NULL
+    updateRadioButtons(session, "gsea_input_mode", selected = "ranked")
+    logger(paste0("GSEA: received ", length(inc$ranked_vec), " ranked genes from ", inc$label))
+    showNotification(paste0(length(inc$ranked_vec), " genes from the differential expression ",
+                            "results are ready. Choose the gene sets and click Run GSEA."),
+                     type = "message", duration = 8)
+  })
+
+  # ===========================================================================
   # File status indicators
   # ===========================================================================
   output$gsea_rnk_status <- renderUI({
     if (is.null(gsea_rv$ranked_vec))
-      tags$p(class = "text-muted small", icon("circle-xmark"), " No .rnk loaded")
+      tags$p(class = "text-muted small", icon("circle-xmark"), " No ranked list loaded")
     else
       tags$p(class = "small text-success",
              icon("circle-check"), " ",
-             gsea_rv$n_genes_input, " genes loaded")
+             gsea_rv$n_genes_input, " genes loaded",
+             if (!is.null(gsea_rv$source_label)) tags$span(class = "text-muted",
+               tags$br(), "From: ", gsea_rv$source_label))
   })
 
   output$gsea_gct_status <- renderUI({
@@ -425,158 +426,95 @@ server_gsea <- function(input, output, session, rv, logger) {
                   " Collection=", api_collection,
                   " Subcollection=", ifelse(is.null(api_subcollection), "none", api_subcollection)))
 
-    # ═══════════════════════════════════════════════════════════════════════
-    # Step 1 — Load / cache gene sets
-    # ═══════════════════════════════════════════════════════════════════════
+    # OSMSS 4.0 (A8): gene sets, ranking and GSEA run as logged steps
+    # (gsea_run() etc. in global.R), so the Script tab can write them out.
     cache_path <- gsea_cache_path(species, db_species, api_collection, api_subcollection)
-    use_cache  <- file.exists(cache_path) &&
-                  (is.null(input$gsea_redownload) || !input$gsea_redownload)
-
-    if (use_cache) {
-      showNotification(
-        "Loading cached gene sets...",
-        id = "gsea_progress", type = "message",
-        duration = NULL, closeButton = FALSE
-      )
-      cached <- tryCatch(readRDS(cache_path), error = function(e) {
-        logger(paste0("GSEA: Cache read failed (", e$message, ") — will re-download"))
-        NULL
-      })
-      use_cache <- !is.null(cached)
+    refresh    <- isTRUE(input$gsea_redownload)
+    showNotification(
+      if (file.exists(cache_path) && !refresh) "Loading cached gene sets and running GSEA (10 000 permutations)..."
+      else "Downloading gene sets from MSigDB and running GSEA (this may take a moment)...",
+      id = "gsea_progress", type = "message",
+      duration = NULL, closeButton = FALSE
+    )
+    # Gene sets first (download or saved copy; a re-download refreshes the
+    # copy), so the run can record which gene sets it used.
+    .gs <- tryCatch(gsea_gene_sets(species, db_species, api_collection, api_subcollection,
+                                   refresh = refresh, logger = logger), error = function(e) NULL)
+    if (is.null(.gs)) {
+      showNotification("No gene sets found for this species/category.", type = "error")
+      return()
     }
-
-    if (use_cache) {
-      gene_sets <- cached$data
-      logger(paste0("GSEA: Using cached gene sets from ", cached$download_date))
-    } else {
-      showNotification(
-        "Downloading gene sets from MSigDB (this may take a moment)...",
-        id = "gsea_progress", type = "message",
-        duration = NULL, closeButton = FALSE
-      )
-
-      gene_sets <- tryCatch({
-        args <- list(species = species)
-        if (db_species != "HS") args$db_species <- db_species
-        args$collection <- api_collection
-        if (!is.null(api_subcollection)) args$subcollection <- api_subcollection
-        suppressWarnings(do.call(msigdbr::msigdbr, args))
-      }, error = function(e) {
-        logger(paste0("!!! [GSEA] msigdbr error: ", e$message))
-        NULL
-      })
-
-      if (is.null(gene_sets) || nrow(gene_sets) == 0) {
-        showNotification("No gene sets found for this species/category.",
-                         type = "error")
-        return()
+    run_args <- list(species = species, db_species = db_species, collection = api_collection,
+                     subcollection = api_subcollection, expect_gene_sets = gsea_gene_set_fingerprint(.gs))
+    rm(.gs)
+    gsea_rv$script <- NULL
+    gsea_rv$script_note <- NULL
+    gsea_res <- tryCatch({
+      fd <- gsea_rv$from_de
+      if (mode == "ranked" && !is.null(fd) &&
+          fd$ranked_id %in% vapply(isolate(rv[[fd$key]])$steps %||% list(), `[[`, "", "id")) {
+        # a ranked list from differential expression: one step after it, in that data's log
+        r <- osmss_step(rv, fd$key, fd$gsea_id, "gsea_run",
+                        args = c(list(gene_list = gsea_rv$ranked_vec), run_args),
+                        from = list(gene_list = osmss_ref(fd$ranked_id)), logger = logger)
+        if (!is.list(r)) gsea_rv$script <- list(key = fd$key, id = fd$gsea_id)
+        r
+      } else if (mode == "ranked" && !is.null(gsea_rv$rnk_path) && file.exists(gsea_rv$rnk_path)) {
+        # an uploaded .rnk file: its own log (read, then GSEA)
+        rd <- osmss_run_read(NULL, "read ranked list", "gsea_read_rnk", gsea_rv$rnk_path,
+                             role = "ranked gene list (.rnk)", file_arg = "path")
+        rv$gsea_step_log <- rd$log
+        r <- osmss_step(rv, "gsea_step_log", "gsea", "gsea_run",
+                        args = c(list(gene_list = rd$result), run_args),
+                        from = list(gene_list = osmss_ref("read ranked list")), logger = logger)
+        if (!is.list(r)) gsea_rv$script <- list(key = "gsea_step_log", id = "gsea")
+        r
+      } else if (mode != "ranked" && !is.null(gsea_rv$gct_path) && !is.null(gsea_rv$cls_path) &&
+                 file.exists(gsea_rv$gct_path) && file.exists(gsea_rv$cls_path)) {
+        # .gct + .cls: read both, rank with limma, then GSEA
+        rd <- osmss_run_read(NULL, "read expression", "gsea_read_gct", gsea_rv$gct_path,
+                             role = "expression data (.gct)", file_arg = "path")
+        rd <- osmss_run_read(rd$log, "read phenotypes", "gsea_read_cls", gsea_rv$cls_path,
+                             role = "phenotype labels (.cls)", file_arg = "path")
+        rv$gsea_step_log <- rd$log
+        showNotification("Computing ranking from expression data (limma)...",
+                         id = "gsea_progress", type = "message", duration = NULL, closeButton = FALSE)
+        require_pkg("limma")
+        gl <- osmss_step(rv, "gsea_step_log", "ranking", "gsea_rank_expression",
+                         args = list(expr_mat = gsea_rv$gct_matrix, labels = gsea_rv$cls_labels),
+                         from = list(expr_mat = osmss_ref("read expression"), labels = osmss_ref("read phenotypes")),
+                         logger = logger)
+        showNotification(paste0("Running GSEA on ", length(gl), " genes (10 000 permutations)..."),
+                         id = "gsea_progress", type = "message", duration = NULL, closeButton = FALSE)
+        r <- osmss_step(rv, "gsea_step_log", "gsea", "gsea_run",
+                        args = c(list(gene_list = gl), run_args),
+                        from = list(gene_list = osmss_ref("ranking")), logger = logger)
+        if (!is.list(r)) gsea_rv$script <- list(key = "gsea_step_log", id = "gsea")
+        r
+      } else {
+        # no step record for this input: run, unrecorded, and say why
+        gsea_rv$script_note <- if (mode != "ranked") {
+          "The uploaded .gct / .cls files are no longer available to OSMSS (for example after a page reload), so it cannot write the script. Upload them again to get it."
+        } else if (!is.null(gsea_rv$rnk_path)) {
+          "The uploaded .rnk file is no longer available to OSMSS (for example after a page reload), so it cannot write the script. Upload it again to get it."
+        } else if (!is.null(fd)) {
+          "The differential expression was run again after this ranked list was sent, so the step record no longer holds it. Click Run GSEA on these results again to get the script."
+        } else {
+          "OSMSS has no step record for this ranked list (SAINTexpress results, or results reopened from an experiment saved before OSMSS 4.0), so it cannot write its script."
+        }
+        gl <- if (mode == "ranked") gsea_rv$ranked_vec
+              else { require_pkg("limma"); gsea_rank_expression(gsea_rv$gct_matrix, gsea_rv$cls_labels, logger = logger) }
+        do.call(gsea_run, c(list(gene_list = gl), run_args, list(logger = logger)))
       }
-
-      # ── Save to local cache ──
-      tryCatch({
-        if (!dir.exists(gsea_cache_dir)) dir.create(gsea_cache_dir, recursive = TRUE)
-        saveRDS(list(data = gene_sets, download_date = Sys.Date()), cache_path)
-        logger(paste0("GSEA: Cached gene sets to ", cache_path))
-      }, error = function(e) {
-        logger(paste0("GSEA: Could not cache gene sets: ", e$message))
-      })
-    }
+    }, error = function(e) list(error = conditionMessage(e)))
 
     # Reset the re-download checkbox after use
     if (!is.null(input$gsea_redownload) && input$gsea_redownload) {
       updateCheckboxInput(session, "gsea_redownload", value = FALSE)
     }
 
-    term2gene <- gene_sets[, c("gs_name", "gene_symbol")]
-    n_sets    <- length(unique(term2gene$gs_name))
-    logger(paste0("GSEA: Loaded ", n_sets, " gene sets (",
-                  nrow(term2gene), " gene-set pairs)"))
-
-    showNotification(
-      paste0("Loaded ", n_sets, " gene sets. Building ranked list..."),
-      id = "gsea_progress", type = "message",
-      duration = NULL, closeButton = FALSE
-    )
-
-    # ═══════════════════════════════════════════════════════════════════════
-    # Step 2 — Build ranked list
-    # ═══════════════════════════════════════════════════════════════════════
-    if (mode == "ranked") {
-      gene_list <- gsea_rv$ranked_vec
-    } else {
-      showNotification(
-        "Computing ranking from expression data (limma)...",
-        id = "gsea_progress", type = "message",
-        duration = NULL, closeButton = FALSE
-      )
-      require_pkg("limma")
-
-      expr_mat <- gsea_rv$gct_matrix
-      labels   <- gsea_rv$cls_labels
-
-      # Sanitize factor levels to syntactically valid R names
-      # (e.g. "48h" → "X48h") — required by limma::makeContrasts
-      safe_levels <- make.names(levels(factor(labels)))
-      group  <- factor(make.names(as.character(labels)), levels = safe_levels)
-      design <- model.matrix(~ 0 + group)
-      colnames(design) <- levels(group)
-
-      contrast_str <- paste0(levels(group)[2], " - ", levels(group)[1])
-      contrast_mat <- limma::makeContrasts(contrasts = contrast_str,
-                                           levels = design)
-
-      fit  <- limma::lmFit(expr_mat, design)
-      fit2 <- limma::contrasts.fit(fit, contrast_mat)
-      fit2 <- limma::eBayes(fit2)
-      tt   <- limma::topTable(fit2, number = Inf, sort.by = "none")
-
-      ranking   <- sign(tt$logFC) * (-log10(pmax(tt$P.Value, 1e-300)))
-      gene_list <- setNames(ranking, rownames(expr_mat))
-
-      # Drop non-finite values (zero-variance rows produce NaN in limma)
-      n_nonfinite <- sum(!is.finite(gene_list))
-      if (n_nonfinite > 0) {
-        gene_list <- gene_list[is.finite(gene_list)]
-        logger(paste0("GSEA: Dropped ", n_nonfinite,
-                      " genes with non-finite ranking (likely zero-variance rows)"))
-      }
-
-      gene_list <- sort(gene_list, decreasing = TRUE)
-      gene_list <- gene_list[!duplicated(names(gene_list))]
-
-      logger(paste0("GSEA: Computed ranking for ", length(gene_list), " genes"))
-    }
-
-    # ═══════════════════════════════════════════════════════════════════════
-    # Step 3 — Run GSEA
-    # ═══════════════════════════════════════════════════════════════════════
-    showNotification(
-      paste0("Running GSEA on ", length(gene_list), " genes × ",
-             n_sets, " gene sets (10 000 permutations)..."),
-      id = "gsea_progress", type = "message",
-      duration = NULL, closeButton = FALSE
-    )
-
-    set.seed(42)
-    gsea_res <- tryCatch({
-      suppressWarnings(clusterProfiler::GSEA(
-        geneList      = gene_list,
-        TERM2GENE     = term2gene,
-        minGSSize     = 15,
-        maxGSSize     = 500,
-        pvalueCutoff  = 1,
-        pAdjustMethod = "BH",
-        seed          = TRUE,
-        nPermSimple   = 10000,
-        verbose       = FALSE
-      ))
-    }, error = function(e) {
-      logger(paste0("!!! [GSEA] clusterProfiler error: ", e$message))
-      NULL
-    })
-
-    if (is.null(gsea_res)) {
-      showNotification("GSEA analysis failed. Check log for details.",
+    if (is.list(gsea_res)) {
+      showNotification(gsea_res$error %||% "GSEA analysis failed. Check log for details.",
                        type = "error")
       return()
     }

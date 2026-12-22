@@ -172,163 +172,54 @@ server_trends <- function(input, output, session, rv, logger) {
     trd$highlight_gene <- NULL
     updateTextInput(session, "trd_gene_search", value = "")
 
-    withProgress(message = "Building Trends Analysis...", value = 0, {
-
-      # ── Parse protein data ──
-      header_line   <- rv$ss_pd_raw_lines[1]
-      protein_lines <- rv$ss_pd_raw_lines[rv$ss_pd_protein_line_idx]
-      text_block    <- paste(c(header_line, protein_lines), collapse = "\n")
-
-      incProgress(0.2, detail = "Parsing protein data...")
-      protein_df <- tryCatch({
-        read.csv(text = text_block, header = TRUE, stringsAsFactors = FALSE,
-                 check.names = FALSE, na.strings = c("", "NA"))
-      }, error = function(e) {
-        logger(paste0("!!! [Trends] CSV parse error: ", e$message))
-        showNotification(paste("CSV parse error:", e$message), type = "error")
-        return(NULL)
-      })
-      if (is.null(protein_df)) return()
-
-      # ── Extract gene names ──
-      accessions <- protein_df[["Accession"]]
-      if (!isTRUE(rv$ss_pd_has_gn) && !is.null(rv$ss_pd_gene_col) &&
-          rv$ss_pd_gene_col %in% colnames(protein_df)) {
-        gene_names <- as.character(protein_df[[rv$ss_pd_gene_col]])
-        gene_names[is.na(gene_names)] <- ""
-      } else {
-        descriptions <- protein_df[["Description"]]
-        gene_names   <- stringr::str_extract(descriptions, "GN=([^ ]+)")
-        gene_names   <- stringr::str_replace(gene_names, "^GN=", "")
-        gene_names[is.na(gene_names)] <- ""
+    withProgress(message = "Building Trends Analysis...", value = 0.3, {
+      # OSMSS 4.0 (A8): one logged step (ss_trends_compute, global.R), from the
+      # file read at upload; without that record, from the session's copy
+      inp <- rv$ss_read %||% list(pd_raw_lines = rv$ss_pd_raw_lines, pd_protein_line_idx = rv$ss_pd_protein_line_idx)
+      args <- list(input = inp, sel_cols = sel_cols, k = k, has_gn = isTRUE(rv$ss_pd_has_gn),
+                   gene_col = rv$ss_pd_gene_col)
+      r <- if (!is.null(rv$ss_read))
+        osmss_step(rv, "ss_step_log", "trends", "ss_trends_compute", args = args,
+                   from = list(input = osmss_ref("read")), logger = logger)
+      else do.call(ss_trends_compute, c(args, list(logger = logger)))
+      for (w in r$warnings) showNotification(w, type = "warning", duration = 6)
+      if (!is.null(r$error)) {
+        showNotification(r$error, type = "error", duration = 10)
+        return()   # the previous result and its Script stay
       }
-
-      incProgress(0.4, detail = "Log2 transform & Z-score...")
-
-      # ── Extract abundance matrix ──
-      abund_mat <- as.data.frame(lapply(sel_cols, function(col) {
-        as.numeric(protein_df[[col]])
-      }))
-      colnames(abund_mat) <- sel_cols
-
-      # ── Log2 transform ──
-      log2_mat <- log2(abund_mat)
-
-      # ── Remove rows with any NA/Inf ──
-      valid_rows <- apply(log2_mat, 1, function(r) all(is.finite(r)))
-      log2_mat   <- log2_mat[valid_rows, ]
-      accessions <- accessions[valid_rows]
-      gene_names <- gene_names[valid_rows]
-      protein_df_valid <- protein_df[valid_rows, ]
-
-      if (nrow(log2_mat) < 2) {
-        showNotification("Fewer than 2 proteins — cannot cluster.", type = "error")
-        return()
-      }
-      if (nrow(log2_mat) <= k) {
-        k <- max(2L, nrow(log2_mat) - 1L)
-        showNotification(
-          paste0("Too few proteins for requested k. Auto-reduced to k=", k, "."),
-          type = "warning", duration = 6)
-      }
-
-      # ── Row-wise Z-score (with zero-variance purge) ──
-      zs_result  <- rowwise_zscore(log2_mat, sel_cols)
-      zscore_mat <- zs_result$z
-      kept_idx   <- zs_result$kept_idx
-      accessions       <- accessions[kept_idx]
-      gene_names       <- gene_names[kept_idx]
-      protein_df_valid <- protein_df_valid[kept_idx, ]
-
-      if (nrow(zscore_mat) < 2) {
-        showNotification("Fewer than 2 proteins with non-zero variance — cannot cluster.", type = "error")
-        return()
-      }
-      if (nrow(zscore_mat) <= k) {
-        k <- max(2L, nrow(zscore_mat) - 1L)
-        showNotification(
-          paste0("Too few proteins after variance filter. Auto-reduced to k=", k, "."),
-          type = "warning", duration = 6)
-      }
-
-      incProgress(0.6, detail = paste0("Fuzzy c-means clustering (k=", k, ")..."))
-
-      # ── Fuzzy c-means ──
-      if (!requireNamespace("e1071", quietly = TRUE)) {
-        showNotification("Package 'e1071' is required for fuzzy c-means clustering but is not installed.",
-                         type = "error", duration = 10)
-        return()
-      }
-      N <- nrow(zscore_mat); D <- ncol(zscore_mat)
-      m_est <- 1 + (1418/N + 22.05) * D^(-2) +
-               (12.33/N + 0.243) * D^(-0.0406 * log(N) - 0.1134)
-      memberships <- NULL
-      clusters <- NULL
-      tryCatch({
-        cl <- e1071::cmeans(zscore_mat, centers = k, m = m_est,
-                            method = "cmeans", dist = "euclidean")
-        clusters <- cl$cluster
-        memberships <- cl$membership
-        logger(paste0("Trends: Fuzzy c-means complete (m=", round(m_est, 2), ", k=", k, ")"))
-      }, error = function(e) {
-        logger(paste0("Trends: cmeans failed: ", conditionMessage(e)))
-        showNotification(paste0("Fuzzy c-means clustering failed: ", conditionMessage(e)),
-                         type = "error", duration = 10)
-      })
-      if (is.null(clusters)) return()
-
-      # ── Short condition labels (strip "Abundance: F..: Sample, n/a, " prefix) ──
-      col_labels <- sub("^Abundance:\\s*F\\d+:\\s*Sample,\\s*n/a,\\s*", "", sel_cols)
-      col_labels <- sub("^Abundance:\\s*", "", col_labels)
-      col_labels <- trimws(col_labels)
-      # If labels are still very long, truncate
-      if (any(nchar(col_labels) > 30)) {
-        col_labels <- substr(col_labels, 1, 30)
-      }
-
-      # ── Build long-form data + cluster sorting (shared helper) ──
-      result <- build_cluster_long_df(zscore_mat, accessions, gene_names,
-                                       col_labels, clusters, memberships)
-      long_df       <- result$long_df
-      cluster_means <- result$cluster_means
-      cluster_info  <- result$cluster_info
-      cluster_map   <- result$cluster_map
-
-      # ── Wide-form Z-score for CSV export ──
-      zscore_wide <- as.data.frame(zscore_mat)
-      colnames(zscore_wide) <- paste0("ZScore_", col_labels)
-      zscore_wide$Accession <- accessions
-      zscore_wide$GeneName  <- gene_names
-      zscore_wide$Cluster   <- clusters
-      # Re-map clusters consistently
-      zscore_wide$Cluster   <- cluster_map[as.character(zscore_wide$Cluster)]
-
-      trd$zscore_df     <- long_df
-      trd$cluster_means <- cluster_means
-      trd$cluster_info  <- cluster_info
-      trd$protein_df    <- protein_df_valid
-      trd$col_labels    <- col_labels
-      trd$zscore_wide   <- zscore_wide
+      trd$script <- if (!is.null(rv$ss_read) && !is.null(rv$ss_step_log)) "trends" else NULL
+      k <- r$k
+      trd$zscore_df     <- r$zscore_df
+      trd$cluster_means <- r$cluster_means
+      trd$cluster_info  <- r$cluster_info
+      trd$protein_df    <- r$protein_df
+      trd$col_labels    <- r$col_labels
+      trd$zscore_wide   <- r$zscore_wide
 
       # --- Provenance write ---
       rv$provenance$trends <- list(
-        n_proteins_input     = as.numeric(nrow(protein_df)),
-        n_proteins_clustered = as.numeric(nrow(zscore_mat)),
+        pd_confidence        = rv$ss_pd_conf_filter,
+        n_proteins_input     = as.numeric(r$n_proteins_input),
+        n_proteins_clustered = as.numeric(r$n_proteins_clustered),
         n_clusters           = as.numeric(k),
         clustering_method    = "fuzzy c-means (e1071::cmeans)",
         distance_metric      = "euclidean",
-        fuzzifier            = round(m_est, 3),
+        fuzzifier            = round(r$fuzzifier, 3),
         zscore_transform     = TRUE,
-        condition_names      = as.character(col_labels),
+        rng_seed             = 42L,
+        condition_names      = as.character(r$col_labels),
         software_used        = "e1071"
       )
-
-      n_proteins <- nrow(zscore_mat)
-      incProgress(1, detail = "Done!")
-      logger(paste0("Trends: Analysis complete - ", n_proteins,
+      incProgress(0.7, detail = "Done!")
+      logger(paste0("Trends: Analysis complete - ", r$n_proteins_clustered,
                     " proteins clustered into ", k, " groups"))
     })
   })
+
+  scriptServer("trd_script",
+    log_fn    = reactive(rv$ss_step_log),
+    target_fn = reactive(trd$script),
+    note_fn   = reactive(if (!is.null(trd$zscore_df) && is.null(trd$script)) OSMSS_SCRIPT_NO_RECORD_UPLOAD else NULL))
 
   # ===========================================================================
   # Highlight control

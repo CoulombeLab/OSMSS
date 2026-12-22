@@ -65,6 +65,11 @@ server_ptm_single <- function(input, output, session, rv, logger) {
                       else "ptm_single"
                     })
 
+  scriptServer("ptm_sg_script",
+    log_fn    = reactive({ t <- psg$script; if (is.null(t)) NULL else rv[[t$key]] }),
+    target_fn = reactive(psg$script$id),
+    note_fn   = reactive(if (!is.null(psg$plot_data) && is.null(psg$script)) OSMSS_SCRIPT_NO_RECORD else NULL))
+
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
@@ -123,168 +128,8 @@ server_ptm_single <- function(input, output, session, rv, logger) {
     hit[1]
   }
 
-  # Parent accession from a site key.  The summarizers build site IDs differently
-  # per route, so the pattern must match the one that built the key.  Mirrors the
-  # route-aware logic in dia_ptm_limma_de(); duplicated here rather than shared to
-  # avoid touching global.R.  The Spectronaut branch is '+'-aware, which the
-  # previous single-site pattern was not: multi-site keys such as
-  # P08779_S44+S48_Phospho_M2 were parsed to "P08779_S44+" and never matched a
-  # protein row.
-  .psg_parent_acc_of <- function(keys, software = NULL) ptm_parent_acc_of(keys, software)
-
-  # Residue set from a site key, e.g. "S44" or "S44+S48".  Non-greedy anchor so a
-  # multi-site key keeps every residue instead of only the last one.
-  .psg_site_part_of <- function(key) ptm_site_part_of(key)
-
-  # Plex provenance for the measured-value panels.
-  # TMT carries a between-plex variance component the DIA route does not have.
-  # IRS or the plex covariate removes it at the model level, but the values shown
-  # in these panels are the measured ones, so the offset is still in them and the
-  # reader needs to know which plex each point came from.
-  # build_pld_from_matrix() returns originalRUN (the channel column name), which
-  # is the key into design_df, so the plex is recovered here without touching that
-  # shared helper - the DIA route is unaffected.
-  # Relabelling happens ONLY when two or more plexes are actually present, so a
-  # single-plex TMT run and every DIA run keep their existing labels exactly.
-  .psg_add_plex <- function(pld, design_df) {
-    if (is.null(pld) || nrow(pld) == 0L) return(pld)
-    if (is.null(design_df) || is.null(design_df$mixture) ||
-        is.null(pld$originalRUN)) return(pld)
-    mx <- as.character(design_df$mixture)[match(pld$originalRUN,
-                                                design_df$sample_name)]
-    if (all(is.na(mx))) return(pld)
-    pld$Plex <- mx
-    if (length(unique(mx[!is.na(mx)])) < 2L) return(pld)
-    # A Mixture label that already reads as a plex name is used verbatim; a bare
-    # value such as "1" or "F1" gets a "plex" prefix so the label is legible.
-    pfx <- ifelse(grepl("^(plex|mix)", mx, ignore.case = TRUE), mx,
-                  paste0("plex", mx))
-    pld$BioReplicate <- ifelse(is.na(mx), as.character(pld$BioReplicate),
-                               paste0(pfx, "_", as.character(pld$BioReplicate)))
-    pld
-  }
-
-  # ── Statistics accessor: read the stored limma result, never recompute ─────
-  # Single PTM does not fit its own model.  It reports the moderated statistics
-  # produced by dia_ptm_limma_de() for the requested contrast, so that a site's
-  # numbers are identical here and in the PTM DE tab.  Returns NULL when no DE
-  # result exists for that contrast; the caller renders an empty state and the
-  # data panels are unaffected.
-  #
-  # INTEGRATION POINT (Task 0 / D1): .psg_de_store() must return either a single
-  # dia_ptm_limma_de() result list, or a list of them keyed by "<test> vs <ref>".
-  .psg_de_store <- function() {
-    rv$dia_ptm_de_results
-  }
-
-  .psg_de_lookup <- function(site_key, ref_cond, test_cond) {
-    store <- tryCatch(.psg_de_store(), error = function(e) NULL)
-    if (is.null(store) || length(store) == 0L) return(NULL)
-    want <- paste0(test_cond, " vs ", ref_cond)
-    res  <- if (!is.null(store$adjusted)) {
-      # Single unkeyed result (legacy shape) - accept only if it is this contrast.
-      if (identical(store$comparison, want)) store else NULL
-    } else if (!is.null(store[[want]])) store[[want]] else NULL
-    if (is.null(res)) return(NULL)
-
-    # Join on PTM_ID, not Protein.  server_ptm_de.R's .annotate_ptm_view() moves the
-    # matrix row key to PTM_ID and overwrites Protein with the parsed accession;
-    # .annotate_prot_view() sets PTM_ID to the accession.  So PTM_ID is the correct
-    # key for all three tables and Protein is the correct key for none of them.
-    .pull <- function(tbl, key) {
-      if (is.null(tbl) || is.null(key) || length(key) != 1L || is.na(key)) return(NULL)
-      kcol <- if ("PTM_ID" %in% colnames(tbl)) "PTM_ID"
-              else if ("Protein" %in% colnames(tbl)) "Protein"
-              else return(NULL)
-      i <- which(tbl[[kcol]] == key)
-      if (length(i) == 0L) return(NULL)
-      tbl[i[1], , drop = FALSE]
-    }
-
-    cache_ref <- rv$dia_ptm_master_cache
-    abs_key <- if (!is.null(cache_ref$adj_to_abs_map))
-                 unname(cache_ref$adj_to_abs_map[site_key]) else NA_character_
-    if (length(abs_key) != 1L || is.na(abs_key)) abs_key <- site_key
-    parent  <- .psg_parent_acc_of(abs_key, cache_ref$software)
-    list(
-      adjusted   = .pull(res$adjusted,   site_key),
-      unadjusted = .pull(res$unadjusted, abs_key),
-      protein    = .pull(res$protein,    parent),
-      comparison = want
-    )
-  }
-
-  # Presence/absence (Fisher) lookup.
-  # A site failing the per-comparison valid-value filter cannot be fitted by limma,
-  # so dia_ptm_limma_de() assesses it for a non-random detection pattern instead.
-  # That result exists but was unreachable from this module, so such a site was
-  # reported here as "no DE result stored" - false. It matters most on the TMT
-  # route, whose both-arms rule sends every single-arm site down this path.
-  #
-  # KEYED ON abs_key, NOT on the adjusted row name: .presence_absence() runs on
-  # cache$ptm_abs_matrix, so its Protein column holds absolute-matrix row names.
-  # The detection columns are named Found_<condition>, so they are constructed from
-  # the contrast rather than taken by position.
-  .psg_nmar_lookup <- function(abs_key, ref_cond, test_cond) {
-    store <- tryCatch(.psg_de_store(), error = function(e) NULL)
-    if (is.null(store) || length(store) == 0L) return(NULL)
-    want <- paste0(test_cond, " vs ", ref_cond)
-    # Accept the same two store shapes .psg_de_lookup accepts: a keyed store, or a
-    # single unkeyed result, which is taken only when it is this contrast. Current
-    # code always writes a keyed store, so this is defensive - but the two helpers
-    # sit side by side and should not disagree about what a store can look like.
-    res  <- if (!is.null(store$adjusted)) {
-      if (identical(store$comparison, want)) store else NULL
-    } else if (!is.null(store[[want]])) store[[want]] else NULL
-    if (is.null(res) || is.null(res$nmar) || is.null(res$nmar$table)) return(NULL)
-    tb <- res$nmar$table
-    if (!("Protein" %in% colnames(tb)) || nrow(tb) == 0L) return(NULL)
-    i <- which(as.character(tb$Protein) == as.character(abs_key))
-    if (length(i) == 0L) return(NULL)
-    row <- tb[i[1], , drop = FALSE]
-    .found <- function(cond) {
-      cn <- paste0("Found_", cond)
-      if (cn %in% colnames(row)) as.character(row[[cn]][1]) else NA_character_
-    }
-    list(
-      comparison       = want,
-      detection_diff   = row$Detection_diff[1],
-      pvalue           = if ("pvalue"     %in% colnames(row)) row$pvalue[1]     else NA_real_,
-      adj_pvalue       = if ("adj.pvalue" %in% colnames(row)) row$adj.pvalue[1] else NA_real_,
-      found_test       = .found(test_cond),
-      found_ref        = .found(ref_cond),
-      has_power        = isTRUE(res$nmar$has_power),
-      min_achievable_p = as.numeric(res$nmar$min_achievable_p %||% NA_real_)
-    )
-  }
-
-  # Assemble one FC table per layer, in the shape the render functions expect.
-  .psg_fc_from_de <- function(site_key, ref_cond, test_conds, layer) {
-    if (length(test_conds) == 0) return(NULL)
-    rows <- lapply(test_conds, function(tc) {
-      hit <- .psg_de_lookup(site_key, ref_cond, tc)
-      r   <- if (is.null(hit)) NULL else hit[[layer]]
-      # Two different reasons for an NA, previously indistinguishable on screen.
-      # .psg_de_lookup() returns NULL when the CONTRAST is not in the store - it
-      # has not been run in the PTM DE tab. It returns a list whose [[layer]] is
-      # NULL when the contrast ran but this SITE is not in that table. A column of
-      # NAs on a site detected in every replicate means the former, and reads as
-      # the latter unless it is labelled.
-      data.frame(
-        Label      = paste0(tc, " vs ", ref_cond),
-        log2FC     = if (is.null(r)) NA_real_ else r$log2FC[1],
-        SE         = if (is.null(r)) NA_real_ else r$SE[1],
-        pvalue     = if (is.null(r)) NA_real_ else r$pvalue[1],
-        adj.pvalue = if (is.null(r)) NA_real_ else r$adj.pvalue[1],
-        Status     = if (is.null(hit)) "not run"
-                     else if (is.null(r)) "no estimate"
-                     else "ok",
-        stringsAsFactors = FALSE
-      )
-    })
-    out <- do.call(rbind, rows)
-    if (all(is.na(out$log2FC))) NULL else out
-  }
+  # Plex labels, NMAR lookups and fold changes for the panels: ptm_single_site() and
+  # its helpers in global.R (OSMSS 4.0, A8).
 
   # Populate PTM selector and condition inputs after data is available
   .update_ui_after_data <- function() {
@@ -536,133 +381,12 @@ server_ptm_single <- function(input, output, session, rv, logger) {
         return()
       }
 
-      # Build ProteinLevelData from the absolute (unadjusted) matrix for the selected site
-      # Use adj_to_abs_map to handle _SharedInference suffixed IDs
-      abs_id   <- if (!is.null(cache$adj_to_abs_map))
-                    unname(cache$adj_to_abs_map[ptm_id]) else NA_character_
-      if (length(abs_id) != 1L || is.na(abs_id)) abs_id <- ptm_id   # fallback: treat as direct
-
-      # Build PLDs using build_pld_from_matrix
-      ptm_pld  <- build_pld_from_matrix(
-        cache$ptm_abs_matrix[abs_id, , drop = FALSE],
-        cache$design_df
-      )
-      # Parse metadata from the primary (first) component of abs_id
-      primary_abs <- strsplit(abs_id, ";", fixed = TRUE)[[1]][1]
-      parent_acc  <- .psg_parent_acc_of(primary_abs, cache$software)
-      # Residue set, e.g. "S100" or "S100+S104".  ptm_site_part_of() is anchored on
-      # "_Phospho" and returns "" for any other modification, so the fallback must
-      # not be anchored the same way.  .parse_ptm_id() is modification-agnostic and
-      # also handles multi-residue keys; on a Phospho key the two agree exactly.
-      .parsed_abs  <- .parse_ptm_id(primary_abs)
-      site_id_part <- .psg_site_part_of(primary_abs)
-      if (!nzchar(site_id_part)) site_id_part <- .parsed_abs$site
-      .mod_lbl <- .parsed_abs$modification
-      # "_SharedInference" is a row-expansion suffix on the DIA route, not part of
-      # the modification. .parse_ptm_id() cannot separate it (the tail contains an
-      # underscore, so its regex falls through to the split branch and glues the
-      # suffix onto the modification), and it reaches here whenever the
-      # adj_to_abs_map lookup misses and abs_id falls back to the adjusted id.
-      .mod_lbl <- sub("_SharedInference$", "", .mod_lbl)
-      if (is.null(.mod_lbl) || is.na(.mod_lbl) || !nzchar(.mod_lbl))
-        .mod_lbl <- "Phospho"
-
-      prot_pld <- if (!is.null(cache$global_matrix) &&
-                       parent_acc %in% rownames(cache$global_matrix)) {
-        build_pld_from_matrix(
-          cache$global_matrix[parent_acc, , drop = FALSE],
-          cache$design_df
-        )
-      } else NULL
-      # Tag both layers with their plex before anything reads them.
-      ptm_pld  <- .psg_add_plex(ptm_pld,  cache$design_df)
-      prot_pld <- .psg_add_plex(prot_pld, cache$design_df)
-      # A PTM-only cache has no protein layer by design: nothing to warn about
-      if (is.null(prot_pld) && ptm_has_global(cache)) {
-        showNotification(paste0("Parent protein '", parent_acc,
-                                "' was not quantified in the global matrix - protein and ",
-                                "adjusted layers are unavailable for this site."),
-                         type = "warning", duration = 8)
-        logger(paste0("PTM Single [DIA PTM]: parent protein not found for ", primary_abs,
-                      " (parsed as '", parent_acc, "')"))
-      }
-
-      # Gene name
-      gene_lbl  <- ""
-      abs_gene  <- cache$site_to_gene[abs_id]
-      if (!is.na(abs_gene) && nzchar(abs_gene)) {
-        gene_lbl <- strsplit(abs_gene, ";", fixed = TRUE)[[1]][1]
-      } else if (!is.null(cache$acc_to_gene) && parent_acc %in% names(cache$acc_to_gene)) {
-        gene_lbl <- cache$acc_to_gene[[parent_acc]]
-      }
-      if (is.na(gene_lbl) || !nzchar(gene_lbl)) gene_lbl <- parent_acc
-      ptm_label <- paste0(gene_lbl, "_", site_id_part, "_", .mod_lbl)
-
-      # Condition order
+      # Condition order and reference
       cond_order_dia <- if (!is.null(psg$cond_order) && length(psg$cond_order) > 0)
         psg$cond_order else psg$conditions
       ref_cond_final  <- if (!is.null(ref_cond) && nzchar(ref_cond))
         ref_cond else cond_order_dia[1]
       non_ref_conds_dia <- setdiff(cond_order_dia, ref_cond_final)
-
-      # Missing conditions
-      ptm_conds_present <- unique(as.character(
-        ptm_pld$Condition[!is.na(ptm_pld$Abundance)]))
-      missing_conds_dia <- setdiff(cond_order_dia, ptm_conds_present)
-
-      # ── Line profile (Panel B) ────────────────────────────────────────────
-      # Each line is aggregated independently from its own source, so a line is
-      # never silently restricted to the samples where a DIFFERENT measurement
-      # also exists.  The adjusted line is read from cache$ptm_adj_matrix - the
-      # canonical, twice-centred matrix that PTM Trends and PTM DE both use - and
-      # is NOT re-derived as (PTM - protein) here; re-deriving it drops the
-      # post-subtraction median centering and yields a different fold change.
-      adj_pld <- if (!is.null(cache$ptm_adj_matrix) &&
-                     ptm_id %in% rownames(cache$ptm_adj_matrix)) {
-        build_pld_from_matrix(
-          cache$ptm_adj_matrix[ptm_id, , drop = FALSE],
-          cache$design_df
-        )
-      } else NULL
-
-      .cond_mean_of <- function(pld) {
-        if (is.null(pld) || nrow(pld) == 0) return(NULL)
-        v <- pld[!is.na(pld$Abundance), , drop = FALSE]
-        if (nrow(v) == 0) return(NULL)
-        a <- aggregate(Abundance ~ Condition, data = v, FUN = mean)
-        setNames(a$Abundance, as.character(a$Condition))
-      }
-      .cond_n_of <- function(pld) {
-        if (is.null(pld) || nrow(pld) == 0) return(setNames(integer(0), character(0)))
-        v <- pld[!is.na(pld$Abundance), , drop = FALSE]
-        if (nrow(v) == 0) return(setNames(integer(0), character(0)))
-        tb <- table(as.character(v$Condition))
-        setNames(as.integer(tb), names(tb))
-      }
-
-      .m_ptm  <- .cond_mean_of(ptm_pld)
-      .m_prot <- .cond_mean_of(prot_pld)
-      .m_adj  <- .cond_mean_of(adj_pld)
-      .n_ptm  <- .cond_n_of(ptm_pld)
-      .n_prot <- .cond_n_of(prot_pld)
-      .n_adj  <- .cond_n_of(adj_pld)
-
-      stoich_df_dia <- NULL
-      if (!is.null(.m_ptm)) {
-        stoich_df_dia <- data.frame(
-          Condition      = cond_order_dia,
-          Mean_Adjusted  = if (is.null(.m_adj))  NA_real_ else unname(.m_adj[cond_order_dia]),
-          Mean_Protein   = if (is.null(.m_prot)) NA_real_ else unname(.m_prot[cond_order_dia]),
-          Mean_Total_PTM = unname(.m_ptm[cond_order_dia]),
-          N_PTM          = unname(ifelse(is.na(.n_ptm[cond_order_dia]),  0L, .n_ptm[cond_order_dia])),
-          N_Protein      = unname(ifelse(is.na(.n_prot[cond_order_dia]), 0L, .n_prot[cond_order_dia])),
-          N_Adjusted     = unname(ifelse(is.na(.n_adj[cond_order_dia]),  0L, .n_adj[cond_order_dia])),
-          stringsAsFactors = FALSE
-        )
-        stoich_df_dia$Condition <- factor(stoich_df_dia$Condition, levels = cond_order_dia)
-        stoich_df_dia <- stoich_df_dia[order(stoich_df_dia$Condition), , drop = FALSE]
-        stoich_df_dia <- stoich_df_dia[!is.na(stoich_df_dia$Mean_Total_PTM), , drop = FALSE]
-      }
 
       # ── Fit any contrast against this reference that has not been fitted yet ──
       # PTM Single reports the DE tab's moderated statistics and never fits its own
@@ -710,90 +434,54 @@ server_ptm_single <- function(input, output, session, rv, logger) {
                           length(.bf$ran), " contrast(s) on demand - ",
                           paste(.bf$ran, collapse = "; ")))
           if (length(.bf$failed) > 0) {
-            showNotification(
-              paste0("Some contrasts could not be fitted: ",
-                     paste(.bf$failed, collapse = "; "),
-                     ". Their fold changes will be blank."),
-              type = "warning", duration = 10)
+            # (the warning is shown once, from ptm_single_site below)
             logger(paste0("PTM Single [DIA PTM]: ", length(.bf$failed),
                           " contrast(s) failed - ", paste(.bf$failed, collapse = "; ")))
           }
         }
       }
 
-      # ── Fold changes: read from the stored limma fit, never recomputed here ──
-      # Single PTM reports the same moderated statistics the PTM DE tab reports.
-      # When no DE result exists for a contrast every field is NA and the panels
-      # render an explicit empty state; the measured-data panels are unaffected.
-      fc_unadjusted_dia <- .psg_fc_from_de(ptm_id, ref_cond_final,
-                                           non_ref_conds_dia, "unadjusted")
-      fc_protein_dia    <- .psg_fc_from_de(ptm_id, ref_cond_final,
-                                           non_ref_conds_dia, "protein")
-      fc_adjusted_dia   <- .psg_fc_from_de(ptm_id, ref_cond_final,
-                                           non_ref_conds_dia, "adjusted")
-      de_available_dia  <- !is.null(fc_adjusted_dia) || !is.null(fc_unadjusted_dia)
-      # No limma result does not mean the site was not analysed. Check the
-      # presence/absence set before reporting an absence of evidence.
-      nmar_dia <- list()
-      if (!de_available_dia && length(non_ref_conds_dia) > 0L) {
-        nmar_dia <- lapply(non_ref_conds_dia, function(tc)
-          .psg_nmar_lookup(abs_id, ref_cond_final, tc))
-        names(nmar_dia) <- non_ref_conds_dia
-        nmar_dia <- nmar_dia[!vapply(nmar_dia, is.null, logical(1))]
-      }
-      nmar_available_dia <- length(nmar_dia) > 0L
-      if (!de_available_dia)
+      # OSMSS 4.0 (A8): one logged step (ptm_single_site, global.R). The PTM DE
+      # results already fitted are passed as memo (not recorded): the script
+      # fits them itself, with the same settings.
+      st <- osmss_page_step(rv, if (identical(psg$design_option, "tmt_ptm")) "tmt_ptm" else "dia_ptm",
+        "ptm single site", "ptm_single_site",
+        args = list(cache = rv$dia_ptm_master_cache, ptm_id = ptm_id, ref_cond = ref_cond_final,
+                    cond_order = cond_order_dia, design_option = psg$design_option,
+                    subject_pairing = rv$dia_ptm_subject_pairing),
+        memo = list(store = rv$dia_ptm_de_results), logger = logger)
+      r <- st$result
+      if (!is.null(r$error)) { showNotification(r$error, type = "warning"); return() }
+      for (w in r$warnings) showNotification(w, type = "warning", duration = 8)
+      psg$script <- if (!is.null(st$id)) list(key = st$key, id = st$id) else NULL
+      pd <- r$plot_data
+      if (!pd$de_available)
         logger(paste0("PTM Single [DIA PTM]: no stored limma result for reference '",
                       ref_cond_final, "' - ",
-                      if (nmar_available_dia)
+                      if (pd$nmar_available)
                         paste0("site is in the presence/absence set for ",
-                               length(nmar_dia), " contrast(s); reporting detection counts.")
+                               length(pd$nmar), " contrast(s); reporting detection counts.")
                       else "statistics panel will show an empty state."))
-
       psg$selected_ptm <- ptm_id
       psg$gc_result    <- NULL
-      psg$plot_data    <- list(
-        ptm_label     = ptm_label,
-        ptm_id        = ptm_id,
-        abs_id        = abs_id,
-        accession     = parent_acc,
-        site          = site_id_part,
-        modification  = .mod_lbl,
-        gene          = gene_lbl,
-        ref_cond      = ref_cond_final,
-        cond_order    = cond_order_dia,
-        ptm_pld       = ptm_pld,
-        prot_pld      = prot_pld,
-        stoich_df     = stoich_df_dia,
-        fc_adjusted   = fc_adjusted_dia,
-        fc_unadjusted = fc_unadjusted_dia,
-        fc_protein    = fc_protein_dia,
-        non_ref_conds = non_ref_conds_dia,
-        has_protein   = !is.null(prot_pld) && nrow(prot_pld) > 0,
-        # FALSE for a PTM-only cache: no adjusted or protein layer exists at all
-        has_global    = ptm_has_global(cache),
-        missing_conds = missing_conds_dia,
-        de_available  = de_available_dia,
-        nmar          = nmar_dia,
-        nmar_available = nmar_available_dia,
-        source        = "dia_ptm"
-      )
+      psg$plot_data    <- pd
+      ptm_label <- pd$ptm_label
       logger(paste0("PTM Single [DIA PTM]: Plot data built for ", ptm_label,
                     " (", ptm_id, "), ref=", ref_cond_final))
       rv$provenance$dia_ptm_single_run <- list(
         ptm_id        = ptm_id,
-        abs_id        = abs_id,
-        gene          = gene_lbl,
-        site          = site_id_part,
-        modification  = .mod_lbl,
+        abs_id        = pd$abs_id,
+        gene          = pd$gene,
+        site          = pd$site,
+        modification  = pd$modification,
         reference_condition = ref_cond_final,
         n_contrasts   = length(non_ref_conds_dia),
-        has_protein   = !is.null(prot_pld) && nrow(prot_pld) > 0,
-        de_available  = de_available_dia,
-        nmar_available = nmar_available_dia,
+        has_protein   = pd$has_protein,
+        de_available  = pd$de_available,
+        nmar_available = pd$nmar_available,
         stats_source  = "dia_ptm_limma_de",
         imputation    = "none",
-        missing_conds = missing_conds_dia
+        missing_conds = pd$missing_conds
       )
       psg$status <- paste0("Plotted: ", ptm_label, " (", ptm_id, ")")
       return()

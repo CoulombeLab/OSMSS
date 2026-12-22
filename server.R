@@ -19,6 +19,9 @@ if (!exists("server_de", mode = "function")) {
 if (!exists("server_pca", mode = "function")) {
   source("server_pca.R", local = .GlobalEnv)
 }
+if (!exists("server_qc", mode = "function")) {
+  source("server_qc.R", local = .GlobalEnv)
+}
 if (!exists("server_heatmap", mode = "function")) {
   source("server_heatmap.R", local = .GlobalEnv)
 }
@@ -81,6 +84,12 @@ server <- function(input, output, session) {
 
   osmss_file_log("Session started", level = "INFO", module = "Server",
                  session_id = .sid)
+  .old_pk <- osmss_old_packages()
+  if (length(.old_pk) > 0) showNotification(
+    paste0("This R has an older ", paste(.old_pk, collapse = ", "), " than OSMSS 4.0 needs (limma ",
+           OSMSS_MIN_VERSIONS[["limma"]], " or newer). Results can differ slightly from the published benchmarks. ",
+           "Run the OSMSS installer again to update it."),
+    type = "warning", duration = NULL)
   message(paste0("[", format(Sys.time(), "%H:%M:%S"), "] DEBUG: Server Session Started (OSMSS) [", .sid, "]"))
 
   # ===========================================================================
@@ -169,10 +178,6 @@ server <- function(input, output, session) {
   rv <- reactiveValues(
     log_text    = c("System Ready..."),
     data_source = NULL,   # NULL | "lf_dda" | "tmt" | "dia" — set by whichever wizard last completed
-    # --- Async task cancellation relay ---
-    # Set to TRUE by the global cancel button observer; each module server resets
-    # it to FALSE after handling the cancellation for its own task.
-    async_cancel_requested = FALSE,
     # --- Shared Proteome Discoverer CSV data ---
     pd_protein_headers  = NULL,   # character vector of protein-level column names
     pd_raw_lines        = NULL,   # all lines from the CSV
@@ -183,6 +188,7 @@ server <- function(input, output, session) {
     pd_filename         = NULL,   # original filename for display
     pd_gene_col         = NULL,   # user-selected gene ID column (when GN= missing)
     pd_has_gn           = TRUE,   # whether Description contains GN= tags
+    pd_conf_filter      = NULL,   # High-confidence filter counts (pd_filter_high_confidence)
     # --- Single-Shot LFQ state (independent from LF DDA wizard) ---
     ss_pd_protein_headers  = NULL,
     ss_pd_raw_lines        = NULL,
@@ -190,6 +196,7 @@ server <- function(input, output, session) {
     ss_pd_has_gn           = TRUE,
     ss_pd_gene_col         = NULL,
     ss_pd_filename         = NULL,
+    ss_pd_conf_filter      = NULL,
     # --- Label-Free input format ---
     lf_input_format     = "pd_nested",  # "pd_nested" | "maxquant"
     # --- Label-Free shared pipeline state (synced across DE/PCA/HM/TCL) ---
@@ -398,6 +405,8 @@ server <- function(input, output, session) {
           }
         }
       }
+      # Version of a reopened saved experiment (methods text); a new upload clears it
+      rv$provenance$loaded_summary_version <- NULL
       for (fn in reset_hooks) fn()
     }
   })
@@ -890,8 +899,11 @@ server <- function(input, output, session) {
   # Both fileInputs (de_csv_file, pca_csv_file, etc.) trigger the same parse
   # ===========================================================================
 
-  parse_pd_csv <- function(file_info) {
+  parse_pd_csv <- function(file_info, from_wizard = FALSE) {
     csv_path <- file_info$datapath
+    # Another page (Rank Fold Change, Trends) replaces the session's PD data: the
+    # label-free summary must then not re-read the wizard's earlier file.
+    if (!isTRUE(from_wizard)) rv$lf_input_path <- NULL
     orig_name <- file_info$name
     if (!file.exists(csv_path)) {
       showNotification("Uploaded file could not be read.", type = "error")
@@ -908,6 +920,11 @@ server <- function(input, output, session) {
       # Same step the TMT uploader applies (server_tmt_upload.R).
       all_lines <- collapse_multiline_csv(all_lines)
       incProgress(0.3, detail = "Identifying protein rows...")
+      # Keep High-confidence proteins only (and their nested peptides);
+      # Medium and Low are counted and reported.
+      .cf <- pd_filter_high_confidence(all_lines)
+      all_lines <- .cf$lines
+      .cf$lines <- NULL
       
       header_line <- all_lines[1]
       protein_headers <- as.character(
@@ -931,11 +948,13 @@ server <- function(input, output, session) {
       # Store in shared rv
       rv$pd_protein_headers  <- protein_headers
       rv$pd_raw_lines        <- all_lines
+      rv$pd_raw_path         <- csv_path   # OSMSS 4.0 (A8): Protein Coverage's Script reads it again
       rv$pd_protein_line_idx <- protein_idx
       rv$pd_ratio_cols       <- ratio_cols
       rv$pd_pval_cols        <- pval_cols
       rv$pd_other_cols       <- other_cols
       rv$pd_filename         <- orig_name
+      rv$pd_conf_filter      <- if (isTRUE(.cf$applied)) .cf else NULL
       rv$pd_gene_col         <- NULL   # reset on new upload
       rv$lf_cond_groups      <- list() # reset groups on new upload
       rv$lf_bait_groups      <- NULL   # reset bait groups on new upload
@@ -956,7 +975,8 @@ server <- function(input, output, session) {
       rv$provenance$global <- list(
         input_filename         = orig_name,
         total_initial_proteins = length(protein_idx),
-        input_software_source  = .prov_source
+        input_software_source  = .prov_source,
+        pd_confidence          = rv$pd_conf_filter
       )
       
       # --- Auto-detect gene ID source via shared helper ---
@@ -985,9 +1005,18 @@ server <- function(input, output, session) {
     
     logger(paste0("PD CSV: Found ", length(protein_idx), " proteins, ",
                   length(protein_headers), " columns from '", orig_name, "'"))
+    .cf <- rv$pd_conf_filter
+    .n_out <- if (!is.null(.cf)) .cf$n_medium + .cf$n_low else 0L
+    if (.n_out > 0)
+      logger(paste0("PD CSV: kept ", .cf$n_high, " High-confidence proteins; left out ",
+                    .cf$n_medium, " Medium and ", .cf$n_low, " Low"))
     showNotification(
-      paste0("Loaded ", length(protein_idx), " proteins from ", orig_name),
-      type = "message")
+      paste0("Loaded ", length(protein_idx),
+             if (isTRUE(.cf$applied)) " High-confidence proteins from " else " proteins from ", orig_name,
+             if (.n_out > 0) paste0("; ", .n_out, " Medium- or Low-confidence proteins (",
+                                    .cf$n_medium, " Medium, ", .cf$n_low,
+                                    " Low) were left out") else ""),
+      type = "message", duration = if (.n_out > 0) 10 else 5)
     
     # If neither Gene Symbol column nor GN= tags found, prompt user
     if (!rv$pd_has_gn && is.null(rv$pd_gene_col)) {
@@ -1003,9 +1032,21 @@ server <- function(input, output, session) {
 
 
 
+  # OSMSS 4.0 (A8): the N=1 pages' file is read again as the first logged step
+  # (rv$ss_step_log), so Rank Fold Change and Trends Analysis get a Script tab.
+  .ss_read_logged <- function(fi) {
+    rv$ss_step_log <- NULL; rv$ss_read <- NULL
+    rd <- tryCatch(osmss_run_read(id = "read", fn = "lf_read_input", path = fi$datapath,
+                                  role = "Proteome Discoverer proteins (.csv)", args = list(program = "pd"),
+                                  logger = logger),
+                   error = function(e) { logger(paste0("[Step log] N=1 file not read again: ", conditionMessage(e))); NULL })
+    if (!is.null(rd)) { rv$ss_step_log <- rd$log; rv$ss_read <- rd$result }
+  }
+
   observeEvent(input$rfc_csv_file, {
     req(input$rfc_csv_file)
     parse_pd_csv(input$rfc_csv_file)
+    .ss_read_logged(input$rfc_csv_file)
     # Populate Single-Shot shared state from the freshly parsed rv$pd_* fields
     rv$ss_pd_protein_headers  <- rv$pd_protein_headers
     rv$ss_pd_raw_lines        <- rv$pd_raw_lines
@@ -1013,11 +1054,13 @@ server <- function(input, output, session) {
     rv$ss_pd_has_gn           <- rv$pd_has_gn
     rv$ss_pd_gene_col         <- rv$pd_gene_col
     rv$ss_pd_filename         <- rv$pd_filename
+    rv$ss_pd_conf_filter      <- rv$pd_conf_filter
   })
 
   observeEvent(input$trd_csv_file, {
     req(input$trd_csv_file)
     parse_pd_csv(input$trd_csv_file)
+    .ss_read_logged(input$trd_csv_file)
     # Populate Single-Shot shared state from the freshly parsed rv$pd_* fields
     rv$ss_pd_protein_headers  <- rv$pd_protein_headers
     rv$ss_pd_raw_lines        <- rv$pd_raw_lines
@@ -1025,6 +1068,7 @@ server <- function(input, output, session) {
     rv$ss_pd_has_gn           <- rv$pd_has_gn
     rv$ss_pd_gene_col         <- rv$pd_gene_col
     rv$ss_pd_filename         <- rv$pd_filename
+    rv$ss_pd_conf_filter      <- rv$pd_conf_filter
   })
 
 
@@ -1033,12 +1077,7 @@ server <- function(input, output, session) {
   # Cache invalidation — any change to pipeline config or data clears the
   # summarization cache so the user must re-summarize before running.
   # ===========================================================================
-  observeEvent({
-    rv$lf_pipeline; rv$lf_ip_sub; rv$lf_bait_protein
-    rv$lf_igg_conditions; rv$lf_skip_impute
-    rv$lf_cond_groups; rv$pd_raw_lines
-    rv$lf_shared_peptides; rv$lf_apply_normalization
-  }, {
+  .lf_invalidate_cache <- function() {
     if (isTRUE(rv$lf_import_in_progress)) return()
     # Skip if the change was triggered by a TMT or PTM upload (pd_raw_lines is
     # shared between DDA and TMT; TMT writes it during its own file upload).
@@ -1083,7 +1122,22 @@ server <- function(input, output, session) {
         ))
       }
     }
-  }, ignoreInit = TRUE)
+  }
+  observeEvent({
+    rv$lf_pipeline; rv$lf_ip_sub; rv$lf_bait_protein
+    rv$lf_igg_conditions; rv$lf_skip_impute
+    rv$lf_cond_groups; rv$pd_raw_lines
+    rv$lf_shared_peptides; rv$lf_apply_normalization
+  }, .lf_invalidate_cache(), ignoreInit = TRUE)
+  # OSMSS 4.0: covariates and advanced settings are part of the summary too. They
+  # are NULL by default (hence ignoreNULL = FALSE). Values equal to those of the
+  # summary in memory (refilled from a reopened analysis) keep it.
+  observeEvent({ rv$lf_covariates; rv$lf_advanced }, {
+    .c <- rv$lf_master_cache
+    if (!is.null(.c) && advanced_same(.c$advanced, rv$lf_advanced) &&
+        identical(covariates_for_cache(rv$lf_covariates, .c$design_df), .c$covariates)) return()
+    .lf_invalidate_cache()
+  }, ignoreInit = TRUE, ignoreNULL = FALSE)   # lf_advanced / lf_covariates are NULL by default
 
 
   # ── Data Status Banners (for simplified module sidebars) ──
@@ -1327,13 +1381,32 @@ server <- function(input, output, session) {
     logger("LF Wizard: New file uploaded - previous experiment state reset")
   }
 
+  # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+  .lf_refill_settings <- function() {
+    .c <- rv$lf_master_cache
+    if (is.null(.c)) return(invisible())
+    .d <- .c$design_df
+    if (!length(lf_cov$get()) && length(.c$covariates) && !is.null(.d) &&
+        all(c("sample", "sample_name") %in% names(.d))) {
+      .cv <- covariates_rekey(.c$covariates, setNames(as.character(.d$sample_name), as.character(.d$sample)))
+      lf_cov$set(.cv)
+      rv$lf_covariates <- .cv   # what the covariate step would set; matches the summary
+    }
+    if (is.null(lf_adv$get()) && !is.null(.c$advanced)) {
+      lf_adv$set(advanced_store_from(.c$advanced))
+      rv$lf_advanced <- lf_adv$get()   # set now, together with the covariates, so the
+    }                                  # comparison observer sees both at once
+  }
+
   observeEvent(input$wiz_open, {
+    .lf_refill_settings()
     rv$wizard_step <- 3L
     rv$wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
   })
 
   observeEvent(input$wiz_reopen, {
+    .lf_refill_settings()
     rv$wizard_step <- 3L
     rv$wizard_modal_open <- TRUE
     showModal(.wiz_build_modal())
@@ -1572,7 +1645,15 @@ server <- function(input, output, session) {
         tags$div(class = "alert alert-success py-2 px-3 small mt-2",
           icon("circle-check"), tags$b(" Proteome Discoverer export: "),
           paste0(rv$pd_filename, " (", format(n_prot, big.mark = ","),
-                 " proteins; levels found: ", paste(lv, collapse = " + "), ").")),
+                 " proteins; levels found: ", paste(lv, collapse = " + "), ")."),
+          {
+            cf <- isolate(rv$pd_conf_filter)
+            if (!is.null(cf) && (cf$n_medium + cf$n_low) > 0)
+              tags$div(class = "mt-1",
+                paste0("Only High-confidence proteins (Proteome Discoverer's strict protein FDR target, 1% by default) are used: ",
+                       format(cf$n_medium + cf$n_low, big.mark = ","), " Medium- or Low-confidence proteins (",
+                       cf$n_medium, " Medium, ", cf$n_low, " Low) were left out."))
+          }),
         if (all(c("protein", "peptide") %in% lv)) {
           tagList(
             checkboxInput("wiz_pd_from_peptides",
@@ -1682,7 +1763,8 @@ server <- function(input, output, session) {
       rv$wizard_search_program <- "pd"
       rv$lf_input_mode         <- "peptide"
       rv$lf_input_format       <- "pd_nested"
-      ok <- tryCatch({ parse_pd_csv(f); TRUE }, error = function(e) {
+      rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
+      ok <- tryCatch({ parse_pd_csv(f, from_wizard = TRUE); TRUE }, error = function(e) {
         logger(paste0("!!! LF Wizard: PD CSV parse failed: ", e$message))
         FALSE
       })
@@ -1742,8 +1824,10 @@ server <- function(input, output, session) {
       rv$wizard_data_types     <- "protein"
       rv$lf_input_mode         <- "peptide"
       rv$lf_input_format       <- "pd_nested"
+      rv$lf_input_path         <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       rv$pd_levels_available   <- "protein"
       rv$pd_raw_lines          <- cv$lines
+      rv$pd_raw_path           <- NULL       # converted in memory: no file to read again
       rv$pd_protein_line_idx   <- cv$protein_idx
       rv$pd_protein_headers    <- cv$headers
       rv$pd_other_cols         <- cv$headers
@@ -1775,9 +1859,12 @@ server <- function(input, output, session) {
     tryCatch({
       stable <- file.path(tempdir(), paste0("wiz_mq_evidence_", substr(session$token, 1, 8), "_",
                                             basename(f$name)))
-      file.copy(f$datapath, stable, overwrite = TRUE)
+      # Checked from the upload itself; copied to the stable path only once it
+      # passes, so a refused second evidence.txt cannot replace the accepted one
+      # (the summary reads it again at Summarize).
+      cand <- f$datapath
       # data.table::fread preserves original column names (spaces, etc.); normalise to R dot-notation
-      hdrs_orig <- colnames(data.table::fread(stable, nrows = 0, data.table = FALSE))
+      hdrs_orig <- colnames(data.table::fread(cand, nrows = 0, data.table = FALSE))
       hdrs      <- make.names(hdrs_orig, unique = TRUE)
       required  <- c("Raw.file", "Sequence", "Proteins", "Intensity")
       missing   <- required[!required %in% hdrs]
@@ -1787,13 +1874,13 @@ server <- function(input, output, session) {
         return()
       }
       raw_col_idx <- which(hdrs == "Raw.file")
-      raw_dt      <- data.table::fread(stable, select = raw_col_idx, data.table = FALSE)
+      raw_dt      <- data.table::fread(cand, select = raw_col_idx, data.table = FALSE)
       raw_files   <- unique(as.character(raw_dt[[1]]))
       # Raw.file -> Experiment mapping (used by Route MQ for quantity column names)
       raw_to_exp <- NULL
       if ("Experiment" %in% hdrs) {
         exp_col_idx <- which(hdrs == "Experiment")
-        exp_dt <- data.table::fread(stable, select = c(raw_col_idx, exp_col_idx),
+        exp_dt <- data.table::fread(cand, select = c(raw_col_idx, exp_col_idx),
                                     data.table = FALSE)
         raw_exp_pairs <- unique(exp_dt)
         raw_to_exp <- setNames(as.character(raw_exp_pairs[[2]]),
@@ -1811,6 +1898,7 @@ server <- function(input, output, session) {
                        "from the same MaxQuant search."))
         return()
       }
+      file.copy(cand, stable, overwrite = TRUE)
       rv$mq_evidence_path         <- stable
       rv$mq_evidence_filename     <- f$name
       rv$mq_raw_files             <- raw_files
@@ -2043,9 +2131,24 @@ server <- function(input, output, session) {
           "For ProDA: Subject ID is added as a fixed covariate in the design formula."
         ),
         uiOutput("wiz_pairing_table")
-      )
+      ),
+      tags$hr(class = "my-3"),
+      covariate_step_ui("wiz", note = paste0("Used by the proDA test. IP experiments analysed with ",
+                                             "SAINTexpress or the background test do not use covariates."))
     )
   }
+
+  # ── Covariates (shared step, global.R) ──
+  lf_cov <- covariate_step_server(input, output, "wiz",
+    samples_fn = function() unlist(rv$lf_cond_groups, use.names = FALSE),
+    cond_fn    = function() rep(names(rv$lf_cond_groups), lengths(rv$lf_cond_groups)))
+  isolate(rv$on_experiment_reset)(function() lf_cov$set(list()))
+
+  # ── Advanced settings (shared panel, global.R): proDA route only ──
+  lf_adv <- advanced_settings_server(input, output, "wiz",
+    route_fn = function() if (identical(rv$lf_de_engine, "proda") && !identical(rv$lf_pipeline, "ip")) "proda" else "ip")
+  observe({ rv$lf_advanced <- lf_adv$get() })
+  isolate(rv$on_experiment_reset)(function() lf_adv$set(list()))
 
   # ── Pairing table: one row per sample, Subject ID selectize ──
   output$wiz_pairing_table <- renderUI({
@@ -2499,8 +2602,9 @@ server <- function(input, output, session) {
           )
         )
       ),
+      advanced_settings_ui("wiz"),
       tagList(
-          tags$p(class = "small text-muted",
+          tags$p(class = "small text-muted mt-3",
             "Click Summarize to process your data. This may take 1\u20133 minutes. ",
             "Once complete, the ", tags$strong("Done"), " button will turn green."),
           actionButton("wiz_summarize_btn",
@@ -2743,8 +2847,13 @@ server <- function(input, output, session) {
         }
       },
       "4" = {
+        .ck <- lf_cov$check()
         if (length(rv$lf_cond_groups) < 2) {
           showNotification("Define at least 2 condition groups.", type = "warning")
+          FALSE
+        } else if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+          showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")),
+                           type = "warning", duration = 10)
           FALSE
         } else TRUE
       },
@@ -2808,6 +2917,8 @@ server <- function(input, output, session) {
         }
       },
       "4" = {
+        # ── Covariates (checked in the validation step above) ──
+        rv$lf_covariates <- if (!is.null(lf_cov$check())) lf_cov$get() else NULL
         # ── Collect pairing assignments ──
         if (isTRUE(input$wiz_enable_pairing)) {
           grps_all <- rv$lf_cond_groups
@@ -3055,12 +3166,8 @@ server <- function(input, output, session) {
       # loosening validation, which would let a genuinely wrong value pass
       # silently. A valid setting, including "keep_all" restored from a legacy
       # bundle, is passed through untouched.
-      mat_res <- build_proda_protein_matrix(
-        rv, rv$lf_cond_groups,
-        shared_peptides = { .sp <- rv$lf_shared_peptides
-                            if (length(.sp) != 1L || is.na(.sp) ||
-                                !nzchar(.sp)) "unique_only" else .sp },
-        logger = logger)
+      # OSMSS 4.0 (A8): read, wizard choices and matrix as logged steps (global.R)
+      mat_res <- lf_build_matrix_logged(rv, rv$lf_cond_groups, logger)
       if (!is.null(mat_res$error)) {
         output$wiz_summarize_status <- renderUI({
           tags$div(class = "alert alert-danger py-2 px-3 small mt-2",
@@ -3081,23 +3188,9 @@ server <- function(input, output, session) {
                                fragpipe_settings  = rv$lf_fp_workflow)
       # Shared-peptide provenance. NULL on the routes that aggregate no
       # peptides, so the methods renderer stays silent there.
-      rv$lf_shared_pep_stats <- if (is.null(mat_res$shared_peptide_handling) ||
-                                    is.na(mat_res$shared_peptide_handling)) NULL else list(
-        shared_peptide_handling     = mat_res$shared_peptide_handling,
-        n_peptides_total            = mat_res$n_peptides_total,
-        n_peptides_shared           = mat_res$n_peptides_shared,
-        n_peptides_removed_shared   = mat_res$n_peptides_removed_shared,
-        shared_detection_method     = mat_res$shared_detection_method,
-        shared_detection_applicable = mat_res$shared_detection_applicable,
-        n_peptides_razor_assigned             = mat_res$n_peptides_razor_assigned,
-        n_peptides_dropped_no_unique_evidence = mat_res$n_peptides_dropped_no_unique_evidence,
-        razor_basis                           = mat_res$razor_basis)
+      rv$lf_shared_pep_stats <- lf_shared_peptide_stats(mat_res)
     }
 
-    lf_wiz_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Summarizing data\u2026",
-                       paste0("Mode: ", mode))
 
     lf_wiz_task$invoke(
       mode               = mode,
@@ -3139,33 +3232,30 @@ server <- function(input, output, session) {
       type = "message", duration = NULL, id = "uniprot_lookup_progress"
     )
 
-    new_a2g <- tryCatch(
-      lookup_gene_names_uniprot(accessions, logger = logger),
+    .lf_ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+    new_cache <- tryCatch(
+      osmss_step(rv, "lf_step_log", "gene names", "lf_lookup_gene_names",
+        args = list(cache = cache),
+        from = list(cache = osmss_ref(c(intersect("finish", .lf_ids), "finish")[1])), logger = logger),
       error = function(e) {
         showNotification(paste0("UniProt lookup failed: ", e$message), type = "error", duration = 10)
         NULL
       }
     )
-
     removeNotification("uniprot_lookup_progress")
+    if (is.null(new_cache) || !is.null(new_cache$error)) {
+      if (!is.null(new_cache$error)) showNotification(paste0("UniProt lookup failed: ", new_cache$error),
+                                                      type = "error", duration = 10)
+      return()
+    }
+    new_a2g <- new_cache$acc_to_gene
 
-    if (is.null(new_a2g)) return()
-
-    # Update acc_to_gene in master cache
-    rv$lf_master_cache$acc_to_gene <- new_a2g
+    # The step also wrote the gene names into the protein-level table
+    rv$lf_master_cache <- new_cache
 
     # Also update in master_cache_meta if stored there
     if (!is.null(rv$lf_master_cache_meta$acc_to_gene))
       rv$lf_master_cache_meta$acc_to_gene <- new_a2g
-
-    # Update ProteinLevelData gene annotations if present (for downstream modules)
-    if (!is.null(cache$processed$ProteinLevelData)) {
-      # Some modules use a "Gene" column if present
-      pld <- rv$lf_master_cache$processed$ProteinLevelData
-      pld$Gene <- new_a2g[pld$Protein]
-      pld$Gene[is.na(pld$Gene)] <- pld$Protein[is.na(pld$Gene)]
-      rv$lf_master_cache$processed$ProteinLevelData <- pld
-    }
 
     n_resolved <- sum(new_a2g != names(new_a2g))
     showNotification(
@@ -3496,34 +3586,33 @@ server <- function(input, output, session) {
   })
 
   # ── LF Wizard summarization async task ──────────────────────────────────────
-  lf_wiz_task <- ExtendedTask$new(function(
+  lf_wiz_task <- osmss_main_task(label = "Summarizing data\u2026", fun = function(
       mode, protein_matrix, design_df, acc_to_gene, aggregation_method,
       genes_from_data, ip_sub, igg_conditions, skip_impute, apply_normalization = TRUE) {
-    promises::future_promise({
-      compute_lf_summarization(
-        mode               = mode,
-        protein_matrix     = protein_matrix,
-        design_df          = design_df,
-        acc_to_gene        = acc_to_gene,
-        aggregation_method = aggregation_method,
-        genes_from_data    = genes_from_data,
-        ip_sub             = ip_sub,
-        igg_conditions     = igg_conditions,
-        skip_impute        = skip_impute,
-        apply_normalization = apply_normalization
-      )
-    }, seed = TRUE)
+    {
+      # OSMSS 4.0 (A8): logged when the matrix step was (it is the input here)
+      .ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+      osmss_step(rv, "lf_step_log", "summarize", "compute_lf_summarization",
+        args = list(
+          mode               = mode,
+          protein_matrix     = protein_matrix,
+          design_df          = design_df,
+          acc_to_gene        = acc_to_gene,
+          aggregation_method = aggregation_method,
+          genes_from_data    = genes_from_data,
+          ip_sub             = ip_sub,
+          igg_conditions     = igg_conditions,
+          skip_impute        = skip_impute,
+          apply_normalization = apply_normalization),
+        from = if ("protein matrix" %in% .ids) list(protein_matrix = osmss_ref("protein matrix", "protein_matrix"),
+                                                    design_df      = osmss_ref("protein matrix", "design_df"),
+                                                    acc_to_gene    = osmss_ref("protein matrix", "acc_to_gene")) else list())
+    }
   })
-  lf_wiz_cancelled <- reactiveVal(FALSE)
 
   # LF Wizard summarization result observer ------------------------------------
   observeEvent(lf_wiz_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(lf_wiz_cancelled())) {
-      lf_wiz_cancelled(FALSE)
-      output$wiz_summarize_status <- renderUI({ NULL })
-      return()
-    }
     res <- lf_wiz_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -3541,15 +3630,15 @@ server <- function(input, output, session) {
     use_proda <- identical(rv$lf_de_engine, "proda") && isTRUE(.PRODA_AVAILABLE)
     use_saint <- identical(rv$lf_de_engine, "saint") && isTRUE(.SAINT_AVAILABLE)
 
-    rv$lf_master_cache <- result
-    # Carried from the synchronous matrix build; the async task does not see it.
-    rv$lf_master_cache$shared_peptide_stats <- rv$lf_shared_pep_stats
-    # Route provenance, matching what the DE-module build attaches (server_de.R).
-    # Only filled when absent, so a value the summarization set itself wins.
-    for (.bm in names(rv$lf_build_meta)) {
-      if (is.null(rv$lf_master_cache[[.bm]]) && !is.null(rv$lf_build_meta[[.bm]]))
-        rv$lf_master_cache[[.bm]] <- rv$lf_build_meta[[.bm]]
-    }
+    # Covariates from the wizard, keyed by the summary's sample columns; advanced
+    # settings (normalization choice applied now, so every page uses it); the
+    # matrix build's shared-peptide stats and route details (only filled when
+    # absent, so a value the summarization set itself wins). OSMSS 4.0 (A8): one
+    # logged step, lf_finish_summary().
+    rv$lf_master_cache <- osmss_step(rv, "lf_step_log", "finish", "lf_finish_summary",
+      args = list(summary = result, covariates = rv$lf_covariates, advanced = isolate(rv$lf_advanced),
+                  shared_peptide_stats = rv$lf_shared_pep_stats, build_meta = rv$lf_build_meta),
+      from = list(summary = osmss_ref("summarize", "result")), logger = logger)
     rv$lf_master_cache_meta <- list(
       pipeline       = rv$lf_pipeline,
       ip_sub         = rv$lf_ip_sub,
@@ -3623,6 +3712,7 @@ server <- function(input, output, session) {
         "fragpipe" = "FragPipe",
         rv$wizard_search_program),
       data_types             = rv$wizard_data_types,
+      pd_confidence          = if (identical(rv$wizard_search_program, "pd")) rv$pd_conf_filter else NULL,
       expect_mnar            = isTRUE(rv$lf_expect_mnar),
       wizard_version         = "2.0"
     )
@@ -3697,23 +3787,6 @@ server <- function(input, output, session) {
     }
   })
 
-  # LF Wizard cancel observer --------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(lf_wiz_task$status(), "running")) {
-      lf_wiz_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
-  # ── Async task cancel relay ──────────────────────────────────────────────────
-  # The global cancel button (in the async overlay) sets rv$async_cancel_requested.
-  # Each module server observes this flag and handles cancellation for its own task.
-  observeEvent(input$async_cancel_btn, {
-    rv$async_cancel_requested <- TRUE
-    hide_async_overlay(session)
-    showNotification("Task cancelled.", type = "warning", duration = 4)
-  })
 
   # Delegate to module servers
   message("[DBG] >> server_residue_prediction")
@@ -3724,6 +3797,8 @@ server <- function(input, output, session) {
   server_de(input, output, session, rv, logger)
   message("[DBG] >> server_pca")
   server_pca(input, output, session, rv, logger)
+  message("[DBG] >> server_qc")
+  server_qc(input, output, session, rv, logger)
   message("[DBG] >> server_heatmap")
   server_heatmap(input, output, session, rv, logger)
   message("[DBG] >> server_protein_coverage")

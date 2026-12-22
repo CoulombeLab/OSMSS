@@ -22,7 +22,8 @@ ui <- page_sidebar(
       tags$p(class = "small text-muted", "Loading modules. This may take a moment.")
     )
   ),
-  # EXTENDED TASK: Async task blocking overlay — shown while ExtendedTask runs in background
+  # Waiting screen for long steps (osmss_main_task): blocks clicks while R works,
+  # shows the step being done and a progress bar. Closed when the step ends.
   tags$div(
     id = "async_task_overlay",
     style = "display:none;",
@@ -32,10 +33,10 @@ ui <- page_sidebar(
       tags$div(class = "spinner-border text-primary mb-3", role = "status",
                tags$span(class = "visually-hidden", "Running...")),
       tags$h4(id = "async_task_label", "Processing..."),
-      tags$p(id = "async_task_detail", class = "text-muted", ""),
-      actionButton("async_cancel_btn", "Cancel",
-                   class = "btn btn-outline-danger mt-3",
-                   icon = icon("xmark"))
+      tags$div(class = "progress mt-2", style = "height: 8px;",
+        tags$div(id = "async_task_bar", class = "progress-bar", role = "progressbar",
+                 style = "width: 3%; transition: width 0.4s;")),
+      tags$p(id = "async_task_detail", class = "text-muted small mt-2 mb-0", "")
     )
   ),
   tags$head(tags$style(HTML("
@@ -142,7 +143,7 @@ ui <- page_sidebar(
     #osmss_loading_overlay .spinner-border {
       width: 3rem; height: 3rem;
     }
-    /* Async ExtendedTask blocking overlay */
+    /* Waiting screen for long steps */
     .async-overlay {
       position: fixed;
       top: 0; left: 0; right: 0; bottom: 0;
@@ -159,6 +160,7 @@ ui <- page_sidebar(
       background: white;
       box-shadow: 0 4px 24px rgba(0,0,0,0.15);
       min-width: 280px;
+      width: 420px; max-width: 90vw;
     }
   "))),
   tags$head(tags$script(HTML("
@@ -276,6 +278,8 @@ title = tags$a(
                     icon("magnifying-glass-chart"), " Explore Data",
                     tags$span(class = "caret-icon", icon("caret-right"))),
         tags$div(id = "submenu_explore_data", class = "nav-submenu",
+          tags$a(class = "nav-menu-item", `data-tab` = "QC",
+                 icon("clipboard-check"), " Quality Control"),
           tags$a(class = "nav-menu-item", `data-tab` = "PCA Analysis",
                  icon("braille"), " PCA Analysis"),
           tags$a(class = "nav-menu-item", `data-tab` = "Differential Expression",
@@ -315,6 +319,8 @@ title = tags$a(
                     icon("magnifying-glass-chart"), " Explore",
                     tags$span(class = "caret-icon", icon("caret-right"))),
         tags$div(id = "submenu_ptm_explore", class = "nav-submenu",
+          tags$a(class = "nav-menu-item", `data-tab` = "QC",
+                 icon("clipboard-check"), " Quality Control"),
           tags$a(class = "nav-menu-item", `data-tab` = "PTM PCA",
                  icon("braille"), " PTM PCA"),
           tags$a(class = "nav-menu-item", `data-tab` = "PTM DE",
@@ -812,6 +818,12 @@ title = tags$a(
               condition = "output.de_nmar_download_ready",
               downloadButton("de_download_nmar", "Download NMAR Analysis",
                              class = "btn-primary btn-sm w-100 mb-2")
+            ),
+            # Label-free proDA with the advanced cutoff: the proteins it left out
+            conditionalPanel(
+              condition = "output.de_proda_removed_ready",
+              downloadButton("de_download_proda_removed", "Download proteins left out by the cutoff",
+                             class = "btn-outline-secondary btn-sm w-100 mb-2")
             )
           )
         ),
@@ -833,6 +845,9 @@ title = tags$a(
               helpText(class = "small text-muted",
                 "Signed \u03c0-score: sign(Log2FC) \u00d7 |Log2FC| \u00d7 \u2212log10(adj. p) ",
                 "(BFDR for SAINT). Use with GSEA Pre-Ranked."),
+              actionButton("de_send_to_gsea", "Run GSEA on these results",
+                           class = "btn-info btn-sm w-100 mb-2",
+                           icon = icon("chart-line")),
               downloadButton("de_download_rnk",
                              "Download .rnk",
                              class = "btn-outline-info btn-sm w-100 mb-3"),
@@ -1288,6 +1303,9 @@ title = tags$a(
               "rows are replaced with the row-median.")
           )
         ),
+
+        checkboxInput("ptm_pca_show_labels", "Show sample names on the plot", value = FALSE),
+        uiOutput("ptm_pca_color_by_ui"),
 
         # ── Run ──
         shinyjs::disabled(
@@ -1830,6 +1848,21 @@ title = tags$a(
         verbatimTextOutput("ks_status_text")
       ),
 
+      # QUALITY CONTROL
+      conditionalPanel(
+        condition = "input.suite_nav == 'QC'",
+        h4(icon("clipboard-check"), " Quality Control"),
+        helpText(class = "small",
+          "Checks of the data currently loaded (proteins or PTM sites), before any test. ",
+          "Nothing here changes the data or the results."),
+        uiOutput("qc_source_ui"),
+        uiOutput("qc_status"),
+        radioButtons("qc_ref_view", "Each sample against the typical sample:",
+                     choices = c("After normalization" = "after",
+                                 "Before normalization" = "before"),
+                     selected = "after")
+      ),
+
       # PCA ANALYSIS
       conditionalPanel(
         condition = "input.suite_nav == 'PCA Analysis'",
@@ -1854,6 +1887,9 @@ title = tags$a(
           )
         ),
 
+
+        checkboxInput("pca_show_labels", "Show sample names on the plot", value = FALSE),
+        uiOutput("pca_color_by_ui"),
 
         # Run Button
         actionButton("pca_run_btn", "Run PCA",
@@ -1934,6 +1970,14 @@ title = tags$a(
             tags$hr(),
             tags$label(class = "form-label fw-bold small",
               icon("arrows-up-down"), " Column Order"),
+            radioButtons("hm_col_order_mode", NULL,
+              choices = c("Grouped by condition" = "group",
+                          "Clustered by similarity" = "cluster"),
+              selected = "group", inline = TRUE),
+            helpText(class = "small text-muted mt-n1",
+              "A coloured strip above the heatmap shows each sample's condition. ",
+              "Grouped: conditions side by side, with a line between them. ",
+              "Clustered: samples ordered by how alike they are."),
             uiOutput("hm_col_order_label"),
             actionButton("hm_reorder_cols", "Reorder Columns...",
                          class = "btn-outline-secondary btn-sm w-100 mb-2",
@@ -2210,7 +2254,8 @@ title = tags$a(
                         accept = c(".rnk", ".txt", ".tsv"), width = "100%"),
               helpText(class = "small text-muted",
                 "Tab-delimited: Gene \t Score. ",
-                "Export from DE module (Step 8) or supply your own."),
+                "Or use \u201cRun GSEA on these results\u201d in Differential ",
+                "Expression (step 5, GSEA Export), or supply your own."),
               uiOutput("gsea_rnk_status")
             ),
 
@@ -2450,13 +2495,56 @@ title = tags$a(
           card_header("Welcome to OSMSS"),
           card_body(
             h3("One Stop MS Shop (OSMSS)"),
-            p(paste0("Version ", OSMSS_VERSION, " (July 8th, 2026)"), br(), br(), "A bioinformatics suite for analysis of protein-level MS data and phosphoproteomics.",
+            p(paste0("Version ", OSMSS_VERSION, " (", OSMSS_RELEASE_DATE, ")"), br(), br(), "A bioinformatics suite for analysis of protein-level MS data and phosphoproteomics.",
               br(), "Select a module from the navigation to begin."),
+            # What is new in this major release (open by default). Keep in step with V4_updates.md (the full,
+            # user-facing list) and with the pages that have a Script tab (A8).
+            tags$div(class = "border border-success rounded p-3 mb-3", style = "background:#f3fbf7;",
+              tags$div(class = "fw-bold mb-2", icon("star"),
+                       paste0(" New in OSMSS ", OSMSS_VERSION, ": improvements from the peer review of the OSMSS manuscript")),
+              tags$p(class = "small mb-2", icon("circle-info", class = "text-success"),
+                tags$b(" Recommended: "), "upload your data again and save new experiments and exports with this version. ",
+                "Saved experiments from 3.x still open, with a reminder of the version that made them."),
+              # Items as HTML so no space appears between the bold name and the colon.
+              tags$ul(class = "mb-2 ps-3 small",
+                tags$li(HTML(paste0("<b>Quality Control page</b> (Explore Data &gt; Quality Control, also for phospho ",
+                  "data): distributions before and after normalization, each sample against the typical sample, missing ",
+                  "values, sample correlation and variability per condition, with a note when one condition is clearly ",
+                  "noisier; &ldquo;Look at the data&rdquo; in the upload wizards."))),
+                tags$li(HTML(paste0("<b>Script</b>: every analysis of your data (differential expression, quality ",
+                  "control, PCA, heatmaps, trends, GSEA, phospho, N=1, Kinase-Site Analysis, cross-experiment, protein ",
+                  "coverage, SAINTexpress input) has a Script tab with the R code that reruns it from your files to the ",
+                  "result, with your choices, to check, share or rerun outside OSMSS."))),
+                tags$li(HTML(paste0("<b>Covariates</b>: add known sample properties (sex, age, disease stage) to ",
+                  "the statistical model in the upload wizard&rsquo;s Pairing &amp; Covariates step."))),
+                tags$li(HTML(paste0("<b>Advanced settings</b> (optional, in the upload wizards): other normalization, ",
+                  "imputation, missing-value cutoff or sample weights, each written into the methods text."))),
+                tags$li(HTML(paste0("<b>Also new</b>: Spectronaut&rsquo;s settings file is read (normalization and ",
+                  "q-value cutoffs), GSEA runs straight from a DE result, PCA labels on demand and colouring by batch ",
+                  "or covariate, heatmaps grouped by condition, more export versions recognised, and long steps with ",
+                  "a progress bar that always end with a result or a clear message.")))),
+              tags$div(class = "small mb-1", icon("sliders", class = "text-success"),
+                tags$b(" Refined defaults: "),
+                "one standard limma model across all conditions for DIA, TMT and phospho data; no imputation unless you ",
+                "choose it; only High-confidence proteins from Proteome Discoverer; presence/absence results marked for ",
+                "hypothesis generation. A 3.x error that left batch out of DIA models was corrected. Results can differ ",
+                "slightly from 3.x for the same data."),
+              tags$div(class = "small mb-1", icon("check", class = "text-success"),
+                tags$b(" Unchanged: "),
+                "label-free DDA (proDA), pulldown, N=1 and kinase analyses, normalization defaults and the upload routes. ",
+                "In the benchmarks, OSMSS 4.0 performs comparably to the reference workflows, as 3.1 did."),
+              tags$div(class = "small", icon("book-open", class = "text-success"),
+                " The full version information is in the file V4_updates.md in the OSMSS GitHub repository.")),
             # News & updates: collapsed by default, newest first
             tags$details(class = "alert alert-info py-2 px-3 mb-3",
               tags$summary(style = "cursor: pointer;",
                 icon("bullhorn"), tags$strong(" NEWS & UPDATES")),
               tags$ul(class = "mb-0 mt-2 ps-3",
+                tags$li(tags$strong(OSMSS_RELEASE_DATE),
+                  paste0(" OSMSS ", OSMSS_VERSION, ": quality control, a Script tab for every analysis, covariates ",
+                         "and advanced settings, improved after the peer review of the OSMSS manuscript. See ",
+                         "\u201cNew in OSMSS ", OSMSS_VERSION, "\u201d above; the full version information is in ",
+                         "V4_updates.md in the OSMSS GitHub repository.")),
                 tags$li(tags$strong("10/16/26"),
                   " TMT channel assignment can now exclude channels from the analysis ",
                   "(e.g. leaving an IgG control out of a multi-condition comparison, ",
@@ -2630,6 +2718,9 @@ title = tags$a(
           nav_panel("Methods",
             methodsTextUI("de_methods")
           ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("de_script")
+          ),
           # NMAR tab -- DIA only; content managed server-side via de_nmar_content_ui
           nav_panel(
             title = tagList(icon("microscope"), " NMAR Analysis"),
@@ -2666,6 +2757,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("rfc_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("rfc_script")
               )
             ),
             br(),
@@ -2705,6 +2800,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("trd_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("trd_script")
               )
             ),
             br(),
@@ -2735,10 +2834,51 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("tcl_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("tcl_script")
               )
             ),
             br(),
             verbatimTextOutput("tcl_status")
+          )
+        )
+      ),
+
+      tabPanel("QC",
+        navset_card_underline(
+          title = "Quality Control",
+          nav_panel("Intensities",
+            tags$h6(class = "mt-2 mb-1", "Intensity distribution per sample"),
+            tags$p(class = "small text-muted mb-1", "Each box is one sample (middle line = median, box = middle half of the proteins or sites). After normalization the boxes should line up; a sample far off its group points to a loading or run problem. Grey boxes: before OSMSS normalized the data."),
+            uiOutput("qc_dist_note"),
+            plotlyOutput("qc_dist_plot", height = "460px"),
+            tags$h6(class = "mt-4 mb-1", "Each sample against the typical sample"),
+            tags$p(class = "small text-muted mb-1", "One line per sample: how far its proteins (or sites) sit from the typical sample (the median of all samples), from low to high intensity. Flat lines near 0 mean the samples agree. A line shifted up or down is a loading difference, which normalization removes; a line that bends is a difference that depends on intensity, which median normalization does not remove. Switch between before and after normalization in the side panel."),
+            plotlyOutput("qc_ref_plot", height = "440px")
+          ),
+          nav_panel("Missing Values",
+            tags$h6(class = "mt-2 mb-1", "Missing values per sample"),
+            tags$p(class = "small text-muted mb-1", "Proteins (or sites) with no value in each sample, among those in the analysis. Samples of one condition should look alike; a sample with many more gaps than its group had fewer identifications and is worth checking."),
+            plotlyOutput("qc_missing_plot", height = "420px"),
+            tags$h6(class = "mt-4 mb-1", "Missing values by protein intensity"),
+            tags$p(class = "small text-muted mb-1", "Share of missing values from low- to high-intensity proteins (or sites). When gaps pile up at low intensity, most values are missing because they fell below detection (not at random). What happens to a protein or site missing from one condition depends on the route: the DIA and PTM tests send it to the presence/absence (NMAR) test, proDA (label-free DDA) keeps it in its model, and TMT lists it in a separate table."),
+            plotlyOutput("qc_missing_int_plot", height = "380px")
+          ),
+          nav_panel("Sample Correlation",
+            tags$h6(class = "mt-2 mb-1", "Sample-to-sample correlation"),
+            tags$p(class = "small text-muted mb-1", "Pearson correlation of log2 intensities between every pair of samples (normalized data, proteins or sites quantified in both). Replicates of one condition should correlate most closely with each other; a sample that correlates poorly with its own group may be an outlier, a failed run or a mislabelled sample."),
+            plotlyOutput("qc_cor_plot", height = "560px")
+          ),
+          nav_panel("Variability",
+            tags$h6(class = "mt-2 mb-1", "Variability within each condition"),
+            tags$p(class = "small text-muted mb-1", "Spread of each protein (or site) across the replicates of a condition (standard deviation of log2 values; 0.1 is about a 7% coefficient of variation). Lower is more reproducible. For DIA, TMT and phospho data, the weight above each box is what limma arrayWeights would give that condition: a noisier condition gets a lower weight. OSMSS's limma test weights every sample equally by default; these weights are used only when you choose \u201cSample weights in the test\u201d in the upload wizard's Advanced settings."),
+            uiOutput("qc_var_note"),
+            plotlyOutput("qc_var_plot", height = "440px")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("qc_script")
           )
         )
       ),
@@ -2762,6 +2902,9 @@ title = tags$a(
           ),
           nav_panel("Methods",
             methodsTextUI("pca_methods")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("pca_script")
           )
         )
       ),
@@ -2780,6 +2923,9 @@ title = tags$a(
           ),
           nav_panel("Methods",
             methodsTextUI("hm_methods")
+          ),
+          nav_panel(tagList(icon("code"), " Script"),
+            scriptUI("hm_script")
           )
         )
       ),
@@ -2792,6 +2938,11 @@ title = tags$a(
             br(),
             verbatimTextOutput("cov_status")
           )
+        ),
+        # The R code of the coverage map's data (OSMSS 4.0, A8)
+        card(
+          card_header(class = "d-flex align-items-center gap-2", icon("code"), " Script"),
+          card_body(scriptUI("cov_script"))
         )
       ),
 
@@ -2870,6 +3021,12 @@ title = tags$a(
               ),
               DT::DTOutput("ce_overlap_table")
             )
+          ),
+
+          # The R code of the comparison (OSMSS 4.0, A8)
+          card(
+            card_header(class = "d-flex align-items-center gap-2", icon("code"), " Script"),
+            card_body(scriptUI("ce_script"))
           )
         )
       ),
@@ -2936,6 +3093,11 @@ title = tags$a(
                 title = tags$span(icon("chart-bar"), " CV Analysis"),
                 value = "cv",
                 plotlyOutput("ptm_pca_cv_plot", height = "450px")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                value = "script",
+                scriptUI("ptm_pca_script")
               )
             )
           )
@@ -2982,13 +3144,21 @@ title = tags$a(
                   "nor across this table and the DE table. Where the replicate count ",
                   "makes the smallest attainable Fisher p-value exceed 0.05, those ",
                   "p-values are reported as NA and that part of the table is a ranked ",
-                  "descriptive list."),
+                  "descriptive list. ",
+                  tags$b("Use the Fisher part to find candidates, not to confirm them:"),
+                  " these sites were picked because of their missing values and the test asks ",
+                  "about those same values, so its p-values are for hypothesis generation."),
                 DT::DTOutput("ptm_nmar_table")
               ),
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 value = "methods",
                 methodsTextUI("ptm_de_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                value = "script",
+                scriptUI("ptm_de_script")
               )
             ),
             br(),
@@ -3035,6 +3205,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("ptm_trnd_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("ptm_trnd_script")
               )
             ),
             br(),
@@ -3060,6 +3234,10 @@ title = tags$a(
               nav_panel(
                 title = tags$span(icon("file-lines"), " Methods"),
                 methodsTextUI("ptm_sg_methods")
+              ),
+              nav_panel(
+                title = tags$span(icon("code"), " Script"),
+                scriptUI("ptm_sg_script")
               )
             ),
             br(),
@@ -3216,7 +3394,8 @@ title = tags$a(
                     tags$p("Run the analysis to see the kinase ranking.")
                   )
                 )
-              )
+              ),
+              nav_panel(tagList(icon("code"), " Script"), scriptUI("ks_script"))
             )
           )
         )
@@ -3421,7 +3600,11 @@ title = tags$a(
                   DT::DTOutput("cptm_overlap_collprot")
                 )
               )
-            )
+            ),
+
+            # ── Script: the R code of the comparison (OSMSS 4.0, A8) ──────────
+            nav_panel(tagList(icon("code"), " Script"), value = "cptm_tab_script",
+                      scriptUI("cptm_script"))
 
           ) # end navset_card_underline
         )   # end conditionalPanel
@@ -3513,6 +3696,12 @@ title = tags$a(
                 )
               )
             )
+          ),
+
+          # Tab 4: Script (OSMSS 4.0, A8)
+          nav_panel(
+            title = tagList(icon("code"), " Script"),
+            card_body(class = "p-2", scriptUI("gsea_script"))
           )
         )
       ),

@@ -330,158 +330,36 @@ server_rank_fc <- function(input, output, session, rv, logger) {
     rfc$show_top_labels <- FALSE
     updateTextInput(session, "rfc_gene_search", value = "")
 
-    withProgress(message = "Building Rank FC analysis...", value = 0, {
-
-      # ── Parse protein data from PD nested CSV ──
-      header_line   <- rv$ss_pd_raw_lines[1]
-      protein_lines <- rv$ss_pd_raw_lines[rv$ss_pd_protein_line_idx]
-      text_block    <- paste(c(header_line, protein_lines), collapse = "\n")
-
-      incProgress(0.3, detail = "Parsing protein data...")
-      protein_df <- tryCatch({
-        read.csv(text = text_block, header = TRUE, stringsAsFactors = FALSE,
-                 check.names = FALSE, na.strings = c("", "NA"))
-      }, error = function(e) {
-        showNotification(paste("CSV parse error:", e$message), type = "error")
-        logger(paste0("RankFC: CSV parse error - ", e$message))
-        return(NULL)
-      })
-      if (is.null(protein_df)) return()
-
-      incProgress(0.5, detail = "Computing fold changes...")
-
-      # ── Extract gene names ──
-      accessions <- protein_df[["Accession"]]
-      if (!isTRUE(rv$ss_pd_has_gn) && !is.null(rv$ss_pd_gene_col) &&
-          rv$ss_pd_gene_col %in% colnames(protein_df)) {
-        gene_names <- as.character(protein_df[[rv$ss_pd_gene_col]])
-        gene_names[is.na(gene_names)] <- ""
-      } else {
-        descriptions <- protein_df[["Description"]]
-        gene_names   <- stringr::str_extract(descriptions, "GN=([^ ]+)")
-        gene_names   <- stringr::str_replace(gene_names, "^GN=", "")
-        gene_names[is.na(gene_names)] <- ""
-      }
-
-      # ── Extract abundances ──
-      abund_a <- suppressWarnings(as.numeric(as.character(protein_df[[col_a]])))
-      abund_b <- suppressWarnings(as.numeric(as.character(protein_df[[col_b]])))
-
-      # Treat zero and negative as missing
-      abund_a[!is.na(abund_a) & abund_a <= 0] <- NA
-      abund_b[!is.na(abund_b) & abund_b <= 0] <- NA
-
-      # ── Log2 transform ──
-      log2_a <- log2(abund_a)
-      log2_b <- log2(abund_b)
-
-      # ── Perseus-style imputation (optional) ──
+    withProgress(message = "Building Rank FC analysis...", value = 0.3, {
       do_impute <- isTRUE(input$rfc_impute_toggle)
-      was_imputed <- rep(FALSE, length(log2_a))
-
-      if (do_impute) {
-        set.seed(42)
-        imp_downshift <- if (!is.null(input$rfc_impute_downshift)) {
-          input$rfc_impute_downshift
-        } else {
-          1.8
-        }
-        imp_width <- if (!is.null(input$rfc_impute_width)) {
-          input$rfc_impute_width
-        } else {
-          0.3
-        }
-
-        na_a <- is.na(log2_a)
-        obs_a <- log2_a[!na_a]
-        if (sum(na_a) > 0) {
-          if (length(obs_a) >= 3) {
-            mu_a <- mean(obs_a)
-            sd_a <- sd(obs_a)
-            if (is.na(sd_a) || sd_a < 0.1) sd_a <- 0.5
-            log2_a[na_a] <- rnorm(
-              sum(na_a),
-              mean = mu_a - imp_downshift * sd_a,
-              sd   = imp_width * sd_a
-            )
-            was_imputed[na_a] <- TRUE
-          } else {
-            logger("RankFC: Skipping imputation for column A (fewer than 3 observed values)")
-          }
-        }
-
-        na_b <- is.na(log2_b)
-        obs_b <- log2_b[!na_b]
-        if (sum(na_b) > 0) {
-          if (length(obs_b) >= 3) {
-            mu_b <- mean(obs_b)
-            sd_b <- sd(obs_b)
-            if (is.na(sd_b) || sd_b < 0.1) sd_b <- 0.5
-            log2_b[na_b] <- rnorm(
-              sum(na_b),
-              mean = mu_b - imp_downshift * sd_b,
-              sd   = imp_width * sd_b
-            )
-            was_imputed[na_b] <- TRUE
-          } else {
-            logger("RankFC: Skipping imputation for column B (fewer than 3 observed values)")
-          }
-        }
-
-        logger(paste0(
-          "RankFC: Imputed ", sum(was_imputed), " proteins (",
-          sum(na_a), " in A, ", sum(na_b), " in B) — downshift=",
-          imp_downshift, " width=", imp_width
-        ))
+      imp_downshift <- input$rfc_impute_downshift %||% 1.8
+      imp_width     <- input$rfc_impute_width %||% 0.3
+      # OSMSS 4.0 (A8): one logged step (rank_fc_compute, global.R), from the
+      # file read at upload; without that record, from the session's copy
+      inp <- rv$ss_read %||% list(pd_raw_lines = rv$ss_pd_raw_lines, pd_protein_line_idx = rv$ss_pd_protein_line_idx)
+      args <- list(input = inp, col_a = col_a, col_b = col_b, has_gn = isTRUE(rv$ss_pd_has_gn),
+                   gene_col = rv$ss_pd_gene_col, impute = do_impute,
+                   downshift = if (do_impute) imp_downshift else 1.8, width = if (do_impute) imp_width else 0.3)
+      r <- if (!is.null(rv$ss_read))
+        osmss_step(rv, "ss_step_log", "rank fold change", "rank_fc_compute", args = args,
+                   from = list(input = osmss_ref("read")), logger = logger)
+      else do.call(rank_fc_compute, c(args, list(logger = logger)))
+      if (!is.null(r$error)) {
+        showNotification(r$error, type = "error"); logger(paste0("RankFC: ", r$error))
+        return()   # the previous result and its Script stay
       }
-
-      # ── Fold change (B / A) ──
-      log2_fc <- log2_b - log2_a          # log2(B/A)
-      avg_intensity <- (log2_a + log2_b) / 2   # M-A average
-
-      # ── Z-score (row-wise across conditions) ──
-      # For two conditions: Z = (value - row_mean) / row_sd
-      row_mean <- (log2_a + log2_b) / 2
-      row_sd   <- abs(log2_a - log2_b) / sqrt(2)  # sd of two values
-      row_sd[row_sd == 0] <- NA  # avoid div by zero
-      zscore_a <- (log2_a - row_mean) / row_sd
-      zscore_b <- (log2_b - row_mean) / row_sd
-
-      # ── Build plot data.frame ──
-      plot_df <- data.frame(
-        Accession     = accessions,
-        GeneName      = gene_names,
-        Abundance_A   = abund_a,
-        Abundance_B   = abund_b,
-        Log2_A        = log2_a,
-        Log2_B        = log2_b,
-        Log2FC        = log2_fc,
-        AvgIntensity  = avg_intensity,
-        ZScore_A      = zscore_a,
-        ZScore_B      = zscore_b,
-        AbsLog2FC     = abs(log2_fc),
-        IsImputed     = was_imputed,
-        stringsAsFactors = FALSE
-      )
-
-      # Remove rows with NA/Inf in essential columns
-      valid <- !is.na(plot_df$Log2_A) & is.finite(plot_df$Log2_A) &
-               !is.na(plot_df$Log2_B) & is.finite(plot_df$Log2_B) &
-               !is.na(plot_df$Log2FC)  & is.finite(plot_df$Log2FC)
-      plot_df <- plot_df[valid, ]
-
-      # ── Rank by absolute FC ──
-      plot_df$FC_Rank <- rank(-plot_df$AbsLog2FC, ties.method = "min")
-
+      rfc$script <- if (!is.null(rv$ss_read) && !is.null(rv$ss_step_log)) "rank fold change" else NULL
+      plot_df <- r$plot_df
       rfc$plot_data  <- plot_df
-      rfc$protein_df <- protein_df
+      rfc$protein_df <- r$protein_df
       rfc$imputed_flags <- plot_df$IsImputed
 
       # --- Provenance write ---
       rv$provenance$rank_fc <- list(
-        n_proteins_input   = as.numeric(nrow(protein_df)),
+        pd_confidence      = rv$ss_pd_conf_filter,
+        n_proteins_input   = as.numeric(r$n_proteins_input),
         n_proteins_plotted = as.numeric(nrow(plot_df)),
-        n_imputed          = as.numeric(sum(was_imputed, na.rm = TRUE)),
+        n_imputed          = as.numeric(r$n_imputed),
         condition_a        = col_a,
         condition_b        = col_b,
         fc_method          = "log2(B/A)",
@@ -492,7 +370,7 @@ server_rank_fc <- function(input, output, session, rv, logger) {
         software_used      = "plotly"
       )
 
-      incProgress(1, detail = "Done!")
+      incProgress(0.7, detail = "Done!")
       if (do_impute) {
         logger(paste0("RankFC: Plot data ready - ", nrow(plot_df),
                       " proteins (", sum(plot_df$IsImputed, na.rm = TRUE), " imputed)"))
@@ -502,6 +380,11 @@ server_rank_fc <- function(input, output, session, rv, logger) {
       }
     })
   })
+
+  scriptServer("rfc_script",
+    log_fn    = reactive(rv$ss_step_log),
+    target_fn = reactive(rfc$script),
+    note_fn   = reactive(if (!is.null(rfc$plot_data) && is.null(rfc$script)) OSMSS_SCRIPT_NO_RECORD_UPLOAD else NULL))
 
   # ===========================================================================
   # Highlight & Label controls

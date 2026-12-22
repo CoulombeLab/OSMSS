@@ -51,6 +51,12 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     data_format     = NULL,
     fc_scatter_data = NULL       # stores computed FC x FC data.frame + meta
   )
+  # OSMSS 4.0 (A8): Script tab - R code of what ran, from the step log
+  scriptServer("ptm_de_script",
+    log_fn    = reactive(rv$dia_ptm_step_log),
+    target_fn = reactive(ptm_rv$script_target),
+    note_fn   = reactive(ptm_rv$script_note))
+
   methodsTextServer("ptm_de_methods", provenance = rv$provenance,
                     section = reactive({
                       if (isTRUE(ptm_rv$design_option %in% c("dia_ptm", "tmt_ptm")))
@@ -230,18 +236,22 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       if (.batch_for_model)
         logger(paste0("PTM DE [TMT PTM]: plex batch covariate included (",
                       length(.batch_grps), " plexes)."))
+      # OSMSS 4.0 (A8): logged as "de: <test> vs <reference>", from the summary
+      .ids  <- vapply(isolate(rv$dia_ptm_step_log)$steps %||% list(), `[[`, "", "id")
+      .from <- c(intersect(c("covariates", "advanced"), .ids), "advanced")[1]
+      .de_id <- paste0("de: ", comparison)
       res <- tryCatch(
-        dia_ptm_limma_de(
-          cache           = cache,
-          cond_test       = group_a,
-          cond_ref        = group_b,
-          de_min_valid_per_cond = as.integer(
-            cache$min_valid_per_cond %||% formals(dia_ptm_limma_de)$de_min_valid_per_cond),
-          batch_groups    = .batch_grps,
-          batch_for_model = .batch_for_model,
-          subject_pairing = rv$dia_ptm_subject_pairing,
-          logger          = logger
-        ),
+        osmss_step(rv, "dia_ptm_step_log", .de_id, "dia_ptm_limma_de",
+          args = list(
+            cache           = cache,
+            cond_test       = group_a,
+            cond_ref        = group_b,
+            de_min_valid_per_cond = as.integer(
+              cache$min_valid_per_cond %||% formals(dia_ptm_limma_de)$de_min_valid_per_cond),
+            batch_groups    = .batch_grps,
+            batch_for_model = .batch_for_model,
+            subject_pairing = rv$dia_ptm_subject_pairing),
+          from = list(cache = osmss_ref(.from)), logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.8)
@@ -280,7 +290,12 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     # DE tab has not run has no numbers in Single, and Single could not fit it
     # itself while the helpers were locals of this observer. The bodies moved
     # unchanged; gene_map / acc_gene / adj_map are read from the cache there.
-    .views <- ptm_de_annotate_views(res, cache)
+    # OSMSS 4.0 (A8): the tables shown, logged as "tables: <comparison>"
+    .views <- osmss_step(rv, "dia_ptm_step_log", paste0("tables: ", comparison), "ptm_de_annotate_views",
+      args = list(res = res, cache = cache),
+      from = list(res = osmss_ref(.de_id), cache = osmss_ref(.from)))
+    ptm_rv$script_target <- paste0("tables: ", comparison)
+    ptm_rv$script_note   <- NULL
     ptm_rv$de_result_adjusted   <- .views$adjusted
     ptm_rv$de_result_unadjusted <- .views$unadjusted
     ptm_rv$de_result_protein    <- .views$protein
@@ -364,6 +379,17 @@ server_ptm_de <- function(input, output, session, rv, logger) {
                             "spectronaut_pivot" = "DIA (Spectronaut Pivot)",
                             "DIA (Spectronaut)"),
       comparison        = as.character(comparison),
+      covariates_used    = res$covariates_used,
+      covariates_dropped = res$covariates_dropped,
+      advanced           = cache$advanced,
+      n_minprob_unadjusted = res$n_minprob_values_unadjusted,
+      n_minprob_protein    = res$n_minprob_values_protein,
+      # Model scope (OSMSS 4.0: one model over all conditions) and weights
+      n_fit_conditions        = res$n_fit_conditions,
+      n_fit_samples           = res$n_fit_samples,
+      array_weights_requested = isTRUE(res$array_weights_requested),
+      array_weights           = res$array_weights,
+      pairing_fallback        = res$pairing_fallback,
       # Counts of the primary table: adjusted, or absolute PTM in PTM-only mode
       n_ptm_sites             = as.numeric(res[[paste0("n_tested_", .primary)]] %||% 0),
       n_ptm_sites_estimable   = as.numeric(res[[paste0("n_estimable_", .primary)]] %||% NA_real_),
@@ -381,7 +407,14 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_knn_rows_skipped_protein    = as.numeric(res$n_knn_rows_skipped_protein %||% NA_real_),
       n_knn_values_unadjusted       = as.numeric(res$n_knn_values_unadjusted %||% NA_real_),
       n_knn_values_protein          = as.numeric(res$n_knn_values_protein %||% NA_real_),
-      imputation_eligibility_note   = if (is_tmt_ptm_de)
+      knn_imputation                = isTRUE(res$knn_imputation),
+      imputation_eligibility_note   = if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de &&
+                                          identical(rv$dia_ptm_software, "maxquant") &&
+                                          identical(cache$acquisition_mode, "dda"))
+        "No k-NN imputation is performed at this step (OSMSS 4.0 default). MaxQuant DDA data were already imputed (left-censored, as in Perseus) when the files were summarized, so the models are fitted on those values."
+      else if (!isTRUE(res$knn_imputation) && !is_tmt_ptm_de)
+        "No imputation is performed (OSMSS 4.0 default): all three models are fitted by lmFit on the observed values only."
+      else if (is_tmt_ptm_de)
         "No imputation is performed on any matrix on this route: dia_ptm_limma_de() disables k-NN for pd_tmt caches. All three models are fitted by lmFit on the observed values only."
       else paste0(
         "kNN (k = 10, rowmax = 1, colmax = 0.8, maxp = Inf, seed 42) is applied only to rows with at most knn_max_missing_per_cond missing values in every condition in scope. The cap is a count of missing values, not a fraction. Rows above that cap keep their NAs and are fitted by lmFit on the observations that exist.",
@@ -391,7 +424,7 @@ server_ptm_de <- function(input, output, session, rv, logger) {
       n_nmar                        = as.numeric(res$n_nmar %||% 0),
       nmar_has_power                = res$nmar_has_power,
       nmar_min_achievable_p         = as.numeric(res$nmar_min_achievable_p %||% NA_real_),
-      nmar_note                     = "Sites failing the valid-value filter are not testable by limma and were instead assessed for a non-random detection pattern by Fisher's exact test on detected/not-detected counts, BH-corrected within this excluded set only. This correction is independent of the correction applied to the limma-tested set, so no joint false discovery rate is claimed across the two. Where the replicate count makes the smallest attainable two-sided Fisher p-value exceed 0.05, p-values are reported as NA and the set is presented as a ranked descriptive list of detection frequencies.",
+      nmar_note                     = "Sites failing the valid-value filter are not testable by limma and were instead assessed for a non-random detection pattern by Fisher's exact test on detected/not-detected counts, BH-corrected within this excluded set only. This correction is independent of the correction applied to the limma-tested set, so no joint false discovery rate is claimed across the two. Where the replicate count makes the smallest attainable two-sided Fisher p-value exceed 0.05, p-values are reported as NA and the set is presented as a ranked descriptive list of detection frequencies. Because these sites were selected by their missing values, the Fisher p-values are reported for hypothesis generation, not as confirmatory tests.",
       imputation_scope              = as.character(res$knn_scope %||% "unknown"),
       imputation_scope_note         = "cache = imputation computed once over every sample in the cache, so a site's filled values and p-value do not depend on which contrast is running; eligibility is evaluated in every condition of the cache. contrast = legacy fallback, imputed within the two contrasted groups only. The DE missingness filter stays contrast-scoped either way.",
       n_knn_rows_skipped_cache_ptm     = as.numeric(res$imputed_cache$impute_stats$n_rows_skipped_ptm %||% NA_real_),
@@ -418,8 +451,12 @@ server_ptm_de <- function(input, output, session, rv, logger) {
         "One limma fit: Absolute PTM. No global proteome was supplied (PTM-only mode), so there is no stoichiometry-adjusted or protein table, and a site's fold change includes any change in its parent protein's abundance."
       else if (is_tmt_ptm_de)
         "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. No matrix is imputed on this route. Adjusted still does not equal Absolute minus Protein numerically, because the adjusted matrix is column-median-centred again after the subtraction and because each fit applies its own per-comparison missingness filter."
-      else
-        "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. They are not arithmetically related either: the Absolute PTM and Protein matrices are kNN-imputed before fitting while the adjusted matrix is fitted on observed values only, so Adjusted does not equal Absolute minus Protein numerically.",
+      else paste0(
+        "Three limma fits on the same samples: Adjusted (per-sample PTM log2 minus protein log2), Absolute PTM, and Protein. All three are built from the same measurements and are not independent evidence. They are not arithmetically related either: ",
+        if (isTRUE(res$knn_imputation))
+          "the Absolute PTM and Protein matrices are kNN-imputed before fitting while the adjusted matrix is fitted on observed values only, and "
+        else "",
+        "the adjusted matrix is column-median-centred again after the subtraction and each fit applies its own per-comparison missingness filter, so Adjusted does not equal Absolute minus Protein numerically."),
       fold_change_sources     = if (.ptm_only_de)
         "DE table log2FC comes from the absolute PTM limma fit."
       else
@@ -1558,6 +1595,7 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     content = function(file) {
       req(ptm_rv$de_result)
       save_data <- list(
+        osmss_version = OSMSS_VERSION,
         de_result = ptm_rv$de_result,
         de_result_adjusted   = ptm_rv$de_result_adjusted,
         de_result_unadjusted = ptm_rv$de_result_unadjusted,
@@ -1691,6 +1729,14 @@ server_ptm_de <- function(input, output, session, rv, logger) {
     req(input$ptm_load_rds)
     tryCatch({
       loaded <- readRDS(input$ptm_load_rds$datapath)
+      .ver_note <- saved_version_notice(loaded$osmss_version)
+      if (!is.null(.ver_note)) showNotification(sub("saved experiment", "saved analysis file", .ver_note, fixed = TRUE),
+                                                type = "warning", duration = NULL)
+      # A loaded analysis file holds tables only, not the steps that made them
+      ptm_rv$script_target <- NULL
+      ptm_rv$script_note   <- paste0("This analysis was loaded from a saved analysis file (.rds), which ",
+        "holds the result tables but not the steps that made them, so OSMSS cannot write its script. ",
+        "Run the comparison again in OSMSS to get the script.")
 
       # Restore all 3 models if available (backward-compatible with old RDS files,
       # whose single de_result was the adjusted table; a PTM-only save has an

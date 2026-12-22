@@ -17,45 +17,8 @@
 
 server_ptm_cross_exp <- function(input, output, session, rv, logger) {
 
-  CPTM_FC_UP    <-  1
-  CPTM_FC_DOWN  <- -1
-  CPTM_P_THRESH <- 0.05
-
-  # Ordered layer definitions — drives all downstream helpers
-  .LAYERS <- list(
-    adj = list(
-      label    = "Adjusted PTM",
-      id_col   = "PTM_Label",
-      fc_col   = "Adjusted_log2FC",
-      p_col    = "Adjusted_adj.pvalue",
-      dedup    = FALSE,
-      id_type  = "PTM site"
-    ),
-    abs = list(
-      label    = "Absolute PTM",
-      id_col   = "PTM_Label",
-      fc_col   = "Absolute_log2FC",
-      p_col    = "Absolute_adj.pvalue",
-      dedup    = FALSE,
-      id_type  = "PTM site"
-    ),
-    prot = list(
-      label    = "Protein Only",
-      id_col   = "Gene",
-      fc_col   = "ProteinOnly_log2FC",
-      p_col    = "ProteinOnly_adj.pvalue",
-      dedup    = TRUE,
-      id_type  = "protein"
-    ),
-    collprot = list(
-      label    = "Adjusted \u2014 Collapsed by Protein",
-      id_col   = "Gene",
-      fc_col   = "Adjusted_log2FC",
-      p_col    = "Adjusted_adj.pvalue",
-      dedup    = TRUE,
-      id_type  = "protein"
-    )
-  )
+  # Thresholds and layers: CE_FC_UP / CE_FC_DOWN / CE_P_THRESH and CPTM_LAYERS (global.R)
+  .LAYERS <- CPTM_LAYERS
 
   # ---------------------------------------------------------------------------
   # Reactive storage
@@ -66,55 +29,7 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
     n_files       = 0L
   )
 
-  # ---------------------------------------------------------------------------
-  # Helpers
-  # ---------------------------------------------------------------------------
-
-  #' Check which layers are available in a data.frame
-  available_layers <- function(df) {
-    nms <- names(df)
-    Filter(function(lk) {
-      l <- .LAYERS[[lk]]
-      all(c(l$id_col, l$fc_col, l$p_col) %in% nms)
-    }, names(.LAYERS))
-  }
-
-  #' Classify items in one layer into up / down / nonsig sets.
-  #' For dedup layers, collapses to unique Gene IDs;
-  #' a gene is up/down if ANY row for that gene meets the threshold.
-  classify_layer <- function(df, layer) {
-    id_col <- layer$id_col
-    fc_col <- layer$fc_col
-    p_col  <- layer$p_col
-    dedup  <- layer$dedup
-
-    id  <- trimws(as.character(df[[id_col]]))
-    fc  <- suppressWarnings(as.numeric(df[[fc_col]]))
-    sig <- suppressWarnings(as.numeric(df[[p_col]]))
-
-    sig[is.na(sig)]                  <- 1
-    id[id == "" | id == "NA"]        <- NA_character_
-
-    valid     <- !is.na(id) & !is.na(fc) & is.finite(fc)
-    up_mask   <- valid & fc >  CPTM_FC_UP   & sig < CPTM_P_THRESH
-    down_mask <- valid & fc <  CPTM_FC_DOWN & sig < CPTM_P_THRESH
-
-    up_ids <- unique(id[up_mask])
-    dn_ids <- unique(id[down_mask])
-
-    if (dedup) {
-      # For collapsed layers: total = unique valid genes,
-      # nonsig = those with no site meeting either threshold
-      all_valid_ids <- unique(id[valid])
-      ns_ids  <- setdiff(all_valid_ids, union(up_ids, dn_ids))
-      n_total <- length(all_valid_ids)
-    } else {
-      ns_ids  <- unique(id[valid & !up_mask & !down_mask])
-      n_total <- length(unique(id[valid]))
-    }
-
-    list(up = up_ids, down = dn_ids, nonsig = ns_ids, n_total = n_total)
-  }
+  # Reading and classification: cptm_read_files(), cptm_classify_layer() (global.R)
 
   # ---------------------------------------------------------------------------
   # File parsing
@@ -124,51 +39,28 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
     finfo <- input$cptm_files
     n     <- nrow(finfo)
 
+    # cptm_read_files (global.R), recorded as the first step of this page's own
+    # record (rv$cptm_step_log); file names stay out of the record
+    rv$cptm_step_log <- NULL; cptm_rv$script <- NULL; cptm_rv$cmp <- NULL
+    rd <- tryCatch(osmss_run_read(NULL, "read", "cptm_read_files", finfo$datapath,
+                                  "OSMSS PTM DE Master table (.csv)", logger = logger),
+                   error = function(e) NULL)
+    files  <- if (is.null(rd)) vector("list", n) else rd$result$files
+    errors <- if (is.null(rd)) paste0(finfo$name, ": Failed to read or empty CSV.")
+              else paste0(finfo$name[as.integer(names(rd$result$problems))], ": ", rd$result$problems)
+    cptm_rv$read <- if (is.null(rd)) NULL else rd$result
+    if (!is.null(rd)) rv$cptm_step_log <- rd$log
+
     parsed <- vector("list", n)
-    errors <- character(0)
-
     for (i in seq_len(n)) {
+      if (is.null(files[[i]])) next
       fname <- finfo$name[i]
-      fpath <- finfo$datapath[i]
-
-      df <- tryCatch(
-        read.csv(fpath, check.names = FALSE, stringsAsFactors = FALSE),
-        error = function(e) NULL
-      )
-
-      if (is.null(df) || nrow(df) == 0) {
-        errors <- c(errors, paste0(fname, ": Failed to read or empty CSV."))
-        next
-      }
-
-      avail <- available_layers(df)
-
-      if (length(avail) == 0) {
-        errors <- c(errors, paste0(
-          fname, ": Not recognised as a PTM DE Master CSV. ",
-          "Expected columns like Adjusted_log2FC, Absolute_log2FC, ProteinOnly_log2FC."
-        ))
-        next
-      }
-
-      # Pre-compute all available layers
-      layer_sets <- lapply(avail, function(lk) {
-        classify_layer(df, .LAYERS[[lk]])
-      })
-      names(layer_sets) <- avail
-
       # Auto-name: strip OSMSS default prefix and date
       exp_name <- tools::file_path_sans_ext(basename(fname))
       exp_name <- sub("^PTM_DE_Master_", "", exp_name)
       exp_name <- sub("_\\d{4}-\\d{2}-\\d{2}$", "", exp_name)  # strip trailing date
       exp_name <- gsub("_", " ", exp_name)
-
-      parsed[[i]] <- list(
-        fname      = fname,
-        exp_name   = exp_name,
-        avail_layers = avail,
-        layer_sets = layer_sets
-      )
+      parsed[[i]] <- c(list(fname = fname, exp_name = exp_name), files[[i]])
     }
 
     valid_parsed <- Filter(Negate(is.null), parsed)
@@ -208,7 +100,7 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
     }))
   })
 
-  get_exp_names <- reactive({
+  get_exp_names_now <- reactive({
     req(cptm_rv$n_files >= 2)
     vapply(seq_len(cptm_rv$n_files), function(i) {
       nm <- input[[paste0("cptm_exp_name_", i)]]
@@ -216,6 +108,29 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
       else trimws(nm)
     }, character(1))
   })
+
+  # Debounced: the comparison (and its step) is redone once typing pauses
+  get_exp_names <- debounce(get_exp_names_now, 700)
+
+  # ---------------------------------------------------------------------------
+  # The comparison of every layer (cptm_compare, global.R), recorded as a step;
+  # the tables show its result. Rerun when the files or the labels change.
+  # ---------------------------------------------------------------------------
+  observe({
+    req(cptm_rv$n_files >= 2, !is.null(cptm_rv$read))
+    fp <- cptm_rv$files_parsed
+    nm <- get_exp_names()
+    req(length(nm) == length(fp))
+    cptm_rv$cmp <- osmss_step(rv, "cptm_step_log", "compare experiments", "cptm_compare",
+                              args = list(files = isolate(cptm_rv$read$files), exp_names = nm),
+                              from = list(files = osmss_ref("read", "files")), logger = logger)
+    cptm_rv$script <- if (!is.null(isolate(rv$cptm_step_log))) "compare experiments" else NULL
+  })
+
+  scriptServer("cptm_script",
+    log_fn    = reactive(rv$cptm_step_log),
+    target_fn = reactive(cptm_rv$script),
+    note_fn   = reactive(if (!is.null(cptm_rv$cmp) && is.null(cptm_rv$script)) OSMSS_SCRIPT_NO_RECORD_UPLOAD else NULL))
 
   # ---------------------------------------------------------------------------
   # Ready flag
@@ -455,25 +370,10 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
         sets <- get_sets()
         shiny::validate(need(!is.null(sets),
                       paste0(layer$label, " data not available in all uploaded files.")))
-        exp_names <- get_exp_names()
-        fps       <- cptm_rv$files_parsed
-        rows <- lapply(seq_along(fps), function(i) {
-          s <- sets[[i]]
-          other_up <- unique(unlist(lapply(sets[-i], `[[`, "up")))
-          other_dn <- unique(unlist(lapply(sets[-i], `[[`, "down")))
-          data.frame(
-            Experiment      = exp_names[i],
-            Source_File     = fps[[i]]$fname,
-            Total_Detected  = s$n_total,
-            Upregulated     = length(s$up),
-            Up_Unique       = sum(!s$up   %in% other_up),
-            Downregulated   = length(s$down),
-            Down_Unique     = sum(!s$down %in% other_dn),
-            Non_Significant = length(s$nonsig),
-            stringsAsFactors = FALSE
-          )
-        })
-        df <- do.call(rbind, rows)
+        fps <- cptm_rv$files_parsed
+        req(cptm_rv$cmp, cptm_rv$cmp[[lk]])
+        df  <- cptm_rv$cmp[[lk]]$summary
+        df  <- cbind(df[1], Source_File = vapply(fps, `[[`, "", "fname"), df[-1], stringsAsFactors = FALSE)
         DT::datatable(
           df,
           rownames = FALSE,
@@ -498,43 +398,8 @@ server_ptm_cross_exp <- function(input, output, session, rv, logger) {
       # -- Overlap data reactive (shared: DT render + download) ---------------
       overlap_data <- reactive({
         sets <- get_sets()
-        req(!is.null(sets))
-        exp_names   <- get_exp_names()
-        exp_letters <- LETTERS[seq_along(exp_names)]
-        all_up  <- unique(unlist(lapply(sets, `[[`, "up")))
-        all_dn  <- unique(unlist(lapply(sets, `[[`, "down")))
-        all_reg <- union(all_up, all_dn)
-        if (length(all_reg) == 0) return(data.frame())
-        mat <- data.frame(
-          ID        = all_reg,
-          Consensus = ifelse(
-            all_reg %in% all_up & all_reg %in% all_dn, "Discordant",
-            ifelse(all_reg %in% all_up, "Up", "Down")
-          ),
-          stringsAsFactors = FALSE
-        )
-        for (i in seq_along(sets)) {
-          s <- sets[[i]]
-          mat[[exp_names[i]]] <- ifelse(
-            all_reg %in% s$up,   "Up",
-            ifelse(all_reg %in% s$down, "Down", "")
-          )
-        }
-        mat$Up_Group <- vapply(all_reg, function(g) {
-          present <- which(vapply(sets, function(s) g %in% s$up, logical(1)))
-          if (length(present) == 0) "\u2014"
-          else paste(exp_letters[present], collapse = "\u2229")
-        }, character(1))
-        mat$Down_Group <- vapply(all_reg, function(g) {
-          present <- which(vapply(sets, function(s) g %in% s$down, logical(1)))
-          if (length(present) == 0) "\u2014"
-          else paste(exp_letters[present], collapse = "\u2229")
-        }, character(1))
-        mat$N_Exp_Regulated <- rowSums(
-          mat[, exp_names, drop = FALSE] != "", na.rm = TRUE
-        )
-        mat <- mat[order(-mat$N_Exp_Regulated, mat$Consensus, mat$ID), ]
-        mat
+        req(!is.null(sets), cptm_rv$cmp, cptm_rv$cmp[[lk]])
+        cptm_rv$cmp[[lk]]$overlap
       })
 
       # -- Overlap table ------------------------------------------------------

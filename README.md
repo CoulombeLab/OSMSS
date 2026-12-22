@@ -25,6 +25,7 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 - [Running OSMSS on a server](#running-osmss-on-a-server)
 - [Troubleshooting](#troubleshooting)
 - [Developer](#developer)
+- [Versions](#versions)
 - [Citing OSMSS](#citing-osmss)
 - [License](#license)
 
@@ -36,10 +37,17 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 |---|---|
 | Label-free DDA, group comparison | proDA on protein intensities (global-median or invariant-protein-panel normalization) |
 | Affinity purification (AP-MS / IP) | SAINTexpress (intensity mode) against negative controls; proDA with the invariant-protein panel for fraction or cross-condition controls |
-| Label-free DIA, group comparison | limma (eBayes, intensity trend, robust) with kNN imputation of sparse missing values, plus a presence/absence (Fisher) test |
-| TMT, single plex or multi-plex | limma; IRS bridging or plex covariate for multi-plex designs |
-| Phosphoproteomics, DIA or TMT | limma on site-level data; absolute, protein-adjusted and parent-protein views |
+| Label-free DIA, group comparison | limma (eBayes, intensity trend, robust) on the observed values, one model across all conditions (standard limma, unweighted; per-condition weights as an advanced setting), plus a presence/absence (Fisher) test for hypothesis generation |
+| TMT, single plex or multi-plex | limma, one model across all conditions; IRS bridging or plex covariate for multi-plex designs |
+| Phosphoproteomics, DIA or TMT | limma on site-level data, one model across all conditions; absolute, protein-adjusted and parent-protein views |
 | No replicates (N=1) | Rank fold change and trend analysis |
+
+**New in 4.0** (after peer review):
+- a Quality Control page (distributions before and after normalization, missing values, sample correlation, variability);
+- covariates (sex, age, disease stage) in the statistical model, entered in the upload wizard;
+- optional advanced settings (normalization, imputation, missing-value cutoff, sample weights), each stated in the methods text;
+- a Script tab for the analyses of your data: the R code that reruns the analysis from your files to the result;
+- see [V4_updates.md](V4_updates.md) for everything that changed in 4.0, and [Versions](#versions) for the changes to the default analyses.
 
 **Interpretation tools:**
 - volcano plots
@@ -59,7 +67,7 @@ OSMSS is a no-code R Shiny application for differential abundance analysis of ma
 
 - **R ≥ 4.4.** R 4.6.1 was used for the manuscript, and R ≥ 4.4 is needed for safe loading of shared files (see [Saved Experiments](#saved-experiments)).
 - **Windows, macOS or Linux.** SAINTexpress, used for affinity-purification (AP-MS) scoring, is installed separately (see [SAINTexpress](#saintexpress-ap-ms)).
-- **Memory:** more than 8 GB of RAM is recommended. OSMSS starts three background R workers for long tasks, and each uses 200–400 MB.
+- **Memory:** more than 8 GB of RAM is recommended for large experiments.
 - **Internet access** to install packages and to use the online annotation tools (UniProt, AlphaFold DB, Ensembl, Scansite, 14-3-3-Pred, MSigDB). Statistical analyses run offline.
 - **A modern web browser.** OSMSS opens in your default browser.
 
@@ -127,7 +135,7 @@ git clone https://github.com/CoulombeLab/OSMSS.git
 Paste this into an R console. It installs every CRAN and Bioconductor package OSMSS uses; the first install can take 15–30 minutes.
 
 ```r
-if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager", repos = "https://cloud.r-project.org"); BiocManager::install(c("shiny", "shinyjs", "bslib", "DT", "plotly", "sortable", "htmltools", "jsonlite", "xml2", "httr", "base64enc", "dplyr", "tidyr", "readr", "stringr", "glue", "scales", "data.table", "future", "promises", "ggplot2", "ggvenn", "pheatmap", "e1071", "MASS", "statmod", "ruv", "bio3d", "NGLVieweR", "msigdbr", "rstudioapi", "limma", "proDA", "QFeatures", "MsCoreUtils", "SummarizedExperiment", "S4Vectors", "impute", "PhosR", "Biostrings", "msa", "drawProteins", "clusterProfiler"), update = FALSE, ask = FALSE)
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager", repos = "https://cloud.r-project.org"); BiocManager::install(c("shiny", "shinyjs", "bslib", "DT", "plotly", "sortable", "htmltools", "jsonlite", "xml2", "httr", "base64enc", "dplyr", "tidyr", "readr", "stringr", "glue", "scales", "data.table", "ggplot2", "ggvenn", "pheatmap", "e1071", "MASS", "statmod", "ruv", "bio3d", "NGLVieweR", "msigdbr", "rstudioapi", "limma", "proDA", "QFeatures", "MsCoreUtils", "SummarizedExperiment", "S4Vectors", "impute", "PhosR", "Biostrings", "msa", "drawProteins", "clusterProfiler"), update = FALSE, ask = FALSE)
 ```
 
 - **What it does:**
@@ -300,6 +308,8 @@ Under **Saved Experiments**, OSMSS saves a finished analysis as a `.zip` file so
 
 Reloading is currently supported for the protein routes and for the DIA-PTM and TMT-PTM routes.
 
+From OSMSS 4.0, every saved experiment records the OSMSS version that made it. Opening one made with an earlier version shows a notice: OSMSS 4.0 changed default analyses after peer review, so upload the data again and save a new experiment for results that match the current version.
+
 ---
 
 ## Data sent to external services
@@ -327,7 +337,7 @@ OSMSS runs unchanged under [Shiny Server](https://posit.co/products/open-source/
 
 **Server notes:**
 - Uploads go to the R session's temporary directory and are kept separate per session.
-- Each worker process needs 200–400 MB; three workers are started per R process.
+- Long steps (summarizing, proDA, imputation) run inside the R process of the session and keep it busy until they finish. Open-source Shiny Server runs one R process per application, so users of the same copy wait for each other's long steps; Posit Connect can give each user their own process (*Max connections per process* = 1).
 - Proxies in front of Shiny Server must allow 1 GB uploads.
 
 ---
@@ -355,6 +365,20 @@ University of Michigan Medical School, Ann Arbor, MI\
 [erezco@umich.edu](mailto:erezco@umich.edu)
 
 2026
+
+---
+
+## Versions
+
+OSMSS releases are numbered *major.minor.patch* (for example 4.0.0, written 4.0). The number is a promise about results: within one major version, the same data and the same choices give the same results.
+
+- **Major (5.0):** the default results change for the same input (a different default model, filter, normalization or imputation), or experiments saved with the previous version can no longer be used as they are.
+- **Minor (4.1):** new features, inputs or options; the default results do not change.
+- **Patch (4.0.1):** corrections that change no result, or the correction of a documented error, stated in the release notes.
+
+Every release is archived on Zenodo with its own DOI, and the methods text names the version that produced it. Before a release, a self-test (kept with the OSMSS agent files, not in this repository) checks known answers on simulated data for every upload route and that the Script tab of the main routes reruns to the app's result; when the known answers change, the release is a major one.
+
+OSMSS 4.0 is a major release: it changed default analyses after peer review (no k-NN imputation by default; standard limma, one model across all conditions, for DIA (instead of the 1.5-fold rule), TMT and phospho data; Proteome Discoverer proteins with High FDR confidence only). It also corrects 3.x errors that changed results: DIA batch groups were stored under the wrong names, so the DIA model left batch out while reporting it as used; with two or more TMT phospho plexes, clearing one plex could shift the later ones; the background Z-test could end the session. OSMSS 4.0 needs limma 3.62 or newer (the installer updates an older copy). Results from 3.x and 4.0 are therefore not directly comparable. The full list of changes, written for users, is in [V4_updates.md](V4_updates.md).
 
 ---
 

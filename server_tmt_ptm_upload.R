@@ -42,6 +42,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     phospho_raw        = list(),    # per-plex: list(datapath, name)
     global_raw         = list(),    # per-plex: list(datapath, name)
     # Parsed structs — populated after async parse completes
+    phospho_paths      = list(),    # per-plex uploaded file location (OSMSS 4.0, A8)
+    global_paths       = list(),
     phospho_files      = list(),    # parsed file structs
     global_files       = list(),    # parsed file structs
     phospho_statuses   = list(),    # per-plex: list(uploaded/n_peptides/n_channels/error)
@@ -111,19 +113,21 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
   }
 
   # ============================================================================
-  # ASYNC FILE PARSE TASK
-  # Triggered when user clicks Next on step 2. Parses all uploaded plexes in a
-  # background worker so the UI stays responsive. Returns parsed structs +
-  # summary counts for every plex.
+  # FILE PARSE STEP
+  # Triggered when user clicks Next on step 2. Parses all uploaded plexes in
+  # this R process behind the waiting screen (osmss_main_task). Returns parsed
+  # structs + summary counts for every plex.
   # ============================================================================
-  tmt_ptm_parse_task <- ExtendedTask$new(function(phospho_raws, global_raws) {
-    promises::future_promise({
+  tmt_ptm_parse_task <- osmss_main_task(label = "Reading the PTM files\u2026", fun = function(phospho_raws, global_raws) {
+    {
       # Parse phospho files
       phospho_out <- lapply(phospho_raws, function(f) {
         tryCatch({
           lines  <- readLines(f$datapath, warn = FALSE)
           lines  <- collapse_multiline_csv(lines)
-          struct <- parse_tmt_file_structure(lines, f$name)
+          # Phospho-enriched file: peptides are filtered on their own q-value or
+          # Confidence below, so the protein-confidence filter is not applied.
+          struct <- parse_tmt_file_structure(lines, f$name, high_confidence_only = FALSE)
           pep_df <- parse_pd_peptide_data(struct)
           struct$.peptide_df_cache <- pep_df   # cache so detect_ptm_types is fast
           list(
@@ -147,7 +151,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         }, error = function(e) list(error = conditionMessage(e), name = f$name))
       })
       list(success = TRUE, phospho = phospho_out, global = global_out)
-    }, seed = TRUE)
+    }
   })
 
   # ── Parse task result handler ──────────────────────────────────────────────
@@ -174,7 +178,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$phospho_statuses[[i]] <- list(error = r$error)
       } else {
         ptm_upl_rv$phospho_files[[i]]    <- r$struct
-        ptm_upl_rv$phospho_raw[[i]]      <- NULL   # clear raw after successful parse
+        ptm_upl_rv$phospho_raw[i]      <- list(NULL)   # clear raw after successful parse
         ptm_upl_rv$phospho_statuses[[i]] <- list(
           n_peptides = r$n_peptides,
           n_channels = r$n_channels
@@ -188,13 +192,21 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         ptm_upl_rv$global_statuses[[i]] <- list(error = r$error)
       } else {
         ptm_upl_rv$global_files[[i]]    <- r$struct
-        ptm_upl_rv$global_raw[[i]]      <- NULL   # clear raw after successful parse
+        ptm_upl_rv$global_raw[i]      <- list(NULL)   # clear raw after successful parse
         ptm_upl_rv$global_statuses[[i]] <- list(
           n_proteins = r$n_proteins,
           n_channels = r$n_channels
         )
       }
     }
+
+    # High-confidence filter on the global protein files (pd_filter_high_confidence)
+    .cf_glob <- pd_conf_filter_totals(Filter(Negate(is.null), ptm_upl_rv$global_files))
+    if (!is.null(.cf_glob) && (.cf_glob$n_medium + .cf_glob$n_low) > 0)
+      showNotification(paste0("Global protein file(s): ", .cf_glob$n_medium + .cf_glob$n_low,
+                              " Medium- or Low-confidence proteins (", .cf_glob$n_medium, " Medium, ",
+                              .cf_glob$n_low, " Low) were left out; ", .cf_glob$n_high,
+                              " High-confidence proteins kept."), type = "message", duration = 10)
 
     # Expose phospho_files as store$files so tmt_register_design_grid can assign
     # ch_file_idx correctly (maps each channel to its source plex).
@@ -216,12 +228,24 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
 
   # ── Open / Reopen wizard ───────────────────────────────────────────────────
   observeEvent(input$tmt_ptm_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && identical(.pc$software, "pd_tmt")) {
+      if (!length(tmt_ptm_cov$get()) && length(.pc$covariates)) tmt_ptm_cov$set(.pc$covariates)
+      if (is.null(tmt_ptm_adv$get()) && !is.null(.pc$advanced)) tmt_ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     ptm_upl_rv$wizard_step       <- 1L
     ptm_upl_rv$wizard_modal_open <- TRUE
     showModal(.build_modal())
   })
 
   observeEvent(input$tmt_ptm_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    .pc <- rv$dia_ptm_master_cache
+    if (!is.null(.pc) && identical(.pc$software, "pd_tmt")) {
+      if (!length(tmt_ptm_cov$get()) && length(.pc$covariates)) tmt_ptm_cov$set(.pc$covariates)
+      if (is.null(tmt_ptm_adv$get()) && !is.null(.pc$advanced)) tmt_ptm_adv$set(advanced_store_from(.pc$advanced))
+    }
     ptm_upl_rv$wizard_step       <- 1L
     ptm_upl_rv$wizard_modal_open <- TRUE
     showModal(.build_modal())
@@ -415,16 +439,18 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
         f <- input[[paste0("tmt_ptm_phos_", pi)]]
         req(f)
         ptm_upl_rv$phospho_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
+        ptm_upl_rv$phospho_paths[[pi]]    <- f$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
         ptm_upl_rv$phospho_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
-        ptm_upl_rv$phospho_files[[pi]]    <- NULL   # clear any previous parse result
+        ptm_upl_rv$phospho_files[pi]    <- list(NULL)   # clear any previous parse result
       }, ignoreInit = TRUE)
 
       observeEvent(input[[paste0("tmt_ptm_glob_", pi)]], {
         f <- input[[paste0("tmt_ptm_glob_", pi)]]
         req(f)
         ptm_upl_rv$global_raw[[pi]]      <- list(datapath = f$datapath, name = f$name)
+        ptm_upl_rv$global_paths[[pi]]    <- f$datapath    # OSMSS 4.0 (A8)
         ptm_upl_rv$global_statuses[[pi]] <- list(uploaded = TRUE, filename = f$name)
-        ptm_upl_rv$global_files[[pi]]    <- NULL   # clear any previous parse result
+        ptm_upl_rv$global_files[pi]    <- list(NULL)   # clear any previous parse result
       }, ignoreInit = TRUE)
     })
   }
@@ -712,12 +738,38 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
           pipeline_steps
         )
       ),
+      covariate_step_ui("tmt_ptm_wiz", note = paste0("Enter one value per channel (bridge channels are left out). ",
+                                                     "Used in all three models (adjusted sites, sites, global proteome).")),
+      advanced_settings_ui("tmt_ptm_wiz"),
       actionButton("tmt_ptm_wiz_summarize_btn",
         tagList(icon("gears"), " Summarize"),
-        class = "btn-primary w-100 mb-2"),
+        class = "btn-primary w-100 mb-2 mt-2"),
       uiOutput("tmt_ptm_wiz_summarize_status")
     )
   }
+
+  # Covariates (shared step, global.R): biological channels, keyed by column
+  .ptm_cov_ann <- function() {
+    a <- ptm_upl_rv$annotation_map
+    if (is.null(a)) return(NULL)
+    a[!is.na(a$Condition) & nzchar(a$Condition) & !a$Condition %in% "Norm", , drop = FALSE]
+  }
+  tmt_ptm_cov <- covariate_step_server(input, output, "tmt_ptm_wiz",
+    samples_fn = function() { a <- .ptm_cov_ann(); if (is.null(a)) character(0) else a$ColumnName },
+    cond_fn    = function() { a <- .ptm_cov_ann(); if (is.null(a)) character(0) else a$Condition },
+    labels_fn  = function() { a <- .ptm_cov_ann(); a$BioReplicate %||% a$ColumnName },
+    other_cols_fn = function() {
+      a <- .ptm_cov_ann()
+      if (identical(as.integer(ptm_upl_rv$design_option), 3L) && !is.null(a) &&
+          !is.null(a$Mixture) && length(unique(a$Mixture)) >= 2)
+        stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
+    })
+  isolate(rv$on_experiment_reset)(function() tmt_ptm_cov$set(list()))
+
+  # Advanced settings (shared panel, global.R); bridge (IRS) designs keep the normalization
+  tmt_ptm_adv <- advanced_settings_server(input, output, "tmt_ptm_wiz",
+    route_fn = function() if (identical(as.integer(ptm_upl_rv$design_option %||% 1L), 2L)) "tmt_ptm_bridge" else "tmt_ptm")
+  isolate(rv$on_experiment_reset)(function() tmt_ptm_adv$set(list()))
 
   output$tmt_ptm_wiz_summarize_status <- renderUI({
     if (ptm_upl_rv$summarization_done) {
@@ -836,11 +888,6 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       # Launch async parse — closes the modal, shows overlay
       n_pl <- max(length(phospho_raws), length(global_raws))
       removeModal()
-      show_async_overlay(
-        session,
-        label  = paste0("Parsing ", n_pl, " plex", if (n_pl > 1) "es" else "", "\u2026"),
-        detail = "Reading PD nested CSV files. This may take a moment for large files."
-      )
       ptm_upl_rv$parsing_in_progress <- TRUE
       tmt_ptm_parse_task$invoke(phospho_raws, global_raws)
 
@@ -1043,27 +1090,50 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
     design_opt     <- as.integer(ptm_upl_rv$design_option %||% 1L)
     target_ptms    <- ptm_upl_rv$selected_ptms %||% "Phospho"
 
+    # OSMSS 4.0 (A8): the uploaded files (the plexes that were read) are read
+    # again as the first logged step and summarized from that, so the Script
+    # tab gives what ran.
+    rv$dia_ptm_step_log <- NULL
+    .ok_p <- which(!vapply(ptm_upl_rv$phospho_files, is.null, TRUE))
+    .ok_g <- which(!vapply(ptm_upl_rv$global_files,  is.null, TRUE))
+    .pp <- unlist(lapply(.ok_p, function(i) ptm_upl_rv$phospho_paths[i][[1]]))
+    .gp <- unlist(lapply(.ok_g, function(i) ptm_upl_rv$global_paths[i][[1]]))
+    if (length(.pp) == length(.ok_p) && length(.gp) == length(.ok_g) && all(file.exists(c(.pp, .gp)))) {
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "tmt_ptm_read_files", path = .pp,
+        role = "Proteome Discoverer phospho-enriched TMT export (.csv)", file_arg = "phospho_paths",
+        more_files = list(global_paths = list(path = .gp, role = "Proteome Discoverer global TMT export (.csv)"))),
+        error = function(e) { logger(paste0("[TMT PTM Wizard] logged read failed: ", e$message)); NULL }))
+      if (!is.null(.rd)) {
+        rv$dia_ptm_step_log <- .rd$log
+        phospho_files <- .rd$result$phospho
+        global_files  <- .rd$result$global
+      }
+    }
+
     withProgress(message = "Summarizing TMT PTM data...", value = 0.1, {
       incProgress(0.1, detail = "Parsing sites and building matrices...")
 
       .ptm_debug_stack <- NULL
       result <- tryCatch(
         withCallingHandlers(
-          tmt_ptm_limma_summarize(
-            ptm_parsed_files  = phospho_files,
-            prot_parsed_files = global_files,
-            annotation_map    = ann,
-            target_ptms        = target_ptms,
-            prob_threshold     = prob_threshold,
-            min_valid_per_cond = as.integer(ptm_upl_rv$min_valid_per_cond %||% 2L),
-            interference_threshold =
-              as.numeric(ptm_upl_rv$interference_threshold %||% 50),
-            design_opt         = design_opt,
-            subject_pairing   = NULL,
-            rv                = list(
-              pd_has_gn  = isTRUE(rv$pd_has_gn),
-              pd_gene_col = rv$pd_gene_col
-            ),
+          osmss_step(rv, "dia_ptm_step_log", "summarize", "tmt_ptm_limma_summarize",
+            args = list(
+              ptm_parsed_files  = phospho_files,
+              prot_parsed_files = global_files,
+              annotation_map    = ann,
+              target_ptms        = target_ptms,
+              prob_threshold     = prob_threshold,
+              min_valid_per_cond = as.integer(ptm_upl_rv$min_valid_per_cond %||% 2L),
+              interference_threshold =
+                as.numeric(ptm_upl_rv$interference_threshold %||% 50),
+              design_opt         = design_opt,
+              subject_pairing   = NULL,
+              rv                = list(
+                pd_has_gn  = isTRUE(rv$pd_has_gn),
+                pd_gene_col = rv$pd_gene_col
+              )),
+            from = list(ptm_parsed_files  = osmss_ref("read", "phospho"),
+                        prot_parsed_files = osmss_ref("read", "global")),
             logger = logger
           ),
           error = function(.e) {
@@ -1090,6 +1160,10 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       return()
     }
 
+    # OSMSS 4.0: advanced settings (normalization choice applied now)
+    result <- osmss_step(rv, "dia_ptm_step_log", "advanced", "advanced_apply",
+      args = list(cache = result, adv = tmt_ptm_adv$get()),
+      from = list(cache = osmss_ref("summarize")), logger = logger)
     rv$dia_ptm_master_cache            <- result
     ptm_upl_rv$summarization_done      <- TRUE
     ptm_upl_rv$n_sites                 <- result$n_sites_output %||% 0L
@@ -1111,6 +1185,27 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       showNotification("Please run Summarize first.", type = "warning")
       return()
     }
+    if (!advanced_same(cache$advanced, tmt_ptm_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize again.",
+                       type = "warning", duration = 10)
+      return()
+    }
+    .ck <- tmt_ptm_cov$check()
+    if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+      showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+      return()
+    }
+    # Covariates travel with the summary (keyed by channel column); they do not change it
+    # OSMSS 4.0 (A8): logged as "covariates", from the summary
+    .base <- cache; .base$covariates <- NULL
+    cache <- osmss_step(rv, "dia_ptm_step_log", "covariates", "osmss_set_covariates",
+      args = list(cache = .base, covariates = if (!is.null(.ck)) tmt_ptm_cov$get() else NULL),
+      from = list(cache = osmss_ref("advanced")))
+    rv$dia_ptm_master_cache <- cache
+    # New phospho data: a reopened phospho experiment's version note no longer applies
+    if (identical(rv$provenance$loaded_summary_version$kind, "ptm")) rv$provenance$loaded_summary_version <- NULL
+    if (length(cache$covariates))
+      logger(paste0("[TMT PTM] Covariates: ", paste(vapply(cache$covariates, `[[`, "", "name"), collapse = ", ")))
 
     removeModal()
     ptm_upl_rv$wizard_modal_open <- FALSE
@@ -1158,6 +1253,8 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       # ---- WP2: everything the methods text must read rather than assume ----
       # Input provenance
       abundance_source       = cache$abundance_source %||% NA_character_,
+      # High-confidence protein filter on the global files (NULL: no global file)
+      pd_confidence          = pd_conf_filter_totals(Filter(Negate(is.null), ptm_upl_rv$global_files)),
       # Peptide-group identification confidence
       n_pep_groups_input     = cache$n_pep_groups_input     %||% NA_integer_,
       n_pep_groups_conf_kept = cache$n_pep_groups_conf_kept %||% NA_integer_,
@@ -1314,8 +1411,12 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
 
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "ptm")
+      bundle$step_log      <- rv$dia_ptm_step_log   # OSMSS 4.0 (A8): the steps, for the Script tab
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- osmss_save_version(rv$provenance, "ptm")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
@@ -1343,6 +1444,7 @@ server_tmt_ptm_upload <- function(input, output, session, rv, logger) {
       incProgress(0.5, detail = "Restoring session\u2026")
 
       rv$dia_ptm_master_cache     <- cache
+      rv$dia_ptm_step_log         <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
       rv$tmt_ptm_wizard_completed <- TRUE
       rv$data_source              <- "tmt_ptm"
 

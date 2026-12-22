@@ -47,36 +47,35 @@ server_de <- function(input, output, session, rv, logger) {
   register_experiment_reset(rv, de_rv)
 
   # ProDA DE async task --------------------------------------------------------
-  proda_de_task <- ExtendedTask$new(function(
+  proda_de_task <- osmss_main_task(label = "Testing for differential abundance (proDA)\u2026", fun = function(
       cache, ctrl_label, cond_label, cond_groups, factorial_design,
       batch_for_model, batch_groups, batch_filter_enabled,
       subject_pairing, expect_mnar, ip_sub, igg_conditions) {
-    promises::future_promise({
-      compute_proda_de(
-        cache                = cache,
-        ctrl_label           = ctrl_label,
-        cond_label           = cond_label,
-        cond_groups          = cond_groups,
-        factorial_design     = factorial_design,
-        batch_for_model      = batch_for_model,
-        batch_groups         = batch_groups,
-        batch_filter_enabled = batch_filter_enabled,
-        subject_pairing      = subject_pairing,
-        expect_mnar          = expect_mnar,
-        ip_sub               = ip_sub,
-        igg_conditions       = igg_conditions
-      )
-    }, seed = TRUE)
+    {
+      # OSMSS 4.0 (A8): logged as "de: <condition> vs <control>", from the
+      # label-free summary (after a UniProt gene lookup, if one was made)
+      .ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+      osmss_step(rv, "lf_step_log", paste0("de: ", cond_label, " vs ", ctrl_label), "compute_proda_de",
+        args = list(
+          cache                = cache,
+          ctrl_label           = ctrl_label,
+          cond_label           = cond_label,
+          cond_groups          = cond_groups,
+          factorial_design     = factorial_design,
+          batch_for_model      = batch_for_model,
+          batch_groups         = batch_groups,
+          batch_filter_enabled = batch_filter_enabled,
+          subject_pairing      = subject_pairing,
+          expect_mnar          = expect_mnar,
+          ip_sub               = ip_sub,
+          igg_conditions       = igg_conditions),
+        from = list(cache = osmss_ref(osmss_source_step(isolate(rv$lf_step_log), c("gene names", "finish"), cache) %||% "finish")))
+    }
   })
-  proda_cancelled <- reactiveVal(FALSE)
 
   # ProDA DE result observer ---------------------------------------------------
   observeEvent(proda_de_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(proda_cancelled())) {
-      proda_cancelled(FALSE)
-      return()
-    }
     result <- proda_de_task$result()
     for (msg in result$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -89,6 +88,11 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$result_df     <- result$result_df
     de_rv$plot_data     <- result$plot_data
     de_rv$acc_to_gene   <- result$acc_to_gene
+    de_rv$proda_adv_removed <- result$adv_cutoff_removed   # proteins left out by the advanced cutoff
+    de_rv$script_note   <- NULL
+    de_rv$script_target <- paste0("de: ", result$provenance$cond_group %||% isolate(.get_de_ctrl_cond()$cond),
+                                  " vs ", result$provenance$ctrl_group %||% isolate(.get_de_ctrl_cond()$ctrl))
+    .de_gsea_from("lf_step_log", de_rv$script_target, result$result_df)
     de_rv$analysis_mode <- "proda"
     de_rv$render_count  <- isolate(de_rv$render_count) + 1L
     rv$provenance$de    <- result$provenance
@@ -99,20 +103,11 @@ server_de <- function(input, output, session, rv, logger) {
       type = "message", duration = 5)
   })
 
-  # ProDA cancel observer ------------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(proda_de_task$status(), "running")) {
-      proda_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
   # SAINTexpress async task ----------------------------------------------------
-  saint_de_task <- ExtendedTask$new(function(
+  saint_de_task <- osmss_main_task(label = "Scoring interactions (SAINTexpress)\u2026", fun = function(
       cache, ctrl_label, cond_label, ctrl_cols, cond_cols,
-      bait_gene, cond_groups, saint_binary_path, logs_dir) {
-    promises::future_promise({
+      bait_gene, cond_groups, saint_binary_path, logs_dir, prepared = NULL) {
+    {
       compute_saint_de(
         cache             = cache,
         ctrl_label        = ctrl_label,
@@ -122,19 +117,16 @@ server_de <- function(input, output, session, rv, logger) {
         bait_gene         = bait_gene,
         cond_groups       = cond_groups,
         saint_binary_path = saint_binary_path,
-        logs_dir          = logs_dir
+        logs_dir          = logs_dir,
+        prepared          = prepared
       )
-    }, seed = TRUE)
+    }
   })
-  saint_cancelled <- reactiveVal(FALSE)
 
   # SAINTexpress result observer -----------------------------------------------
+  .saint_pending_script <- NULL   # the step the running SAINTexpress came from
   observeEvent(saint_de_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(saint_cancelled())) {
-      saint_cancelled(FALSE)
-      return()
-    }
     result <- saint_de_task$result()
     for (msg in result$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -145,6 +137,9 @@ server_de <- function(input, output, session, rv, logger) {
       return()
     }
     de_rv$result_df     <- result$result_df
+    de_rv$script_target <- .saint_pending_script
+    de_rv$script_note   <- if (is.null(.saint_pending_script)) OSMSS_SCRIPT_NO_RECORD else NULL
+    de_rv$gsea_from     <- NULL   # SAINTexpress is not in the step log
     de_rv$plot_data     <- result$plot_data
     de_rv$protein_df    <- result$result_df  # enables filtering by BFDR/SaintScore/Confidence
     de_rv$analysis_mode <- "saint"
@@ -160,40 +155,31 @@ server_de <- function(input, output, session, rv, logger) {
       type = "message", duration = 8)
   })
 
-  # SAINTexpress cancel observer -----------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(saint_de_task$status(), "running")) {
-      saint_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
-  })
-
   # TMT DE async task ----------------------------------------------------------
-  tmt_de_task <- ExtendedTask$new(function(
+  tmt_de_task <- osmss_main_task(label = "Testing for differential abundance (limma)\u2026", fun = function(
       tmt_master_cache, design_opt, cond_test, cond_ref,
       tmt_analysis_route, acc_to_gene) {
-    promises::future_promise({
-      compute_tmt_de(
-        tmt_master_cache   = tmt_master_cache,
-        design_opt         = design_opt,
-        cond_test          = cond_test,
-        cond_ref           = cond_ref,
-        tmt_analysis_route = tmt_analysis_route,
-        acc_to_gene        = acc_to_gene
-      )
-    }, seed = TRUE)
+    {
+      # OSMSS 4.0 (A8): logged as "de: <test> vs <reference>", from the summary
+      # (with covariates, when the wizard was closed after summarizing)
+      .ids  <- vapply(isolate(rv$tmt_step_log)$steps %||% list(), `[[`, "", "id")
+      .from <- osmss_source_step(isolate(rv$tmt_step_log), c("covariates", "finish"), tmt_master_cache) %||% "finish"
+      osmss_step(rv, "tmt_step_log", paste0("de: ", cond_test, " vs ", cond_ref), "compute_tmt_de",
+        args = list(
+          tmt_master_cache   = tmt_master_cache,
+          design_opt         = design_opt,
+          cond_test          = cond_test,
+          cond_ref           = cond_ref,
+          tmt_analysis_route = tmt_analysis_route,
+          acc_to_gene        = acc_to_gene),
+        from = list(tmt_master_cache = osmss_ref(.from), acc_to_gene = osmss_ref(.from, "gene_names")))
+    }
   })
-  tmt_de_cancelled <- reactiveVal(FALSE)
 
   # TMT DE result observer -----------------------------------------------------
   observeEvent(tmt_de_task$result(), {
     shinyjs::enable("de_run_btn")
     hide_async_overlay(session)
-    if (isTRUE(tmt_de_cancelled())) {
-      tmt_de_cancelled(FALSE)
-      return()
-    }
     res <- tmt_de_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -209,24 +195,35 @@ server_de <- function(input, output, session, rv, logger) {
     de_rv$cond_ref       <- res$cond_ref
     de_rv$tmt_one_arm_df <- res$one_arm_df
     de_rv$tmt_filtered_df <- res$filtered_df
+    de_rv$script_note    <- NULL
+    de_rv$script_target  <- paste0("de: ", res$cond_test, " vs ", res$cond_ref)
+    .de_gsea_from("tmt_step_log", de_rv$script_target, res$result_df)
     de_rv$render_count   <- isolate(de_rv$render_count) + 1L
     rv$provenance$tmt_volcano <- res$provenance_tmt_volcano
     rv$provenance$de          <- res$provenance_de
-  })
-
-  # TMT DE cancel observer -----------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested) &&
-        identical(tmt_de_task$status(), "running")) {
-      tmt_de_cancelled(TRUE)
-      rv$async_cancel_requested <- FALSE
-    }
   })
 
   # ===========================================================================
   # Methods Text Module  -" renders provenance-based publication text
   # ===========================================================================
   methodsTextServer("de_methods", provenance = rv$provenance, section = "de")
+
+  # OSMSS 4.0 (A8): Script tab - R code of what ran, from the step log
+  scriptServer("de_script",
+    log_fn    = reactive(switch(rv$data_source %||% "", dia = rv$dia_step_log, lf_dda = rv$lf_step_log,
+                                tmt = rv$tmt_step_log, NULL)),
+    target_fn = reactive(de_rv$script_target),
+    note_fn   = reactive(de_rv$script_note))
+
+  # OSMSS 4.0 (A8): the logged DE step behind de_rv$result_df, for GSEA
+  # ("Run GSEA on these results" logs its ranked list after it). NULL when the
+  # result has no step record (SAINTexpress, data saved before 4.0).
+  # df: the step's own result table (the DIA page adds display columns to
+  # de_rv$result_df; the ranked list is made from the step's table).
+  .de_gsea_from <- function(key, id, df) {
+    ids <- vapply(isolate(rv[[key]])$steps %||% list(), `[[`, "", "id")
+    de_rv$gsea_from <- if (length(id) == 1 && id %in% ids) list(key = key, id = id, df = df) else NULL
+  }
 
   # ===========================================================================
   # DIA  -" expose reactive flags for conditionalPanel
@@ -319,7 +316,7 @@ server_de <- function(input, output, session, rv, logger) {
         style = "border-left: 4px solid #0d6efd;",
         icon("circle-info", class = "mt-1 flex-shrink-0"),
         tags$div(
-          tags$b("Presence/Absence Analysis \u2014 Proteins Excluded from Statistical Testing"),
+          tags$b("Presence/Absence Analysis \u2014 Proteins Excluded from Statistical Testing (for hypothesis generation)"),
           tags$br(),
           "These proteins were not testable by limma because they lack sufficient ",
           "detection across both groups. Rather than discarding them, this analysis ",
@@ -329,6 +326,8 @@ server_de <- function(input, output, session, rv, logger) {
           "Significance (Fisher\u2019s exact, BH-corrected) reflects enriched detection ",
           "in one condition; fold change is estimated from LOD-imputed values to ",
           "give a directional signal even for proteins completely absent in one group.",
+          tags$br(), tags$br(),
+          "Use this table to find candidates, not to confirm them: these proteins were picked for it because of their missing values, and the test then asks about those same missing values, so its p-values are for hypothesis generation. Confirm a candidate with an independent measurement (e.g. a targeted assay or western blot).",
           tags$br(), tags$br(),
           tags$b("Benjamini-Hochberg correction for this table is computed within the ",
                  "excluded protein set only, independently of the main limma results. ",
@@ -484,7 +483,8 @@ server_de <- function(input, output, session, rv, logger) {
     n_f_nv <- if (n_f > 0L) sum(fdf$Stage == TMT_STAGE_NO_VALUES) else 0L       # never quantified
     n_f_mf <- n_f - n_f_pc - n_f_nv                                              # missingness filter
     .dopt  <- as.integer(rv$tmt_limma_cache$design_option %||% rv$tmt_design_option %||% 1L)
-    odf_disp <- tmt_low_coverage_display(odf, de_rv$result_df)
+    .pct   <- paste0(round(100 * (rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)), "%")   # advanced setting
+    odf_disp <- tmt_low_coverage_display(odf, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)
     n_o_yes  <- if (n_o > 0L) sum(startsWith(odf_disp[["In DE table & volcano"]], "Yes")) else 0L
 
     not_tested_ui <- if (n_f == 0L) {
@@ -510,7 +510,7 @@ server_de <- function(input, output, session, rv, logger) {
             "in all channels of a plex or in none, so a protein missing from most plexes ",
             "rests on a minority of the experiment. ", tags$br()),
           if (n_f_mf > 0L) tagList(tags$b("Before DE (missingness filter): "),
-            "at least 50% of a condition's channels must be observed in at least one ",
+            "at least ", .pct, " of a condition's channels must be observed in at least one ",
             "condition", if (.dopt > 1L) " (on a balanced multi-plex design, about half of the plexes)" else "",
             " (", n_f_mf, " removed). ", tags$br()),
           if (n_f_nv > 0L) tagList(tags$b(paste0(TMT_STAGE_NO_VALUES, ": ")),
@@ -536,7 +536,7 @@ server_de <- function(input, output, session, rv, logger) {
     low_cov_ui <- if (n_o == 0L) {
       tags$div(class = "alert alert-success my-3", icon("circle-check"),
         tags$b(" No tested protein has one-sided coverage."),
-        " Every tested protein had at least 50% of its channels observed in both ",
+        " Every tested protein had at least ", .pct, " of its channels observed in both ",
         tags$b(cond_test), " and ", tags$b(cond_ref), ".")
     } else tagList(
       tags$div(
@@ -544,7 +544,7 @@ server_de <- function(input, output, session, rv, logger) {
         style = "border-left: 4px solid #0d6efd;",
         icon("circle-info", class = "mt-1 flex-shrink-0"),
         tags$div(
-          tags$b(paste0(n_o, " protein(s) have at least 50% of their channels observed in only one of ",
+          tags$b(paste0(n_o, " protein(s) have at least ", .pct, " of their channels observed in only one of ",
                         cond_test, " and ", cond_ref, ".")),
           tags$br(),
           tags$b(paste0(n_o_yes, " are in the DE results and the volcano plot")),
@@ -558,7 +558,7 @@ server_de <- function(input, output, session, rv, logger) {
           tags$br(), tags$br(),
           tags$span(class = "text-muted small",
             tags$b("Columns: "), "channels observed = channels with a value / channels of that ",
-            "condition; Adequately covered in = the condition with at least 50% observed; ",
+            "condition; Adequately covered in = the condition with at least ", .pct, " observed; ",
             "Zero values in input = gaps where the file held a zero (reporter ion present but at ",
             "the noise floor) rather than a blank; Peptides = peptides behind the protein ",
             "(1 = single-peptide protein). ",
@@ -602,7 +602,7 @@ server_de <- function(input, output, session, rv, logger) {
   )
 
   output$de_tmt_onearm_table <- DT::renderDT({
-    df <- tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df)
+    df <- tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5)
     req(!is.null(df), nrow(df) > 0L)
     DT::datatable(
       df,
@@ -622,7 +622,7 @@ server_de <- function(input, output, session, rv, logger) {
       # The reactive value persists across a switch to a non-TMT data source,
       # and this handler is reachable independently of the tab's visibility.
       df <- if (identical(de_rv$analysis_mode, "tmt"))
-              tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df) else NULL
+              tmt_low_coverage_display(de_rv$tmt_one_arm_df, de_rv$result_df, rv$tmt_limma_cache$advanced$min_valid_frac %||% 0.5) else NULL
       utils::write.csv(if (is.null(df)) data.frame() else df,
                        file, row.names = FALSE)
     }
@@ -693,14 +693,19 @@ server_de <- function(input, output, session, rv, logger) {
         # Recorded so an imported bundle reports the setting it was built with,
         # rather than whatever the current default happens to be.
         shared_peptides = cache$shared_peptide_stats$shared_peptide_handling %||%
-                          rv$lf_shared_peptides
+                          rv$lf_shared_peptides,
+        # OSMSS 4.0 (A8): the steps that made the summary, for the Script tab
+        step_log        = rv$lf_step_log
       )
       bundle$pca_thumbnail <- make_pca_thumbnail(bundle)
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
@@ -779,6 +784,7 @@ server_de <- function(input, output, session, rv, logger) {
       if (!is.null(bundle$cond_groups) && length(bundle$cond_groups) > 0)
         rv$lf_cond_groups <- bundle$cond_groups
       incProgress(0.7, detail = "Loading cache...")
+      rv$lf_step_log          <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
       rv$lf_master_cache      <- bundle$cache
       rv$lf_master_cache_meta <- meta
       rv$lf_cache_stale       <- FALSE
@@ -884,6 +890,7 @@ observeEvent(input$prerun_bait_confirm, {
     req(rv$pd_protein_headers)
     de_rv$plot_data   <- NULL
     de_rv$result_df   <- NULL
+    de_rv$gsea_from   <- NULL
     de_rv$protein_df  <- NULL
     logger("DE: Shared CSV data updated, columns auto-selected")
   })
@@ -1170,10 +1177,6 @@ observeEvent(input$prerun_bait_confirm, {
     active_cache  <- rv$tmt_limma_cache
     active_design <- as.integer(rv$tmt_limma_cache$design_option %||% rv$tmt_design_option %||% 1L)
     logger(paste0("[DE TMT] Invoking async TMT DE: ", cond_test, " vs ", cond_ref))
-    show_async_overlay(session,
-                       label  = paste0("TMT DE: ", cond_test, " vs ", cond_ref),
-                       detail = "Please wait...")
-    tmt_de_cancelled(FALSE)
     tmt_de_task$invoke(
       tmt_master_cache   = active_cache,
       design_opt         = active_design,
@@ -1208,26 +1211,38 @@ observeEvent(input$prerun_bait_confirm, {
     shinyjs::disable("de_run_btn")
     on.exit(shinyjs::enable("de_run_btn"), add = TRUE)
 
+    # OSMSS 4.0 (A8): step log ids. The summary in memory is the last of the
+    # summary steps that ran (covariates are attached at the wizard's Done).
+    .dia_de_id   <- paste0("de: ", cond_test, " vs ", cond_ref)
+    .dia_log_ids <- vapply(isolate(rv$dia_step_log)$steps %||% list(), `[[`, "", "id")
+    .dia_cache_step <- osmss_source_step(isolate(rv$dia_step_log), c("covariates", "advanced", "summarize"),
+                                         rv$dia_master_cache) %||% "summarize"
+
     prog_msg <- if (isTRUE(de_rv$dia_use_lod))
       "Running DIA DE (Perseus LOD + permutation FDR)..."
     else
       "Running DIA DE (limma)..."
     result <- withProgress(message = prog_msg, value = 0.2, {
       res <- tryCatch(
-        dia_limma_de(
-          cache            = rv$dia_master_cache,
-          cond_test        = cond_test,
-          cond_ref         = cond_ref,
-          batch_groups     = rv$dia_batch_groups,
-          batch_for_model  = isTRUE(rv$dia_batch_for_model),
-          subject_pairing  = rv$dia_subject_pairing,
-          factorial_design = rv$dia_factorial_design,
-          perseus_lod      = isTRUE(de_rv$dia_use_lod),
-          # all conditions in one model unless they differ clearly in variability
-          # (dia_fit_scope_guard(), threshold 1.5)
-          fit_all_groups   = "auto",
-          logger           = logger
-        ),
+        osmss_step(rv, "dia_step_log", .dia_de_id, "dia_limma_de",
+          args = list(
+            cache            = rv$dia_master_cache,
+            cond_test        = cond_test,
+            cond_ref         = cond_ref,
+            batch_groups     = rv$dia_batch_groups,
+            batch_for_model  = isTRUE(rv$dia_batch_for_model),
+            subject_pairing  = rv$dia_subject_pairing,
+            factorial_design = rv$dia_factorial_design,
+            perseus_lod      = isTRUE(de_rv$dia_use_lod),
+            # OSMSS 4.0: one limma model over all conditions (standard limma),
+            # unweighted unless the advanced settings ask for per-condition
+            # sample weights. Perseus LOD mode is a two-group Welch test and
+            # keeps the two compared conditions.
+            fit_all_groups    = !isTRUE(de_rv$dia_use_lod),
+            use_array_weights = !isTRUE(de_rv$dia_use_lod) &&
+                                isTRUE(rv$dia_master_cache$advanced$weights)),
+          from = list(cache = osmss_ref(.dia_cache_step)),
+          logger = logger),
         error = function(e) list(error = conditionMessage(e))
       )
       incProgress(0.8)
@@ -1237,6 +1252,9 @@ observeEvent(input$prerun_bait_confirm, {
     if (!is.null(result$error)) {
       showNotification(paste0("DE failed: ", result$error), type = "error"); return()
     }
+    de_rv$script_note   <- NULL
+    de_rv$script_target <- .dia_de_id   # the presence/absence step, when it runs, replaces this below
+    .de_gsea_from("dia_step_log", .dia_de_id, result$result_df)
 
     rdf <- result$result_df
     n_res <- nrow(rdf)
@@ -1347,13 +1365,19 @@ observeEvent(input$prerun_bait_confirm, {
       n_ref_samples            = result$n_ref_samples            %||% NA_integer_,
       max_missing_per_cond     = result$max_missing_per_cond     %||% NA_real_,
       knn_k                    = result$knn_k                    %||% NA_integer_,
+      knn_imputation           = isTRUE(result$knn_imputation),
       n_imputed                = result$n_imputed                %||% 0L,
       n_knn_rows               = result$n_knn_rows               %||% 0L,
       n_left_na                = result$n_left_na                %||% 0L,
       fit_all_groups           = isTRUE(result$fit_all_groups),
-      fit_scope_reason         = result$fit_scope_guard$reason    %||% NA_character_,
-      fit_scope_ratio          = result$fit_scope_guard$ratio     %||% NA_real_,
-      fit_scope_threshold      = result$fit_scope_guard$threshold %||% NA_real_,
+      array_weights_requested  = isTRUE(result$array_weights_requested),
+      array_weights_applied    = isTRUE(result$array_weights_applied),
+      array_weights_by_condition = result$array_weights_by_condition,
+      n_array_weights_failed   = result$n_array_weights_failed   %||% 0L,
+      covariates_used          = result$covariates_used,
+      covariates_dropped       = result$covariates_dropped,
+      imputation_method        = result$imputation_method %||% "none",
+      advanced                 = rv$dia_master_cache$advanced,
       n_conditions_fitted      = result$n_conditions_fitted      %||% NA_integer_,
       n_samples_fitted         = result$n_samples_fitted         %||% NA_integer_,
       n_sig         = .lod_n_sig,
@@ -1382,17 +1406,23 @@ observeEvent(input$prerun_bait_confirm, {
     } else {
       # tested_proteins = those that passed the 50% filter (i.e. rdf$Protein)
       nmar_df <- tryCatch(
-        dia_nmar_fisher(
-          cache           = rv$dia_master_cache,
-          cond_test       = cond_test,
-          cond_ref        = cond_ref,
-          tested_proteins = rdf$Protein,
-          cond_groups     = rv$dia_cond_groups,
-          logger          = logger
-        ),
+        osmss_step(rv, "dia_step_log", paste0("presence/absence: ", cond_test, " vs ", cond_ref),
+          "dia_nmar_fisher",
+          args = list(
+            cache           = rv$dia_master_cache,
+            cond_test       = cond_test,
+            cond_ref        = cond_ref,
+            tested_proteins = rdf$Protein,
+            cond_groups     = rv$dia_cond_groups),
+          from = list(cache = osmss_ref(.dia_cache_step),
+                      tested_proteins = osmss_ref(.dia_de_id, "result_df", "Protein")),
+          logger = logger),
         error = function(e) { logger(paste0("[NMAR] Error: ", e$message)); NULL }
       )
       de_rv$dia_nmar_result <- nmar_df
+      .pa_id <- paste0("presence/absence: ", cond_test, " vs ", cond_ref)
+      if (!is.null(nmar_df) && .pa_id %in% vapply(isolate(rv$dia_step_log)$steps %||% list(), `[[`, "", "id"))
+        de_rv$script_target <- .pa_id
       # Provenance was written above, before NMAR ran, so n_nmar was stale
       # (0 on first run, previous comparison's count thereafter). Correct it now.
       rv$provenance$de$n_nmar <- if (!is.null(nmar_df)) nrow(nmar_df) else 0L
@@ -1481,6 +1511,7 @@ observeEvent(input$prerun_bait_confirm, {
 
     # Reset previous results
     de_rv$result_df      <- NULL
+    de_rv$gsea_from      <- NULL
     de_rv$plot_data      <- NULL
     de_rv$highlight_gene <- NULL
     de_rv$raw_abund_df   <- NULL
@@ -1497,8 +1528,8 @@ observeEvent(input$prerun_bait_confirm, {
 
   # ===========================================================================
   # MODE CACHE (ProDA): Run ProDA DE from pre-built ProDA cache
-  # Async invoker: validation runs synchronously; heavy compute runs in
-  # proda_de_task (ExtendedTask). Results handled by the result observer.
+  # Validation runs here; the computation runs in proda_de_task
+  # (osmss_main_task). Results handled by the result observer.
   # ===========================================================================
   run_proda_from_cache <- function(cache) {
     .cc        <- .get_de_ctrl_cond()
@@ -1528,10 +1559,6 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
-    proda_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Running ProDA DE\u2026",
-                       "Fitting probabilistic dropout model")
 
     proda_de_task$invoke(
       cache                = cache,
@@ -1556,8 +1583,8 @@ observeEvent(input$prerun_bait_confirm, {
 
   # ---------------------------------------------------------------------------
   # run_saint_from_cache()
-  # Async invoker: validation + column resolution runs synchronously;
-  # heavy compute runs in saint_de_task (ExtendedTask).
+  # Validation + column resolution run here; the computation runs in
+  # saint_de_task (osmss_main_task).
   # ---------------------------------------------------------------------------
   run_saint_from_cache <- function(cache) {
     .cc        <- .get_de_ctrl_cond()
@@ -1633,41 +1660,32 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
-    # Subset + zero-variance filter (synchronous, fast)
-    protein_matrix <- cache$protein_matrix
-    all_cols  <- c(ctrl_cols, cond_cols)
-    avail     <- intersect(all_cols, colnames(protein_matrix))
-    if (length(avail) < length(all_cols)) {
-      missing <- setdiff(all_cols, colnames(protein_matrix))
-      showNotification(paste0("Columns not found in matrix: ",
-                               paste(missing, collapse = ", ")),
-                       type = "error")
-      return()
-    }
-    pm_sub   <- protein_matrix[, avail, drop = FALSE]
-    zero_var <- apply(pm_sub, 1, function(r) {
-      vals <- r[!is.na(r)]
-      length(vals) < 2
-    })
-    if (sum(!zero_var) < 5) {
-      showNotification("Too few variable proteins for SAINT analysis.", type = "error")
-      return()
-    }
-    # Build a trimmed cache with the filtered matrix for the worker
-    cache_sub <- cache
-    cache_sub$protein_matrix    <- pm_sub[!zero_var, , drop = FALSE]
-    cache_sub$pre_saint_input   <- nrow(pm_sub)
-    cache_sub$pre_saint_dropped <- sum(zero_var, na.rm = TRUE)
-
+    # SAINTexpress input (columns, proteins in >= 2 of them, bait removed,
+    # linear intensities): OSMSS 4.0 (A8) logs it as one step (saint_prepare_input,
+    # global.R), so the Script tab gives the data as they go to SAINTexpress
     if (identical(saint_de_task$status(), "running")) {
       showNotification("SAINTexpress is already running.", type = "warning")
       return()
     }
+    .saint_id <- paste0("saint input: ", cond_label, " vs ", ctrl_label)
+    st <- osmss_page_step(rv, "lf_dda", .saint_id, "saint_prepare_input",
+      args = list(cache = cache, ctrl_cols = ctrl_cols, cond_cols = cond_cols, bait_gene = bait_gene),
+      logger = logger)
+    prepared <- st$result
+    if (!is.null(prepared$error)) {
+      showNotification(prepared$error, type = "error")
+      return()
+    }
+    # Build a trimmed cache with the filtered matrix for the worker
+    cache_sub <- cache
+    cache_sub$protein_matrix    <- prepared$protein_matrix
+    cache_sub$pre_saint_input   <- prepared$n_input
+    cache_sub$pre_saint_dropped <- prepared$n_dropped
 
     logger(paste0("[SAINT] Running for bait=", bait_gene,
                   " ctrl=", ctrl_label, "(", length(ctrl_cols), " reps)",
                   " cond=", cond_label, "(", length(cond_cols), " reps)",
-                  " proteins=", sum(!zero_var)))
+                  " proteins=", nrow(prepared$protein_matrix)))
 
     # Resolve binary path and logs dir in main thread (absolute paths for worker)
     saint_bin  <- tryCatch(normalizePath(.saint_int_binary(), mustWork = FALSE),
@@ -1676,11 +1694,11 @@ observeEvent(input$prerun_bait_confirm, {
                            error = function(e) NULL)
     if (!dir.exists(logs_dir)) logs_dir <- NULL
 
-    saint_cancelled(FALSE)
-    show_async_overlay(session,
-                       "Running SAINTexpress\u2026",
-                       paste0("Bait: ", bait_gene))
 
+    # OSMSS 4.0 (A8): the script stops at the SAINTexpress input (SAINTexpress
+    # itself is an outside program, installed separately); the Script tab
+    # switches to it when SAINTexpress has run (result observer)
+    .saint_pending_script <<- st$id
     saint_de_task$invoke(
       cache             = cache_sub,
       ctrl_label        = ctrl_label,
@@ -1690,7 +1708,8 @@ observeEvent(input$prerun_bait_confirm, {
       bait_gene         = bait_gene,
       cond_groups       = isolate(rv$lf_cond_groups),
       saint_binary_path = saint_bin,
-      logs_dir          = logs_dir
+      logs_dir          = logs_dir,
+      prepared          = prepared
     )
   }
 
@@ -1707,20 +1726,7 @@ observeEvent(input$prerun_bait_confirm, {
   # Named in UI as: "Peptide-Level Background Z-Test (Iterative 3σ Clipping)"
   # ===========================================================================
 
-  .calc_sigma_clip_sd <- function(x, sigma = 3, max_iter = 10) {
-    x  <- x[!is.na(x)]
-    mu <- median(x)
-    s  <- sd(x)
-    for (i in seq_len(max_iter)) {
-      keep <- abs(x - mu) < sigma * s
-      ns   <- sd(x[keep])
-      nm   <- median(x[keep])
-      if (abs(s - ns) < 1e-4) { s <- ns; break }
-      s  <- ns
-      mu <- nm
-    }
-    s
-  }
+  # .calc_sigma_clip_sd(): global.R, with lf_background_ztest()
 
   run_welch_from_cache <- function(cache, ctrl_override = NULL, cond_override = NULL) {
     # Use explicitly-passed labels (captured at dispatch time) when available;
@@ -1763,6 +1769,7 @@ observeEvent(input$prerun_bait_confirm, {
     has_peptides <- length(pep_hdr_idx) > 0
 
     if (!has_peptides) {
+      flag <- rv$lf_rep_quality_flag %||% rv$lf_master_cache_meta$rep_quality_flag
       showModal(modalDialog(
         title = tags$span(icon("triangle-exclamation"), " Peptide Data Required"),
         tagList(
@@ -1799,222 +1806,27 @@ observeEvent(input$prerun_bait_confirm, {
       return()
     }
 
+    .bz_ok <- FALSE
     withProgress(message = "DE Analysis \u2014 Peptide-Level Background Z-Test...", value = 0, {
       incProgress(0.10, detail = "Selecting group columns...")
 
-      ctrl_samps <- design_df$sample_name[design_df$condition == ctrl_label]
-      cond_samps <- design_df$sample_name[design_df$condition == cond_label]
-      ctrl_samps <- intersect(ctrl_samps, colnames(protein_matrix))
-      cond_samps <- intersect(cond_samps, colnames(protein_matrix))
-
-      ctrl_mat <- protein_matrix[, ctrl_samps, drop = FALSE]  # log2 normalized values
-      cond_mat <- protein_matrix[, cond_samps, drop = FALSE]
-      proteins   <- rownames(protein_matrix)
-      n_proteins <- length(proteins)
-
-      incProgress(0.20, detail = "Parsing peptide-level data...")
-      logger(paste0("[BgZ] Parsing peptides from nested CSV (",
-                    length(all_lines), " lines)"))
-
-      # ── Parse peptide table from nested PD CSV ──────────────────────────────
-      all_nested_idx <- grep("^,", all_lines)
-      pep_data_idx   <- setdiff(all_nested_idx, pep_hdr_idx)
-      pep_block      <- paste(c(all_lines[pep_hdr_idx[1]], all_lines[pep_data_idx]),
-                              collapse = "\n")
-      pep_df <- tryCatch(
-        read.csv(text = pep_block, header = TRUE, stringsAsFactors = FALSE,
-                 check.names = FALSE, na.strings = c("", "NA")),
-        error = function(e) { logger(paste0("[BgZ] Peptide parse error: ", e$message)); NULL }
-      )
-      if (is.null(pep_df) || nrow(pep_df) < 5) {
-        showNotification("Peptide data parse error.", type = "error"); return()
-      }
-      logger(paste0("[BgZ] Parsed ", nrow(pep_df), " peptides"))
-
-      # ── Map peptide abundance columns to ctrl/cond ──────────────────────────
-      pep_cn       <- colnames(pep_df)
-      master_col   <- grep("Master Protein Accessions", pep_cn, value = TRUE)[1]
-      # Match by sample name (ctrl_samps/cond_samps are column names in protein_matrix
-      # which use short names; peptide CSV uses full "Abundance: F1: ..." style)
-      # Strategy: match any column whose name contains the sample name as a substring
-      find_pep_cols <- function(samp_names) {
-        cols <- character(0)
-        for (sn in samp_names) {
-          # exact match first, then substring
-          m <- pep_cn[pep_cn == sn]
-          if (!length(m)) m <- pep_cn[grep(sn, pep_cn, fixed = TRUE)]
-          if (!length(m)) m <- pep_cn[grep(paste0("\\b", sn, "\\b"), pep_cn)]
-          if (length(m)) cols <- c(cols, m[1])
-        }
-        cols
-      }
-      # Also try matching by "F<n>" run tag embedded in column names
-      design_ctrl <- design_df[design_df$condition == ctrl_label, ]
-      design_cond <- design_df[design_df$condition == cond_label, ]
-
-      # Extract run IDs from design (e.g. "F1", "F3", "F5")
-      run_tag_ctrl <- design_ctrl$run_id %||% design_ctrl$sample_name
-      run_tag_cond <- design_cond$run_id %||% design_cond$sample_name
-
-      # Build ctrl/cond abundance columns in peptide data
-      build_pep_abund_cols <- function(run_tags) {
-        abund_pep_all <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
-        abund_pep_all <- abund_pep_all[!grepl("ratio|p-value|variability|normalized|grouped|count",
-                                               abund_pep_all, ignore.case = TRUE)]
-        matched <- character(0)
-        for (tag in run_tags) {
-          m <- abund_pep_all[grep(paste0("\\b", tag, "\\b"), abund_pep_all)]
-          if (!length(m)) m <- abund_pep_all[grep(tag, abund_pep_all, fixed = TRUE)]
-          if (length(m)) matched <- c(matched, m[1])
-        }
-        matched
-      }
-
-      ctrl_cols_pep <- build_pep_abund_cols(run_tag_ctrl)
-      cond_cols_pep <- build_pep_abund_cols(run_tag_cond)
-
-      # Fallback: use protein matrix column names directly if they exist in peptide CSV
-      if (!length(ctrl_cols_pep)) ctrl_cols_pep <- find_pep_cols(ctrl_samps)
-      if (!length(cond_cols_pep)) cond_cols_pep <- find_pep_cols(cond_samps)
-
-      if (!length(ctrl_cols_pep) || !length(cond_cols_pep)) {
-        # Last-resort: auto-assign first n_ctrl / n_cond abundance cols in peptide CSV
-        abund_fallback <- pep_cn[grep("^Abundance:", pep_cn, ignore.case = TRUE)]
-        abund_fallback <- abund_fallback[!grepl("ratio|p-value|variability|normalized|grouped|count",
-                                                abund_fallback, ignore.case = TRUE)]
-        if (length(abund_fallback) >= length(ctrl_samps) + length(cond_samps)) {
-          ctrl_cols_pep <- abund_fallback[seq_len(length(ctrl_samps))]
-          cond_cols_pep <- abund_fallback[seq_len(length(cond_samps)) + length(ctrl_samps)]
-          logger("[BgZ] Peptide column fallback: using positional assignment")
-        } else {
-          showNotification(
-            "Cannot map condition groups to peptide abundance columns. Upload a full PD nested export.",
-            type = "error", duration = 12)
-          return()
-        }
-      }
-
-      logger(paste0("[BgZ] Peptide ctrl cols: ", paste(ctrl_cols_pep, collapse = ", ")))
-      logger(paste0("[BgZ] Peptide cond cols: ", paste(cond_cols_pep, collapse = ", ")))
-
-      incProgress(0.35, detail = "Computing per-peptide log2 fold-changes...")
-
-      # ── Per-peptide log2 FC (valid pairs only  -" no imputation) ──────────────
-      pep_ctrl_mat <- log2(matrix(as.numeric(unlist(pep_df[, ctrl_cols_pep, drop = FALSE])),
-                                  ncol = length(ctrl_cols_pep)))
-      pep_cond_mat <- log2(matrix(as.numeric(unlist(pep_df[, cond_cols_pep, drop = FALSE])),
-                                  ncol = length(cond_cols_pep)))
-
-      pep_ctrl_mean <- rowMeans(pep_ctrl_mat, na.rm = TRUE)
-      pep_cond_mean <- rowMeans(pep_cond_mat, na.rm = TRUE)
-      pep_ctrl_mean[rowSums(!is.na(pep_ctrl_mat)) == 0] <- NA
-      pep_cond_mean[rowSums(!is.na(pep_cond_mat)) == 0] <- NA
-
-      # Valid peptide: must have at least 1 obs in BOTH groups
-      pep_log2fc <- pep_cond_mean - pep_ctrl_mean
-      valid_pep  <- !is.na(pep_log2fc)
-      logger(paste0("[BgZ] Valid paired peptides: ", sum(valid_pep), " / ", nrow(pep_df)))
-
-      if (sum(valid_pep) < 20) {
-        showNotification(
-          paste0("Only ", sum(valid_pep), " peptides have valid observations in both groups. ",
-                 "Background z-test requires \u226520 paired peptides."),
-          type = "error", duration = 10)
+      # OSMSS 4.0 (A8): one logged step (lf_background_ztest, global.R)
+      .ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+      .de_id <- paste0("de: ", cond_label, " vs ", ctrl_label)
+      bz <- osmss_step(rv, "lf_step_log", .de_id, "lf_background_ztest",
+        args = list(cache = cache, pd_lines = all_lines, ctrl_label = ctrl_label, cond_label = cond_label),
+        from = list(cache    = osmss_ref(osmss_source_step(isolate(rv$lf_step_log), c("gene names", "finish"), cache) %||% "finish"),
+                    pd_lines = osmss_ref("read", "pd_raw_lines")),
+        logger = logger)
+      if (!isTRUE(bz$success)) {
+        showNotification(bz$error, type = "error", duration = 12)
         return()
       }
-
-      # ── Background SD via iterative 3σ clipping ─────────────────────────────
-      incProgress(0.50, detail = "Estimating background variance (3\u03c3 clipping)...")
-      bg_sd <- .calc_sigma_clip_sd(pep_log2fc[valid_pep], sigma = 3)
-      logger(paste0("[BgZ] Background SD (3\u03c3 clipped): ", round(bg_sd, 4)))
-
-      # ── Roll up to protein level ─────────────────────────────────────────────
-      incProgress(0.60, detail = "Rolling up to protein level...")
-      pep_protein <- sub(";.*", "", trimws(pep_df[[master_col]]))
-
-      n_pep_valid  <- integer(n_proteins)
-      log2fc_vec   <- rep(NA_real_, n_proteins)
-      for (i in seq_len(n_proteins)) {
-        rows <- pep_protein == proteins[i] & valid_pep
-        n_pep_valid[i] <- sum(rows)
-        if (n_pep_valid[i] > 0)
-          log2fc_vec[i] <- mean(pep_log2fc[rows], na.rm = TRUE)
-      }
-
-      # ── Z-test and BH correction ─────────────────────────────────────────────
-      incProgress(0.70, detail = "Applying Benjamini-Hochberg correction...")
-      se_vec   <- bg_sd / sqrt(pmax(n_pep_valid, 1L))
-      z_vec    <- log2fc_vec / se_vec
-      pval_vec <- 2 * pnorm(-abs(z_vec))
-      pval_vec[n_pep_valid == 0] <- NA
-
-      adj_pval_vec <- rep(NA_real_, n_proteins)
-      valid_p      <- which(!is.na(pval_vec))
-      if (length(valid_p) > 0)
-        adj_pval_vec[valid_p] <- p.adjust(pval_vec[valid_p], method = "BH")
-
-      # For protein-level FC display: also compute directly from protein matrix
-      # (normalized, use as a consistent FC estimate for the volcano)
-      ctrl_mean_vec <- rowMeans(ctrl_mat, na.rm = TRUE)
-      cond_mean_vec <- rowMeans(cond_mat, na.rm = TRUE)
-      ctrl_n_vec    <- rowSums(!is.na(ctrl_mat))
-      cond_n_vec    <- rowSums(!is.na(cond_mat))
-      # Prefer peptide-level FC (more observations), fall back to protein-level
-      log2fc_vec    <- ifelse(!is.na(log2fc_vec), log2fc_vec,
-                              cond_mean_vec - ctrl_mean_vec)
-
-      incProgress(0.80, detail = "Assembling results...")
-
-      avg_intensity <- rowMeans(cbind(ctrl_mat, cond_mat), na.rm = TRUE)
-      gene_vec      <- acc_to_gene[proteins]
-      gene_vec[is.na(gene_vec)] <- proteins[is.na(gene_vec)]
-
-      ctrl_rep_df <- as.data.frame(ctrl_mat)
-      colnames(ctrl_rep_df) <- paste0("Ctrl_Rep", seq_len(ncol(ctrl_rep_df)))
-      ctrl_rep_df$Accession <- proteins
-      cond_rep_df <- as.data.frame(cond_mat)
-      colnames(cond_rep_df) <- paste0("Cond_Rep", seq_len(ncol(cond_rep_df)))
-      cond_rep_df$Accession <- proteins
-
-      result_df <- data.frame(
-        GeneName     = gene_vec,
-        Accession    = proteins,
-        AvgIntensity = round(avg_intensity, 3),
-        Log2FC       = round(log2fc_vec, 4),
-        NPeptides    = n_pep_valid,
-        CtrlDetected = paste0(ctrl_n_vec, "/", length(ctrl_samps)),
-        CondDetected = paste0(cond_n_vec, "/", length(cond_samps)),
-        AdjPvalue    = round(adj_pval_vec, 6),
-        RawPvalue    = round(pval_vec, 6),
-        stringsAsFactors = FALSE
-      )
-
-      result_df <- merge(result_df, ctrl_rep_df, by = "Accession", all.x = TRUE)
-      result_df <- merge(result_df, cond_rep_df, by = "Accession", all.x = TRUE)
-
-      col_order <- c("GeneName", "Accession", "AvgIntensity", "Log2FC", "NPeptides",
-                     sort(grep("^Ctrl_Rep|^Cond_Rep", colnames(result_df), value = TRUE)),
-                     "CtrlDetected", "CondDetected", "AdjPvalue", "RawPvalue")
-      col_order  <- intersect(col_order, colnames(result_df))
-      result_df  <- result_df[, col_order, drop = FALSE]
-      # Most significant first (untested proteins last), larger effect breaking ties
-      result_df  <- result_df[order(result_df$AdjPvalue, -abs(result_df$Log2FC),
-                                    na.last = TRUE), ]
-      rownames(result_df) <- NULL
-
-      plot_df <- data.frame(
-        Accession    = result_df$Accession,
-        GeneName     = result_df$GeneName,
-        FC_linear    = 2 ^ result_df$Log2FC,
-        Log2FC       = result_df$Log2FC,
-        AdjPValue    = result_df$AdjPvalue,
-        NegLog10P    = -log10(pmax(result_df$AdjPvalue, .Machine$double.xmin)),
-        IsCapped     = FALSE,
-        IsImputed    = FALSE,
-        AvgIntensity = result_df$AvgIntensity,
-        stringsAsFactors = FALSE
-      )
-      plot_df$NegLog10P[is.na(result_df$AdjPvalue)] <- 0
+      .bz_ok <- TRUE
+      result_df <- bz$result_df; plot_df <- bz$plot_data; bg_sd <- bz$background_sd
+      valid_pep <- rep(TRUE, bz$n_peptides_used)   # count, for the provenance below
+      de_rv$script_target <- .de_id; de_rv$script_note <- NULL
+      .de_gsea_from("lf_step_log", .de_id, bz$result_df)
 
       de_rv$result_df     <- result_df
       de_rv$plot_data     <- plot_df
@@ -2071,6 +1883,8 @@ observeEvent(input$prerun_bait_confirm, {
       )
     })
 
+    # return() above only leaves withProgress: no completion message after a failure
+    if (!.bz_ok) return()
     n_sig <- sum(!is.na(de_rv$result_df$AdjPvalue) & de_rv$result_df$AdjPvalue < 0.05,
                  na.rm = TRUE)
     batch_note <- if (!is.null(rv$lf_batch_groups) && length(rv$lf_batch_groups) > 0)
@@ -2106,19 +1920,14 @@ observeEvent(input$prerun_bait_confirm, {
       type = "message", duration = NULL, id = "de_proda_summ_wait"
     )
 
+    sres <- NULL   # stays NULL when the matrix build fails (return() below leaves only withProgress)
     withProgress(message = "ProDA \u2014 Building Protein Matrix...", value = 0, {
       incProgress(0.1, detail = "Extracting protein-level data...")
 
-      mat_result <- build_proda_protein_matrix(
-        rv          = rv,
-        cond_groups = grps,
-        # See the wizard call site: %||% guards NULL only, and this value can
-        # arrive as NA_character_ from a bundle exported on a non-peptide route.
-        shared_peptides = { .sp <- rv$lf_shared_peptides
-                            if (length(.sp) != 1L || is.na(.sp) ||
-                                !nzchar(.sp)) "unique_only" else .sp },
-        logger      = logger
-      )
+      # OSMSS 4.0 (A8): the same logged steps as the upload wizard (read,
+      # wizard choices, protein matrix, summarize, finish), so the Script tab
+      # gives this analysis too.
+      mat_result <- lf_build_matrix_logged(rv, grps, logger)
       if (!is.null(mat_result$error)) {
         removeNotification(id = "de_proda_summ_wait")
         showNotification(mat_result$error, type = "error", duration = 12)
@@ -2127,51 +1936,39 @@ observeEvent(input$prerun_bait_confirm, {
 
       incProgress(0.4, detail = "Normalising and building ProDA cache...")
 
-      cache_result <- lf_core_summarization_proda(
-        protein_matrix = mat_result$protein_matrix,
-        design_df      = mat_result$design_df,
-        acc_to_gene    = mat_result$acc_to_gene,
-        ip_sub         = ip_sub,
-        igg_conditions = igg_conds %||% character(0),
-        ebn_ref_vector = NULL,
-        # FALSE only for input normalized upstream (FragPipe/IonQuant, per fragpipe.workflow)
-        apply_normalization = lf_apply_normalization_effective(rv),
-        logger         = logger
-      )
+      .ids <- vapply(isolate(rv$lf_step_log)$steps %||% list(), `[[`, "", "id")
+      .agg <- mat_result$aggregation_method %||% mat_result$input_route %||% "robustSummary"
+      sres <- osmss_step(rv, "lf_step_log", "summarize", "compute_lf_summarization",
+        args = list(mode = "proda", protein_matrix = mat_result$protein_matrix,
+                    design_df = mat_result$design_df, acc_to_gene = mat_result$acc_to_gene,
+                    aggregation_method = .agg, genes_from_data = isTRUE(mat_result$genes_from_data),
+                    ip_sub = ip_sub, igg_conditions = igg_conds %||% character(0), skip_impute = FALSE,
+                    # FALSE only for input normalized upstream (FragPipe/IonQuant, per fragpipe.workflow)
+                    apply_normalization = lf_apply_normalization_effective(rv)),
+        from = if ("protein matrix" %in% .ids) list(protein_matrix = osmss_ref("protein matrix", "protein_matrix"),
+                                                    design_df      = osmss_ref("protein matrix", "design_df"),
+                                                    acc_to_gene    = osmss_ref("protein matrix", "acc_to_gene")) else list(),
+        logger = logger)
       incProgress(0.9, detail = "Done!")
     })
 
     removeNotification(id = "de_proda_summ_wait")
 
-    if (!is.null(cache_result$error)) {
-      showNotification(cache_result$error, type = "error", duration = 12)
+    if (is.null(sres)) return()
+    if (!isTRUE(sres$success)) {
+      showNotification(sres$error %||% "Summarization failed.", type = "error", duration = 12)
       return()
     }
 
-    # Carry aggregation route from build step into cache (used by provenance)
-    cache_result$aggregation_method <-
-      mat_result$input_route %||% "robustSummary"
-
-    # MaxQuant route stats (quant type, contaminant counts, gene source)
-    if (!is.null(mat_result$mq_stats))
-      cache_result$mq_stats <- mat_result$mq_stats
-
-    # Same for shared-peptide stats on the peptide-aggregating route. Left NULL
-    # on routes that aggregate no peptides, so the renderer stays silent there.
-    if (!is.null(mat_result$shared_peptide_handling) &&
-        !is.na(mat_result$shared_peptide_handling))
-      cache_result$shared_peptide_stats <- list(
-        shared_peptide_handling     = mat_result$shared_peptide_handling,
-        n_peptides_total            = mat_result$n_peptides_total,
-        n_peptides_shared           = mat_result$n_peptides_shared,
-        n_peptides_removed_shared   = mat_result$n_peptides_removed_shared,
-        shared_detection_method     = mat_result$shared_detection_method,
-        shared_detection_applicable = mat_result$shared_detection_applicable,
-        n_peptides_razor_assigned             = mat_result$n_peptides_razor_assigned,
-        n_peptides_dropped_no_unique_evidence = mat_result$n_peptides_dropped_no_unique_evidence,
-        razor_basis                           = mat_result$razor_basis)
-
-    # Store in shared cache (ProDA format)
+    # Covariates, advanced settings, shared-peptide stats and route details
+    # (aggregation route, MaxQuant stats), as the wizard attaches them.
+    cache_result <- osmss_step(rv, "lf_step_log", "finish", "lf_finish_summary",
+      args = list(summary = sres$result, covariates = rv$lf_covariates, advanced = rv$lf_advanced,
+                  shared_peptide_stats = lf_shared_peptide_stats(mat_result),
+                  build_meta = list(aggregation_method = .agg, mq_stats = mat_result$mq_stats,
+                                    norm_software = rv$wizard_search_program,
+                                    fragpipe_settings = rv$lf_fp_workflow)),
+      from = list(summary = osmss_ref("summarize", "result")), logger = logger)
     rv$lf_master_cache <- cache_result
     rv$lf_master_cache_meta <- list(
       pipeline    = pipeline,
@@ -3244,6 +3041,22 @@ observeEvent(input$prerun_bait_confirm, {
   })
   outputOptions(output, "de_nmar_download_ready", suspendWhenHidden = FALSE)
 
+  # Label-free proDA: proteins left out by the advanced-settings cutoff (not tested)
+  .proda_removed_df <- reactive({
+    if (!identical(de_rv$analysis_mode, "proda")) return(NULL)
+    df <- de_rv$proda_adv_removed
+    if (is.null(df) || !nrow(df)) NULL else df
+  })
+  output$de_proda_removed_ready <- reactive(!is.null(.proda_removed_df()))
+  outputOptions(output, "de_proda_removed_ready", suspendWhenHidden = FALSE)
+  output$de_download_proda_removed <- downloadHandler(
+    filename = function() paste0("DE_not_tested_cutoff_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    content  = function(file) {
+      df <- .proda_removed_df()
+      if (is.null(df)) df <- data.frame(Note = "No protein was left out by the cutoff.")
+      utils::write.csv(df, file, row.names = FALSE, na = "")
+    })
+
   output$de_download_nmar <- downloadHandler(
     filename = function() {
       .safe <- function(x) gsub("[^A-Za-z0-9_.-]+", "_", x %||% "")
@@ -3262,6 +3075,7 @@ observeEvent(input$prerun_bait_confirm, {
       # Fisher BH is applied within this set only, independent of the limma
       # table (see de_download_csv), so the family travels with the export.
       out_df$FDR_family <- "nmar_fisher"
+      out_df$Use        <- "hypothesis generation (proteins selected by their missing values)"
 
       # Per-sample abundances the Fisher test counted detections from
       # (NA = not detected), test samples first, after a blank separator.
@@ -3307,6 +3121,44 @@ observeEvent(input$prerun_bait_confirm, {
   # Metric: signed pi-score = sign(Log2FC) * |Log2FC| * -log10(adj. p), all modes
   # (adj. p = BH for ProDA/limma, BFDR for SAINT)
   # ===========================================================================
+  # Run GSEA directly on the current DE results: hand the same ranked list as
+  # the .rnk download to the GSEA page (server_gsea.R reads rv$gsea_incoming)
+  # and open that page. The person still chooses the gene-set collection there.
+  observeEvent(input$de_send_to_gsea, {
+    rl <- de_gsea_ranked_list(de_rv$result_df)
+    if (is.null(rl)) {
+      showNotification("Run the differential expression analysis first.", type = "warning")
+      return()
+    }
+    # The comparison that was run, as recorded with the result (not the current
+    # drop-downs, which may have changed since): DIA and TMT record a
+    # "test vs ref" label, label-free routes cond_group/ctrl_group.
+    .pde <- isolate(rv$provenance$de)
+    cmp <- if (length(.pde$comparison) == 1 && !is.na(.pde$comparison) && nzchar(.pde$comparison)) {
+      .pde$comparison
+    } else if (length(.pde$cond_group) == 1 && length(.pde$ctrl_group) == 1) {
+      paste0(.pde$cond_group, " vs ", .pde$ctrl_group)
+    } else if (!is.null(de_rv$cond_test) && !is.null(de_rv$cond_ref)) {
+      paste0(de_rv$cond_test, " vs ", de_rv$cond_ref)
+    } else {
+      paste0(isolate(input$de_cond_group) %||% "condition", " vs ",
+             isolate(input$de_ctrl_group) %||% "control")
+    }
+    # OSMSS 4.0 (A8): logged after the DE step it comes from, when there is one
+    .gf <- de_rv$gsea_from; .gstep <- NULL
+    if (!is.null(.gf) && .gf$id %in% vapply(isolate(rv[[.gf$key]])$steps %||% list(), `[[`, "", "id")) {
+      .rid <- sub("^de: ", "gsea ranked list: ", .gf$id)
+      rl <- osmss_step(rv, .gf$key, .rid, "de_gsea_ranked_list", args = list(df = .gf$df),
+                       from = list(df = osmss_ref(.gf$id, "result_df")), logger = logger)
+      .gstep <- list(key = .gf$key, ranked_id = .rid, gsea_id = sub("^de: ", "gsea: ", .gf$id))
+    }
+    rv$gsea_incoming <- list(ranked_vec = rl, run = Sys.time(), step = .gstep,
+                             label = paste0("Differential expression results (", cmp,
+                                            "), ranked by signed \u03c0-score"))
+    logger(paste0("DE GSEA: sent ", length(rl), " ranked genes to the GSEA page (", cmp, ")"))
+    shinyjs::runjs("$('.nav-menu-item[data-tab=\"GSEA Analysis\"]').first().click();")
+  })
+
   output$de_download_rnk <- downloadHandler(
     filename = function() {
       bait <- if (is.null(de_rv$bait_name)) "analysis" else de_rv$bait_name
@@ -3314,28 +3166,11 @@ observeEvent(input$prerun_bait_confirm, {
     },
     content = function(file) {
       req(de_rv$result_df)
-      df <- de_rv$result_df
-
-      # Signed ranking metric: fold change x significance (pi-score), every mode.
-      # PiScore is |Log2FC| * -log10(adj. p) where the engine provides it
-      # (ProDA, SAINT, welch); otherwise it is computed the same way here.
-      pi <- if (!is.null(df$PiScore)) df$PiScore else
-            abs(df$log2FC %||% df$Log2FC) *
-              (-log10(pmax(df$adj.pvalue %||% df$AdjPvalue %||% df$AdjPValue, 1e-300)))
-      df$RankMetric <- sign(df$log2FC %||% df$Log2FC) * pi
-
-      # Normalise gene-name column
-      if (is.null(df$GeneName) && !is.null(df$Gene)) df$GeneName <- df$Gene
-
-      # Keep only rows with valid gene names
-      df <- df[!is.na(df$GeneName) & nchar(trimws(df$GeneName)) > 0, ]
-
-      # Deduplicate gene names: keep the row with the highest absolute score
-      df <- df[order(-abs(df$RankMetric)), ]
-      df <- df[!duplicated(df$GeneName), ]
-
-      # Sort descending by rank metric (GSEA convention)
-      df <- df[order(-df$RankMetric), ]
+      # Signed pi-score ranking: de_gsea_ranked_list() in global.R, shared with
+      # the "Run GSEA on these results" button below.
+      rl <- de_gsea_ranked_list(de_rv$result_df)
+      req(rl)
+      df <- data.frame(GeneName = names(rl), RankMetric = unname(rl))
 
       # Write tab-delimited, no header
       write.table(

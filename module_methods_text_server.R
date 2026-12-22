@@ -369,7 +369,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
         # R version
         if (.has(env$r_version)) {
           sentences <- c(sentences, glue::glue(
-            "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+            "All analyses were conducted in R (v{env$r_version})."
           ))
         }
 
@@ -437,7 +437,10 @@ methodsTextServer <- function(id, provenance, section = "de") {
         # normalization_source: "user", or the file it was read from (report.log.txt / fragpipe.workflow)
         g_from_log <- !is.null(g) && .has(g$normalization_source) && !identical(g$normalization_source, "user")
         g_log_file <- if (g_from_log && identical(g$normalization_source, "fragpipe.workflow"))
-                        "FragPipe’s fragpipe.workflow" else "DIA-NN’s log, report.log.txt"
+                        "FragPipe’s fragpipe.workflow"
+                      else if (g_from_log && identical(g$normalization_source, "setup.txt"))
+                        "Spectronaut’s settings file (.setup.txt)"
+                      else "DIA-NN’s log, report.log.txt"
         g_export   <- if (identical(g_software, "DIA-NN"))
                         paste0(" protein-group matrix (report.pg_matrix.tsv",
                                if (!is.null(g) && .has(g$run_within)) paste0("; DIA-NN run within ", g$run_within),
@@ -450,6 +453,12 @@ methodsTextServer <- function(id, provenance, section = "de") {
         else "Zero values were set to missing and intensities were log2-transformed. "
         g_filter_sent <- if (identical(g_software, "DIA-NN"))
           " DIA-NN filters this matrix at 1% protein-group FDR."
+        else if (!is.null(g) && .has(g$protein_q_experiment) && !is.na(g$protein_q_experiment))
+          paste0(" Spectronaut’s settings file records a protein-group Q-value cutoff of ", g$protein_q_experiment,
+                 " across the experiment and ", g$protein_q_run, " per run",
+                 if (.has(g$upstream_imputation) && !identical(tolower(g$upstream_imputation), "none"))
+                   paste0("; missing values were imputed in Spectronaut (", g$upstream_imputation, ")")
+                 else "; no imputation was applied in Spectronaut", ".")
         else if (!is.null(g) && isTRUE(g$qvalue_filtered))
           " The export was reported by the user as having protein-group Q-value filtering (< 0.01) applied upstream."
         else ""
@@ -463,7 +472,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
           paste0(" Before summarization, per-run medians of the ", as.integer(g$norm_check_n_complete),
                  " proteins quantified in every run were compared between replicate runs of each ",
                  "condition (SD ", formatC(as.numeric(g$norm_check_within_sd), format = "f", digits = 3),
-                 " log2; values of 0.02 or less are consistent with cross-run normalized input).")
+                 " log2; values of 0.02 or less are consistent with cross-run normalized input).",
+                 if (isTRUE(g$norm_check_bend_flagged))
+                   paste0(" Replicate runs also differed in an intensity-dependent way (run-to-reference offsets ",
+                          "across intensity fifths, bend ", formatC(as.numeric(g$norm_check_bend), format = "f", digits = 3),
+                          " log2), which median centering does not remove.") else "")
         } else ""
         norm_sent <- if (!is.null(g) && isFALSE(g$normalization_applied)) paste0(
           "Protein group quantities were taken from the ", g_sw_ver,
@@ -484,7 +497,11 @@ methodsTextServer <- function(id, provenance, section = "de") {
           "Protein group quantities were taken from the ", g_sw_ver,
           g_export, g_via, ". ", g_log_sent,
           if (g_from_log)
-            paste0("According to ", g_log_file, ", DIA-NN cross-run normalization was switched off (--no-norm).", chk_sent, " ")
+            paste0("According to ", g_log_file, ", ",
+                   switch(g$normalization_source,
+                     setup.txt          = "Spectronaut cross-run normalization was switched off.",
+                     fragpipe.workflow  = "cross-run normalization was switched off in the FragPipe workflow.",
+                     "DIA-NN cross-run normalization was switched off (--no-norm)."), chk_sent, " ")
           else if (!is.null(g) && isFALSE(g$input_normalized_upstream))
             paste0("The user reported that cross-run normalization had not been applied in ", g_software, ".", chk_sent, " ")
           else "",
@@ -515,7 +532,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
         prefilter_sent <- if (!is.na(g_in) && !is.na(g_out)) {
           paste0(
             "The input file contained ", g_in, " protein groups; ", g_out,
-            " were retained after requiring at least 50% valid values in at least one ",
+            " were retained after requiring at least ", round(100 * as.numeric(g$prefilter_frac %||% 0.5)),
+            "% valid values in at least one ",
             "condition group across the full experiment. Proteins failing this global ",
             "filter were excluded from all downstream analysis, including the ",
             "presence/absence analysis described below.",
@@ -538,7 +556,8 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "(s0\u2009=\u20090.1, following Perseus defaults). ",
             "Significance was determined by permutation-based FDR (250 label permutations; ",
             "the expected false-positive count at each threshold was taken as the median ",
-            "null count across permutations), rather than by analytical p-value adjustment."
+            "null count across permutations), rather than by analytical p-value adjustment.",
+            covariate_methods_sentence(NULL, de$covariates_dropped)
           )
         } else {
           .k          <- de$knn_k %||% NA
@@ -574,7 +593,14 @@ methodsTextServer <- function(id, provenance, section = "de") {
                      " within either condition (",
                      .n_imp, " values across ", .n_rows, " proteins). ")
             else "",
-            if (.n_na > 0L)
+            if (identical(de$imputation_method, "minprob"))
+              paste0("Missing values among the tested proteins were imputed by ", PERS_IMPUTE_TEXT,
+                     " (", .n_imp, " values; advanced setting, see below). ")
+            else if (identical(de$knn_imputation, FALSE))
+              paste0("No imputation was performed: missing values",
+                     if (.n_na > 0L) paste0(" (", .n_na, " among the tested proteins)") else "",
+                     " were retained, and limma fitted each protein on its observed values only. ")
+            else if (.n_na > 0L)
               paste0("The remaining ", .n_na, " missing values were not imputed; ",
                      "limma fits each protein on its available observations. ")
             else "",
@@ -584,8 +610,35 @@ methodsTextServer <- function(id, provenance, section = "de") {
             "variance moderation (eBayes with trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE) and ",
             "Benjamini\u2013Hochberg p-value adjustment. The trend\u2009=\u2009TRUE option explicitly models the ",
             "mean-intensity variance relationship common in label-free mass spectrometry data.",
-            # Model scope (dia_fit_scope_guard(); absent in results from before 2026-10-04)
-            if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
+            # Model scope. OSMSS 4.0+: always all conditions, unweighted unless the
+            # advanced setting asks for per-condition weights (array_weights_applied
+            # present on every 4.0 result). Results from 3.1 carry
+            # fit_scope_reason from the former 1.5-fold rule and keep that text.
+            if (!is.null(de$array_weights_applied) && isTRUE(de$fit_all_groups)) {
+              .aw <- de$array_weights_by_condition
+              .aw <- .aw[!is.na(.aw)]
+              paste0(
+                if (isTRUE(as.integer(de$n_conditions_fitted) > 2L))
+                  paste0(" A single linear model was fitted across all ", de$n_conditions_fitted,
+                         " conditions (", de$n_samples_fitted, " samples) and the comparison was extracted as a ",
+                         "contrast, so all conditions contributed to the residual variance and its empirical Bayes prior. ")
+                else
+                  paste0(" One linear model was fitted to the two conditions (", de$n_samples_fitted, " samples). "),
+                if (isTRUE(de$array_weights_applied))
+                  paste0("Sample weights were estimated per condition with limma::arrayWeights ",
+                         "(var.group = condition) and applied to the fit, so a condition with higher ",
+                         "variability contributes less to the pooled estimate",
+                         if (length(.aw) > 0)
+                           paste0(" (weights: ", paste0(names(.aw), " ", formatC(as.numeric(.aw), format = "f", digits = 2),
+                                                        collapse = ", "), ")") else "",
+                         " (advanced setting).")
+                else if (isTRUE(de$array_weights_requested))
+                  paste0("Per-condition sample weights were requested (advanced setting) but could not be ",
+                         "estimated (they need at least 50 proteins quantified in every sample and a usable ",
+                         "estimate), so the fit was unweighted.")
+                else
+                  "Every sample was weighted equally (standard, unweighted limma fit).")
+            } else if (.has(de$fit_scope_reason) && !is.na(de$fit_scope_reason)) {
               .ratio <- if (.has(de$fit_scope_ratio) && !is.na(de$fit_scope_ratio))
                           formatC(as.numeric(de$fit_scope_ratio), format = "f", digits = 2) else NULL
               .thr   <- de$fit_scope_threshold %||% 1.5
@@ -604,19 +657,32 @@ methodsTextServer <- function(id, provenance, section = "de") {
                 "")
             } else "",
             if (is_paired) " A within-subject paired design was accommodated using limma::duplicateCorrelation." else "",
-            if (is_batch)  " Batch effects were included as a fixed covariate in the limma design matrix." else ""
+            if (is_batch)  " Batch effects were included as a fixed covariate in the limma design matrix." else "",
+            covariate_methods_sentence(de$covariates_used, de$covariates_dropped),
+            advanced_methods_sentence(
+              { .a <- de$advanced; if (isTRUE(de$perseus_lod)) .a$imputation <- NULL; .a },
+              n_imputed = if (identical(de$imputation_method, "minprob")) as.integer(de$n_imputed %||% 0L) else NULL)
           )
         }
 
+        # Advanced settings in Perseus LOD mode (normalization and cutoff; LOD has its own imputation)
+        if (is_lod) {
+          .lod_adv <- advanced_methods_sentence({ .a <- de$advanced; .a$imputation <- NULL; .a$min_valid_frac <- NULL; .a$weights <- NULL; .a })
+          if (isTRUE(de$advanced$weights))
+            .lod_adv <- paste0(.lod_adv, " The advanced setting for per-condition sample weights does not apply to this two-group test and was not used.")
+          if (nzchar(.lod_adv)) lod_impute_sent <- paste0(lod_impute_sent, .lod_adv)
+        }
         nmar_sent <- if (!is_lod && as.integer(n_nmar %||% 0L) > 0L) {
           paste0(
-            as.integer(n_nmar), " proteins that failed the 50% detection filter were ",
+            as.integer(n_nmar), " proteins that failed the ", round(100 * (de$min_valid_frac %||% 0.5)),
+            "% detection filter were ",
             "excluded from limma and subjected to a presence/absence analysis using ",
             "Fisher\u2019s exact test (Benjamini\u2013Hochberg corrected) to determine whether ",
             "their absence pattern was non-random (NMAR); ",
             "Fisher p-values were corrected within this excluded set only. This correction ",
             "is independent of the correction applied to the limma-tested set, so no joint ",
             "false discovery rate is claimed across the two sets. ",
+            "Because these proteins were selected for this analysis by their missing values, and the test is applied to those same detection counts, the Fisher p-values are conditional on that selection; they are reported for hypothesis generation, not as confirmatory tests. ",
             if (length(de$fisher_has_power) > 0 && !is.na(de$fisher_has_power)) {
               if (isFALSE(de$fisher_has_power))
                 paste0("At this replicate count the smallest attainable two-sided Fisher ",
@@ -684,7 +750,7 @@ methodsTextServer <- function(id, provenance, section = "de") {
 
         if (.has(env$r_version))
           text_out <- paste(text_out,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ")."))
+            paste0("All analyses were conducted in R (v", env$r_version, ")."))
 
         return(list(
           text      = trimws(text_out),
@@ -1050,6 +1116,16 @@ methodsTextServer <- function(id, provenance, section = "de") {
           )
           sentences <- c(sentences, subj_sent)
         }
+        # Covariates (OSMSS 4.0)
+        .cvs <- covariate_methods_sentence(de$covariates_used, de$covariates_dropped, engine = "proDA")
+        if (nzchar(.cvs)) {
+          if (length(de$covariates_used) && isTRUE(as.integer(de$n_test_welch_t %||% 0L) > 0L))
+            .cvs <- paste0(.cvs, " Proteins that proDA could not fit and that were tested with Welch's t-test ",
+                           "instead (", as.integer(de$n_test_welch_t), ") are not adjusted for covariates.")
+          sentences <- c(sentences, trimws(.cvs))
+        }
+        .advs <- advanced_methods_sentence(de$advanced, n_cutoff_removed = de$n_adv_cutoff_removed)
+        if (nzchar(.advs)) sentences <- c(sentences, trimws(.advs))
 
         # Factorial design notation
         if (isTRUE(de$factorial_enabled)) {
@@ -1136,7 +1212,7 @@ caution."))
         # R version
         if (.has(env$r_version)) {
           sentences <- c(sentences, glue::glue(
-            "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+            "All analyses were conducted in R (v{env$r_version})."
           ))
         }
 
@@ -1271,7 +1347,7 @@ caution."))
       # --- 9. R version ---
       if (.has(env$r_version)) {
         sentences <- c(sentences, glue::glue(
-          "All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."
+          "All analyses were conducted in R (v{env$r_version})."
         ))
       }
 
@@ -1346,6 +1422,9 @@ caution."))
           "values reflect the log\u2082-transformed intensities used for SAINT scoring ",
           "(SAINTexpress incorporates its own internal normalisation model)."
         )
+        # Display correction (batch, covariates): applied to every protein PCA, SAINT included
+        .pcs_saint <- pca_correction_sentence(pc$batch_corrected, pc$covariates_removed)
+        if (nzchar(.pcs_saint)) sentences <- c(sentences, .pcs_saint)
         sentences <- c(sentences, paste0(
           "Data were submitted to prcomp with centering (mean subtracted) and no ",
           "unit-variance scaling",
@@ -1357,7 +1436,7 @@ caution."))
         ))
         if (.has(env$r_version))
           sentences <- c(sentences,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ").")
+            paste0("All analyses were conducted in R (v", env$r_version, ").")
           )
         return(list(
           text      = paste(sentences, collapse = " "),
@@ -1487,6 +1566,10 @@ only\u2014proteins quantified in every sample",
           "prcomp and contribute to the component loadings."))
       }
 
+      # Display correction (batch, covariates)
+      .pcs <- pca_correction_sentence(pc$batch_corrected, pc$covariates_removed)
+      if (nzchar(.pcs)) sentences <- c(sentences, .pcs)
+
       # 6. PCA settings
       settings <- c(
         if (length(pc$centering) > 0 && !is.na(pc$centering))
@@ -1511,7 +1594,7 @@ only\u2014proteins quantified in every sample",
 
       # 8. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -1661,7 +1744,7 @@ identifiers."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -1720,12 +1803,15 @@ identifiers."))
         }
         sentences <- c(sentences, paste0(
           "Rows were scaled by ", row_sc, ". ",
-          "Columns were ordered by ", col_cl, " clustering. ",
+          switch(col_cl,
+            grouped = "Columns were grouped by experimental condition. ",
+            manual  = "Columns were ordered manually by the user. ",
+            paste0("Columns were ordered by ", col_cl, " clustering. ")),
           "Conditions displayed: ", conds, "."
         ))
         if (.has(env$r_version))
           sentences <- c(sentences,
-            paste0("All analyses were conducted", if (.has(env$osmss_version)) paste0(" with OSMSS (v", env$osmss_version, ")") else "", " in R (v", env$r_version, ").")
+            paste0("All analyses were conducted in R (v", env$r_version, ").")
           )
         return(list(
           text      = paste(sentences, collapse = " "),
@@ -1839,14 +1925,17 @@ identifiers."))
       # fabricated cells no longer enter the model that estimates the batch
       # coefficients. The position is recorded in provenance so old and new
       # runs can be told apart.
+      if (isTRUE(hm$batch_not_separable))
+        sentences <- c(sentences, paste0("Batch could not be separated from condition (each batch contained ",
+          "samples of a single condition), so no batch correction was applied to the heatmap."))
       .hm_pbn <- suppressWarnings(as.integer(hm$prebatch_n_imputed %||% NA))
       .hm_pbp <- hm$prebatch_imputation_position %||% NA_character_
       if (!is.na(.hm_pbn) && .hm_pbn > 0) {
         sentences <- c(sentences, if (identical(.hm_pbp,
                                                "after_batch_correction")) {
           paste0(
-            "Batch correction was computed from the observed values only; ",
-            "limma::removeBatchEffect estimates each protein from the samples ",
+            "Batch correction was computed from the observed values only, with condition ",
+            "membership kept in the design; limma::removeBatchEffect estimates each protein from the samples ",
             "in which it was quantified, so no values were substituted ",
             "beforehand. Afterwards, for display purposes only, the ",
             format(.hm_pbn, big.mark = ","), " remaining missing value",
@@ -1918,7 +2007,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = ebn_list_below,
@@ -1940,7 +2029,8 @@ hierarchical clustering distance only."))
 
       # 1. Overview
       sentences <- c(sentences,
-        "Single-shot rank fold-change analysis was performed on Proteome Discoverer abundance data."
+        "Single-shot rank fold-change analysis was performed on Proteome Discoverer abundance data.",
+        pd_conf_filter_sentence(rfc$pd_confidence)
       )
 
       # 2. Conditions & FC method
@@ -1996,7 +2086,7 @@ hierarchical clustering distance only."))
 
       # 6. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2019,7 +2109,7 @@ hierarchical clustering distance only."))
       algo <- if (.has(tr$clustering_method)) tr$clustering_method else "fuzzy c-means (e1071::cmeans)"
       sentences <- c(sentences, glue::glue(
         "Single-shot protein abundance trends were analyzed using {algo} as implemented in the R package e1071."
-      ))
+      ), pd_conf_filter_sentence(tr$pd_confidence))
 
       # 2. Cluster count & fuzzifier
       has_k <- length(tr$n_clusters) > 0 && !is.na(tr$n_clusters)
@@ -2068,7 +2158,7 @@ hierarchical clustering distance only."))
 
       # 7. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2171,6 +2261,8 @@ hierarchical clustering distance only."))
 
       # Channels marked "Exclude" in the design grid (never in the matrix).
       excl_sent <- tmt_excluded_sentence(tv$excluded_channels %||% character(0))
+      # Proteome Discoverer High-confidence protein filter (applied at upload)
+      conf_sent <- pd_conf_filter_sentence(tv$pd_confidence)
 
       # Normalization description (depends on route and design)
       norm_desc <- if (identical(as.integer(design_opt), 2L)) {
@@ -2270,7 +2362,15 @@ hierarchical clustering distance only."))
       # Each route has its own failure mechanism: per-plex k-NN failure within
       # plexes, a channel over the colmax limit globally.
       .route_failed <- if (isTRUE(tv$within_plex_knn)) .n_pfail > 0L else .n_cmax > 0L
-      impute_sent <- if (.route_failed && !is.na(.n_imp_eff) && .n_imp_eff == 0L) {
+      # OSMSS 4.0+: imputation is off unless the person turned it on. Results made
+      # before (no knn_imputation field) keep the descriptions below.
+      impute_sent <- if (identical(tv$route_imputation, "minprob")) {
+        paste0("Missing values among the proteins that passed the coverage filter were imputed by ",
+               PERS_IMPUTE_TEXT, " once for the whole experiment (advanced setting, see below).")
+      } else if (identical(tv$knn_imputation, FALSE)) {
+        paste0("No imputation was performed. Missing values were retained, and limma fitted ",
+               "each protein that passed the coverage filter on its observed values only.")
+      } else if (.route_failed && !is.na(.n_imp_eff) && .n_imp_eff == 0L) {
         if (isTRUE(tv$within_plex_knn))
           paste0("Imputation by k-nearest neighbours was attempted but not performed: ",
                  "the computation failed for ", .n_pfail, " plex",
@@ -2368,15 +2468,18 @@ hierarchical clustering distance only."))
 
       filter_sent <- if (isTRUE(tv$global_filter_applied)) {
         paste0(.plexcov_sent, "Missingness filtering was applied in two stages. First, before any ",
-               "comparison was selected, proteins were required to have at least 50% valid ",
+               "comparison was selected, proteins were required to have at least ",
+               round(100 * (tv$advanced$min_valid_frac %||% 0.5)), "% valid ",
                "measurements in at least one condition",
                if (!is.na(.n_gf)) paste0(" (", .n_gf, " proteins retained)") else "",
                "; this fixes a single protein set for every comparison, so that the ",
-               "empirical Bayes prior, the imputed values and the fitted protein set do ",
+               "empirical Bayes prior", if (identical(tv$knn_imputation, FALSE) && !identical(tv$route_imputation, "minprob")) "" else ", the imputed values",
+               " and the fitted protein set do ",
                "not depend on which contrast is tested. No further filtering was applied ",
                "for the comparison reported here: every protein in that set entered the ",
                "model, and the requested contrast was extracted from it. Proteins with at ",
-               "least 50% valid measurements in only one of the two compared conditions ",
+               "least ", round(100 * (tv$advanced$min_valid_frac %||% 0.5)),
+               "% valid measurements in only one of the two compared conditions ",
                "were flagged as low coverage but tested normally",
                if (!is.na(.n_oa)) paste0(" (", .n_oa, " proteins)") else "",
                "; their limited evidence is reflected in a larger standard error and in ",
@@ -2418,7 +2521,7 @@ hierarchical clustering distance only."))
           paste0(" (", as.integer(tv$df_residual), " residual df per protein)") else "",
         ", and assumes a common residual variance across conditions. ",
         if (isTRUE(tv$array_weights_applied))
-          paste0("That assumption was not left unchecked: sample weights were estimated ",
+          paste0("As an advanced setting, sample weights were estimated ",
                  "per condition with limma::arrayWeights (var.group = condition) and ",
                  "applied to the fit, so a condition with higher residual variance ",
                  "contributes proportionally less to the pooled estimate",
@@ -2431,7 +2534,10 @@ hierarchical clustering distance only."))
                           "median residual standard deviation was ",
                           signif(as.numeric(tv$residual_var_ratio), 3), ". ")
                  else ". ")
-        else "",
+        else if (isTRUE(tv$array_weights_requested))
+          paste0("Per-condition sample weights were requested (advanced setting) but could not be ",
+                 "estimated, so every sample was weighted equally. ")
+        else "Every sample was weighted equally (standard, unweighted limma fit). ",
         "Variance was moderated ",
         "by empirical Bayes with a mean-intensity trend and robust estimation (eBayes: ",
         "trend\u2009=\u2009TRUE, robust\u2009=\u2009TRUE), followed by Benjamini\u2013Hochberg FDR correction ",
@@ -2461,6 +2567,7 @@ hierarchical clustering distance only."))
         sentences <- c(sentences,
           glue::glue("Differential expression analysis was performed on protein-level TMT reporter ion intensities from {design_desc}."),
           excl_sent,
+          conf_sent,
           "Raw abundances were log2-transformed (zero and non-positive values were replaced with NA prior to transformation).",
           norm_desc,
           filter_sent,
@@ -2468,7 +2575,12 @@ hierarchical clustering distance only."))
           if (identical(as.integer(design_opt), 3L))
             plex_covariate_str
           else character(0),
-          model_sent
+          model_sent,
+          { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) },
+          { .advs <- advanced_methods_sentence(tv$advanced,
+              n_imputed = if (identical(tv$route_imputation, "minprob")) as.integer(tv$n_values_imputed_global %||% 0L) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else character(0) }
         )
       } else {
         # limma_qf (peptide/PSM aggregation route)
@@ -2606,6 +2718,7 @@ hierarchical clustering distance only."))
         sentences <- c(sentences,
           glue::glue("Differential expression analysis was performed on TMT reporter ion intensities from {design_desc}."),
           excl_sent,
+          conf_sent,
           glue::glue("{data_lvl_cap}-level data were used as input, taken from raw reporter ion ",
                      "abundance columns; Proteome Discoverer's pre-scaled abundance columns were ",
                      "not used, as they are already normalised.{interf_str}"),
@@ -2625,7 +2738,12 @@ hierarchical clustering distance only."))
           if (identical(as.integer(design_opt), 3L))
             plex_covariate_str
           else character(0),
-          model_sent
+          model_sent,
+          { .cvs <- covariate_methods_sentence(tv$covariates_used, tv$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else character(0) },
+          { .advs <- advanced_methods_sentence(tv$advanced,
+              n_imputed = if (identical(tv$route_imputation, "minprob")) as.integer(tv$n_values_imputed_global %||% 0L) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else character(0) }
         )
       }
 
@@ -2657,7 +2775,7 @@ hierarchical clustering distance only."))
       }
       if (.has(env$r_version)) {
         sentences <- c(sentences,
-          glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+          glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2771,7 +2889,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2818,6 +2936,8 @@ hierarchical clustering distance only."))
           "Inter-plex batch effects were removed prior to PCA using limma::removeBatchEffect, with condition membership as a design covariate."
         )
       }
+      if (length(tp$covariates_removed))
+        sentences <- c(sentences, pca_correction_sentence(FALSE, tp$covariates_removed))
 
       # 5. PCA settings
       sentences <- c(sentences,
@@ -2851,7 +2971,7 @@ hierarchical clustering distance only."))
 
       # 9. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -2968,6 +3088,8 @@ hierarchical clustering distance only."))
       # 7. Clustering
       row_clust_str <- if (.has(th$row_clustering)) th$row_clustering else "hierarchical (ward.D2, euclidean)"
       col_clust_str <- if (.has(th$col_clustering)) th$col_clustering else "hierarchical (ward.D2, euclidean)"
+      if (identical(col_clust_str, "grouped")) col_clust_str <- "grouping by experimental condition"
+      if (identical(col_clust_str, "manual"))  col_clust_str <- "an order set manually by the user"
       sentences <- c(sentences, glue::glue(
         "Row (protein) clustering used {row_clust_str}; column (sample/condition) ordering used {col_clust_str}."
       ))
@@ -2990,7 +3112,7 @@ hierarchical clustering distance only."))
 
       # 10. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3156,7 +3278,7 @@ hierarchical clustering distance only."))
             "Phosphopeptide intensities were summed per site per sample before log2 transformation. ",
             "Both the phospho-enriched and global protein matrices were independently subjected to column-wise median centering. ",
             "Sites with fewer than 2 valid values in all conditions were excluded. ",
-            "Missing values were imputed using minimum-probability (MinProb) imputation: values were drawn from a ",
+            "Missing values were imputed by left-censored imputation as in Perseus: values were drawn from a ",
             "per-column downshifted Gaussian (center: column mean \u2212 1.8\u00d7SD; width: 0.3\u00d7SD), following the Perseus convention. ",
             "Stoichiometric adjustment was performed per sample as: adj = log\u2082(phospho) \u2212 log\u2082(protein). ",
             "Differential expression was tested using limma eBayes(trend=TRUE, robust=TRUE) with Benjamini-Hochberg FDR correction."
@@ -3193,7 +3315,7 @@ hierarchical clustering distance only."))
 
       # 8. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3303,7 +3425,7 @@ hierarchical clustering distance only."))
 
       # 11. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3403,7 +3525,7 @@ hierarchical clustering distance only."))
 
       # 10. R version
       if (.has(env$r_version)) {
-        sentences <- c(sentences, glue::glue("All analyses were conducted{if (.has(env$osmss_version)) paste0(' with OSMSS (v', env$osmss_version, ')') else ''} in R (v{env$r_version})."))
+        sentences <- c(sentences, glue::glue("All analyses were conducted in R (v{env$r_version})."))
       }
 
       list(text = paste(sentences, collapse = " "), ebn_list = NULL,
@@ -3429,8 +3551,7 @@ hierarchical clustering distance only."))
       n_s   <- as.integer(p$n_samples)
       pc1v  <- if (.has(p$pc1_var)) round(p$pc1_var, 1) else "?"
       pc2v  <- if (.has(p$pc2_var)) round(p$pc2_var, 1) else "?"
-      batch_str <- if (isTRUE(p$batch_corrected))
-        " Batch effects were removed for visualization using limma::removeBatchEffect()." else ""
+      batch_str <- pca_correction_sentence(p$batch_corrected, p$covariates_removed)
 
       sentences <- c(
         glue::glue(
@@ -3533,7 +3654,15 @@ hierarchical clustering distance only."))
           .row_clustered <- .row_clustered &&
             !grepl("^none", h$row_clustering %||% "hierarchical (ward.D2, euclidean)")
           .col_manual <- identical(h$col_clustering %||% "", "manual")
-          if (.row_clustered && .col_manual)
+          .col_grouped <- identical(h$col_clustering %||% "", "grouped")
+          if (.row_clustered && .col_grouped)
+            paste0("Rows were ordered by hierarchical clustering (Ward.D2 linkage on ",
+                   "Euclidean distance), for display ordering only; columns were ",
+                   "grouped by experimental condition.")
+          else if (.col_grouped)
+            paste0("Too few rows were displayed for row clustering, so rows are shown in ",
+                   "their original order; columns were grouped by experimental condition.")
+          else if (.row_clustered && .col_manual)
             paste0("Rows were ordered by hierarchical clustering (Ward.D2 linkage on ",
                    "Euclidean distance); column order was set manually by the user.")
           else if (.row_clustered)
@@ -3691,7 +3820,7 @@ hierarchical clustering distance only."))
           ),
           glue::glue(
             "Missing values in both the PTM and global protein matrices were imputed ",
-            "independently using the Perseus MinProb method: for each sample column, values ",
+            "independently by left-censored imputation as in Perseus: for each sample column, values ",
             "were drawn from a Gaussian distribution with mean = column_mean \u2212 1.8 \u00d7 column_SD ",
             "and SD = 0.3 \u00d7 column_SD (random seed 42). This models left-censored (MNAR) ",
             "missingness expected from DDA acquisition."
@@ -3703,8 +3832,21 @@ hierarchical clustering distance only."))
             "the PTM.CollapseKey column; shared-peptide sites were expanded per protein group."
           ),
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",
             "moderation with robust = TRUE throughout. An intensity-variance trend ",
@@ -3790,6 +3932,10 @@ hierarchical clustering distance only."))
             "."
           ),
           tmt_excluded_sentence(t$excluded_channels %||% character(0)),
+          {
+            .cs <- pd_conf_filter_sentence(t$pd_confidence)
+            if (!is.null(.cs)) sub("^Only proteins", "In the global (unenriched) protein files, only proteins", .cs)
+          },
           if (!is.null(.n_pep_in) && identical(.pep_basis, "qvalue"))
             glue::glue(
               "Peptide groups were filtered on identification confidence using the Proteome ",
@@ -4008,10 +4154,11 @@ hierarchical clustering distance only."))
               else "",
               ". The threshold is a flat count and is not scaled by the replicate number. A fold ",
               "change requires both arms; sites meeting the threshold in only one condition are ",
-              "excluded from the model and assessed instead for a non-random detection pattern by Fisher's exact test on detected / not-detected counts."
+              "excluded from the model and assessed instead for a non-random detection pattern by Fisher's exact test on detected / not-detected counts; ",
+              "because the sites were selected by their missing values, these p-values are reported for hypothesis generation, not as confirmatory tests."
             )
           else NULL,
-          if (identical(.imp_scp, "none"))
+          if (identical(.imp_scp, "none") && !identical(pd$advanced$imputation, "minprob"))
             glue::glue(
               "No missing-value imputation was performed on any of the three matrices. All models ",
               "were fitted on the observed values only, so a site contributes to a coefficient ",
@@ -4052,8 +4199,21 @@ hierarchical clustering distance only."))
             )
           else NULL,
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           glue::glue(
             "Differential analysis was performed with limma (v{lm_v}). Linear models were fitted ",
             "by lmFit and moderated by empirical Bayes with robust = TRUE throughout, at limma's ",
@@ -4328,7 +4488,23 @@ hierarchical clustering distance only."))
               "."
             )
           else NULL,
-          glue::glue(
+          if (!is.null(.n_nmar) && .n_nmar > 0L)
+            glue::glue(
+              "Sites that failed this filter in the compared conditions ({.n_nmar} site{if (.n_nmar == 1L) '' else 's'}) ",
+              "were assessed instead for a non-random detection pattern by Fisher's exact test on detected / ",
+              "not-detected counts, corrected by the Benjamini-Hochberg procedure within that set only; ",
+              "because the sites were selected by their missing values, these p-values are reported for ",
+              "hypothesis generation, not as confirmatory tests."
+            )
+          else NULL,
+          if (identical(pd$advanced$imputation, "minprob"))
+            paste0("Missing values in the absolute phosphosite", if (.ptm_only) "" else " and global protein",
+                   " matrices were imputed by left-censored imputation as in Perseus (advanced setting, see below); ",
+                   "the sites adjusted to their protein were fitted on observed values only.")
+          else if (identical(pd$knn_imputation, FALSE))
+            paste0("No imputation was performed: missing values were retained and every model ",
+                   "was fitted by limma on the observed values only.")
+          else glue::glue(
             if (.ptm_only) "Missing values in the absolute phosphosite matrix were imputed by "
             else "Missing values in the absolute phosphosite and global protein matrices were imputed by ",
             "k-nearest neighbours (impute::impute.knn, k = 10, colmax = 0.8, maxp = Inf, seed 42)",
@@ -4407,8 +4583,21 @@ hierarchical clustering distance only."))
             "correction was applied across the three result tables or across comparisons."
           ),
           if (paired)
-            "A paired experimental design was accounted for using limma::duplicateCorrelation()."
+            paste0("A paired experimental design was accounted for using limma::duplicateCorrelation()",
+                   if (length(pd$pairing_fallback))
+                     paste0(", except in the ", paste(pd$pairing_fallback, collapse = " and "),
+                            " model", if (length(pd$pairing_fallback) > 1L) "s" else "",
+                            ", where no usable within-subject correlation could be estimated, so that fit was unpaired")
+                   else "", ".")
           else NULL,
+          { .cvs <- covariate_methods_sentence(pd$covariates_used, pd$covariates_dropped)
+            if (nzchar(.cvs)) trimws(.cvs) else NULL },
+          { .scs <- ptm_model_scope_sentence(pd)
+            if (nzchar(.scs)) .scs else NULL },
+          { .advs <- advanced_methods_sentence(pd$advanced,
+              n_imputed = if (identical(pd$advanced$imputation, "minprob"))
+                sum(as.integer(c(pd$n_minprob_unadjusted, pd$n_minprob_protein)), na.rm = TRUE) else NULL)
+            if (nzchar(.advs)) trimws(.advs) else NULL },
           if (.ptm_only)
             glue::glue(
               "Differential analysis was performed with limma (v{lm_v}) using empirical Bayes ",
@@ -4452,7 +4641,7 @@ hierarchical clustering distance only."))
                  else if (is_tmt_pd_tr) "TMT Proteome Discoverer"
                  else "DIA Spectronaut"
       imp_note <- if (is_dda)
-        " Missing values were imputed using MinProb (Perseus-style downshifted Gaussian) prior to stoichiometric adjustment."
+        " Missing values were imputed by left-censored imputation as in Perseus (down-shifted normal distribution) prior to stoichiometric adjustment."
       else ""
       # PTM-only mode: the absolute PTM matrix is clustered (no global proteome)
       ptm_only <- identical(t$ptm_mode, "ptm_only")
@@ -4569,7 +4758,7 @@ hierarchical clustering distance only."))
                  else if (is_tmt_pd) "TMT Proteome Discoverer dataset"
                  else "DIA Spectronaut dataset"
       quant_lbl <- if (is_dda)
-        "log2 site intensities (per-sample sum, MinProb-imputed)"
+        "log2 site intensities (per-sample sum, left-censored imputation)"
       else if (is_tmt_pd)
         "log2 site abundances (peptide-group reporter-ion intensities summed within each site and channel)"
       else
@@ -4704,19 +4893,41 @@ hierarchical clustering distance only."))
 
       main_text <- result$text
       ebn_list  <- result$ebn_list
+      # OSMSS 4.0: every methods text opens by naming OSMSS, its version and where
+      # to get it (osmss_citation_sentence(), global.R); the closing sentence then
+      # names only R.
+      .cite_first <- osmss_citation_sentence(prov$env$osmss_version %||% OSMSS_VERSION)
+      .lsv <- prov$loaded_summary_version
+      .lsv_here <- is.list(.lsv) && (if (identical(.lsv$kind, "ptm")) grepl("ptm", sec)
+                                     else !grepl("ptm", sec) && !sec %in% c("rank_fc", "trends"))
+      if (.lsv_here)
+        .cite_first <- paste0(.cite_first, " The summarized data were reopened from an experiment saved with ",
+                              if (identical(.lsv$version, "before 4.0")) "an OSMSS version before 4.0"
+                              else paste0("OSMSS ", .lsv$version),
+                              "; the upload and summarization steps below were run by that version.")
 
       # For DE: prepend global context sentence
       if (sec == "de") {
         global_text <- NULL
         g <- prov$global
-        if (!is.null(g) && length(g$input_filename) > 0 && nzchar(g$input_filename)) {
+        # prov$global is written by the label-free uploads only and is not
+        # cleared when a DIA or TMT dataset is loaded later in the session, so
+        # it would describe the wrong file there. DIA and TMT write their own
+        # input sentences.
+        .de_src <- c(prov$de$source %||% "", prov$de$analysis_mode %||% "")
+        if (!is.null(g) && length(g$input_filename) > 0 && nzchar(g$input_filename) &&
+            !any(.de_src %in% c("dia", "tmt"))) {
           global_text <- glue::glue(
             "Protein-level quantification data was exported from {g$input_software_source} ",
             "(\"{g$input_filename}\", {as.integer(g$total_initial_proteins)} proteins)."
           )
+          global_text <- paste(c(global_text, pd_conf_filter_sentence(g$pd_confidence)),
+                               collapse = " ")
         }
         main_text <- paste(c(global_text, main_text), collapse = " ")
       }
+
+      main_text <- paste(.cite_first, main_text)
 
       # Build UI elements
       ui_elements <- list(tags$p(main_text))

@@ -77,34 +77,31 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     "wizard_modal_open", "wizard_step", "wizard_reachable_steps",
     "wizard_search_program", "wizard_data_level", "wizard_data_levels_raw",
     "shared_peptides",
-    "flat_dfs", "flat_names", "flat_n_files", "flat_mappings", "flat_current_idx"))
+    "flat_dfs", "flat_names", "flat_n_files", "flat_mappings", "flat_current_idx", "flat_paths"))
 
   # TMT summarization async task -----------------------------------------------
-  tmt_wiz_task <- ExtendedTask$new(function(
+  tmt_wiz_task <- osmss_main_task(label = "Summarizing TMT data\u2026", fun = function(
       route, files, annotation_map, design_opt, wizard_data_level, rv_snapshot,
       shared_peptides, apply_centering = TRUE) {
-    promises::future_promise({
-      compute_tmt_summarization(
-        route             = route,
-        files             = files,
-        annotation_map    = annotation_map,
-        design_opt        = design_opt,
-        wizard_data_level = wizard_data_level,
-        shared_peptides   = shared_peptides,
-        rv_snapshot       = rv_snapshot,
-        apply_centering   = apply_centering
-      )
-    }, seed = TRUE)
+    {
+      # OSMSS 4.0 (A8): logged when the read was
+      osmss_step(rv, "tmt_step_log", "summarize", "compute_tmt_summarization",
+        args = list(
+          route             = route,
+          files             = files,
+          annotation_map    = annotation_map,
+          design_opt        = design_opt,
+          wizard_data_level = wizard_data_level,
+          shared_peptides   = shared_peptides,
+          rv_snapshot       = rv_snapshot,
+          apply_centering   = apply_centering),
+        from = list(files = osmss_ref("read")))
+    }
   })
-  tmt_wiz_cancelled <- reactiveVal(FALSE)
 
   # TMT wizard summarization result observer -----------------------------------
   observeEvent(tmt_wiz_task$result(), {
     hide_async_overlay(session)
-    if (isTRUE(tmt_wiz_cancelled())) {
-      tmt_wiz_cancelled(FALSE)
-      return()
-    }
     res <- tmt_wiz_task$result()
     for (msg in res$messages %||% character(0)) {
       showNotification(msg, type = "warning", duration = 8)
@@ -118,11 +115,15 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     route  <- res$route
     # Channel-normalization answer and data check (step 6), carried in the cache
     # so the DE provenance and the methods text can report them.
-    .pn <- tmt_upl_rv$pending_norm
-    if (!is.null(.pn)) for (.k in names(.pn)) result[[.k]] <- .pn[[.k]]
     # Channels left out at the design step (not in annotation_map): reported in
     # the methods text, and kept with the cache so an exported bundle carries them.
-    result$excluded_channels <- tmt_upl_rv$excluded_channels %||% character(0)
+    # OSMSS 4.0: advanced settings (normalization choice applied now).
+    # OSMSS 4.0 (A8): one logged step, tmt_finish_summary().
+    result <- osmss_step(rv, "tmt_step_log", "finish", "tmt_finish_summary",
+      args = list(summary = result, norm_answer = tmt_upl_rv$pending_norm,
+                  excluded_channels = tmt_upl_rv$excluded_channels %||% character(0),
+                  advanced = tmt_adv$get()),
+      from = list(summary = osmss_ref("summarize", "result")), logger = logger)
     tmt_upl_rv$limma_cache   <- result
     rv$tmt_limma_cache       <- result
     tmt_upl_rv$conditions    <- result$conditions
@@ -132,26 +133,12 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # Trend Clusters, Heatmap, and PCA modules — which still use the legacy
     # MSstatsTMT-style structure — work without modification.
     {
-      ann_mc     <- result$annotation_map
-      pm_mc      <- result$protein_matrix
-      bio_ann_mc <- ann_mc[!is.na(ann_mc$Condition) &
-                             !ann_mc$Condition %in% "Norm", , drop = FALSE]
-      shared_mc  <- intersect(bio_ann_mc$ColumnName, colnames(pm_mc))
-      if (length(shared_mc) > 0) {
-        pld_mc <- do.call(rbind, lapply(shared_mc, function(ch) {
-          row_mc <- bio_ann_mc[bio_ann_mc$ColumnName == ch, , drop = FALSE]
-          data.frame(
-            Protein      = rownames(pm_mc),
-            Condition    = row_mc$Condition,
-            BioReplicate = row_mc$BioReplicate,
-            Abundance    = pm_mc[, ch],
-            Run          = row_mc$Mixture,   # plex ID — used for batch correction
-            stringsAsFactors = FALSE
-          )
-        }))
+      # tmt_protein_level_data() (global.R): the same table Trend Clusters builds
+      pld_mc <- tmt_protein_level_data(result)
+      if (!is.null(pld_mc)) {
         rv$tmt_master_cache        <- list(ProteinLevelData = pld_mc)
         rv$tmt_master_cache_design <- result$design_option
-        rv$tmt_master_cache_ann    <- ann_mc
+        rv$tmt_master_cache_ann    <- result$annotation_map
       }
     }
     label <- switch(route,
@@ -167,16 +154,6 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
   # TMT upload summarization result observer (removed — MSstatsTMT sidebar path deprecated)
   # This observer was bound to the legacy tmt_upload_task (MSstatsTMT-only).
   # The wizard tmt_wiz_task observer above handles all current routes.
-
-  # TMT cancel observers -------------------------------------------------------
-  observeEvent(rv$async_cancel_requested, {
-    if (isTRUE(rv$async_cancel_requested)) {
-      if (identical(tmt_wiz_task$status(), "running")) {
-        tmt_wiz_cancelled(TRUE)
-        rv$async_cancel_requested <- FALSE
-      }
-    }
-  })
 
   # =========================================================================
   # HELPERS
@@ -227,6 +204,7 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       f1 <- parsed_files[[1]]
       rv$pd_protein_headers  <- f1$headers
       rv$pd_raw_lines        <- f1$all_lines
+      rv$pd_raw_path         <- NULL   # set by the PD upload below (flat files have none)
       rv$pd_protein_line_idx <- f1$protein_idx
       rv$pd_ratio_cols       <- f1$ratio_cols
       rv$pd_pval_cols        <- f1$pval_cols
@@ -283,11 +261,15 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     if (isTRUE(input$tmt_upload_input_format == "flat_peptide")) {
       tmt_upl_rv$flat_dfs <- lapply(seq_len(n), function(i)
         readr::read_delim(file_info$datapath[i],
-                        delim = if (grepl("\\.tsv$", file_info$name[i], ignore.case = TRUE)) "\t" else ",",
+                        # separator from the header line (tab, semicolon or comma), not the extension:
+                        # MaxQuant writes tab-separated .txt, Excel in some locales semicolon .csv
+                        delim = header_separator(tryCatch(
+                          readLines(file_info$datapath[i], n = 1L, warn = FALSE), error = function(e) "")),
                         col_types = readr::cols(.default = "c"),
                         show_col_types = FALSE)
       )
       tmt_upl_rv$flat_names       <- file_info$name
+      tmt_upl_rv$flat_paths       <- file_info$datapath   # OSMSS 4.0 (A8): read again, logged, at Summarize
       tmt_upl_rv$flat_n_files     <- n
       tmt_upl_rv$flat_mappings    <- vector("list", n)
       tmt_upl_rv$flat_current_idx <- 1L
@@ -316,11 +298,26 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
           showNotification(paste0("Could not read file: ", name), type = "error")
           next
         }
+        if (pd_is_tab_text(all_lines[1])) {
+          showNotification(paste0(name, ": ", PD_TAB_TEXT_MESSAGE), type = "error", duration = 20)
+          next
+        }
 
         all_lines <- collapse_multiline_csv(all_lines)
         parsed_files[[i]] <- parse_tmt_file_structure(all_lines, name)
 
         pf <- parsed_files[[i]]
+        .cf <- pf$conf_filter
+        if (isTRUE(.cf$applied) && (.cf$n_medium + .cf$n_low) > 0) {
+          logger(paste0("TMT Upload: '", name, "' - kept ", .cf$n_high,
+                        " High-confidence proteins; left out ", .cf$n_medium,
+                        " Medium and ", .cf$n_low, " Low"))
+          showNotification(paste0(name, ": ", .cf$n_medium + .cf$n_low,
+                                  " Medium- or Low-confidence proteins (", .cf$n_medium,
+                                  " Medium, ", .cf$n_low, " Low) were left out; ",
+                                  .cf$n_high, " High-confidence proteins kept."),
+                           type = "message", duration = 10)
+        }
         logger(paste0("TMT Upload: '", name, "' - ", length(pf$protein_idx), " proteins, ",
                       length(pf$pep_data_idx), " peptides, ", length(pf$abund_cols),
                       " channels (", paste(pf$plex_prefix, collapse = ","), ")"))
@@ -328,6 +325,11 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     })
 
     .do_finalize_upload(parsed_files)
+    # Protein Coverage reads the first file again for its Script (OSMSS 4.0, A8)
+    if (length(parsed_files) > 0 && !is.null(parsed_files[[1]])) rv$pd_raw_path <- file_info$datapath[1]
+    # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
+    tmt_upl_rv$input_src <- if (length(parsed_files) == n && !any(vapply(parsed_files, is.null, TRUE)))
+      list(format = "pd", paths = file_info$datapath, parsed = parsed_files) else NULL
   })
 
   # ── Flat peptide: return to the wizard ──
@@ -401,13 +403,21 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                                     ": check column mappings."), type = "error")
             ok <- FALSE; break
           }
-          parsed_files[[i]] <- parse_tmt_file_structure(mock_lines, tmt_upl_rv$flat_names[i])
+          # Converted from another program: its "High" labels are placeholders, not PD's
+          # protein FDR, so the High-confidence filter is neither applied nor reported.
+          parsed_files[[i]] <- parse_tmt_file_structure(mock_lines, tmt_upl_rv$flat_names[i],
+                                                        high_confidence_only = FALSE)
           pf <- parsed_files[[i]]
           logger(paste0("TMT Upload (flat): '", tmt_upl_rv$flat_names[i], "' — ",
                         length(pf$abund_cols), " channels"))
         }
       })
-      if (ok) .do_finalize_upload(parsed_files)
+      if (ok) {
+        .do_finalize_upload(parsed_files)
+        # OSMSS 4.0 (A8): the files are read again, as a logged step, at Summarize
+        tmt_upl_rv$input_src <- list(format = "flat", paths = tmt_upl_rv$flat_paths,
+                                     mappings = tmt_upl_rv$flat_mappings)
+      }
       # Success or failure, the mapping dialog is gone: bring the wizard back
       # (on failure the error notification is shown and the user can re-upload).
       .reopen_wizard_step3()
@@ -774,21 +784,57 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
                                    "otherwise OSMSS centers them as usual."),
         borderline     = tags$span(" Tick the box only if you know the values were normalized before upload."),
         not_normalized = tags$span(" OSMSS median centering is recommended (box unticked)."),
-        NULL))
+        NULL),
+      if (is.matrix(chk$log2_matrix))
+        tagList(tags$br(), actionLink("tmt_wiz_norm_look", tagList(icon("chart-line"), " Look at the data"), class = "small")),
+      uiOutput("tmt_wiz_norm_look_ui"))
   })
+
+  # "Look at the data" (B3): the plots behind the data check
+  tmt_norm_look <- reactiveVal(FALSE)
+  observeEvent(input$tmt_wiz_norm_look, tmt_norm_look(!isTRUE(tmt_norm_look())))
+  tmt_norm_look_qc <- reactive({
+    chk <- tmt_norm_check(); req(is.matrix(chk$log2_matrix))
+    qc_from_matrix(chk$log2_matrix, chk$groups)
+  })
+  output$tmt_wiz_norm_look_ui <- renderUI({ req(isTRUE(tmt_norm_look())); qc_wizard_look_ui("tmt_wiz_norm_look") })
+  output$tmt_wiz_norm_look_ref <- plotly::renderPlotly({ qc <- tmt_norm_look_qc(); req(qc); qc_plot_vs_reference(qc, "after") })
+  output$tmt_wiz_norm_look_box <- plotly::renderPlotly({ qc <- tmt_norm_look_qc(); req(qc); qc_plot_distributions(qc) })
 
   observeEvent(input$tmt_wiz_input_normalized, {
     tmt_upl_rv$input_normalized <- isTRUE(input$tmt_wiz_input_normalized)
   }, ignoreInit = TRUE)
 
   output$tmt_wiz_norm_step <- renderUI({
-    skip <- isTRUE(input$tmt_wiz_input_normalized %||% tmt_upl_rv$input_normalized)
+    .adv <- tmt_adv$get()
+    if (!is.null(.adv$normalization))
+      return(paste0(ADVANCED_NORM_LABELS[[.adv$normalization]], " of the protein values (advanced setting; ",
+                    "replaces the OSMSS median centering)"))
+    # "already normalized" is honoured on single-plex designs only (see apply_centering below)
+    skip <- identical(as.integer(tmt_upl_rv$design_option %||% 1L), 1L) &&
+            isTRUE(input$tmt_wiz_input_normalized %||% tmt_upl_rv$input_normalized)
     if (identical(tmt_upl_rv$analysis_route, "limma_qf"))
       if (skip) "No median centering in OSMSS (input reported as already normalized across channels)"
       else "Peptide-level column-wise median centering (before aggregation)"
     else
       if (skip) "No median centering in OSMSS (input reported as already normalized across channels)"
       else "Column-wise median centering (each channel shifted to the median of the channel medians)"
+  })
+
+  # Filter and imputation lines of the step list follow the advanced settings panel
+  output$tmt_wiz_filter_step <- renderUI({
+    .pct <- round(100 * (tmt_adv$get()$min_valid_frac %||% 0.5))
+    paste0("Global missingness filter: a protein is kept if at least ", .pct, "% of its channels ",
+           "are observed in at least one condition (the same protein set for every contrast)",
+           if (.pct != 50) " (advanced setting)" else "")
+  })
+  output$tmt_wiz_impute_step <- renderUI({
+    .imp <- tmt_adv$get()$imputation
+    if (identical(.imp, "knn"))
+      "k-nearest-neighbour imputation (k = 10) of proteins missing at most one value per condition (advanced setting)"
+    else if (identical(.imp, "minprob"))
+      "Left-censored imputation as in Perseus (draws from a down-shifted normal distribution) (advanced setting)"
+    else "No imputation (missing values stay missing; limma fits the observed values)"
   })
 
   .tmt_wiz_step6_summary_ui <- function() {
@@ -820,27 +866,15 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     # imputation in tmt_prepare_matrix_for_de(); the model in compute_tmt_de()
     # -> dia_limma_de(). Keep in step with those functions when they change.
     dopt <- as.integer(design_opt)
-    .filter_step <- tags$li(paste0(
-      "Global missingness filter: a protein is kept if at least 50% of its channels ",
-      "are observed in at least one condition (the same protein set for every contrast)"))
-    .impute_step <- tags$li(
-      if (identical(dopt, 1L))
-        paste0("k-NN imputation (k = 10) over all channels: values are filled only for ",
-               "proteins with at most 1 missing channel in every condition; other ",
-               "missing values stay missing and limma fits the observed values",
-               if (identical(route, "limma_qf"))
-                 "; cells whose reporter ions were present but non-positive are not filled"
-               else "")
-      else if (identical(dopt, 2L))
-        "No imputation (missing values stay missing; limma fits the observed values)"
-      else
-        paste0("k-NN imputation (k = 10) within each plex, for proteins with at least 50% ",
-               "of that plex's channels observed; other missing values stay missing"))
+    # Live lines (see tmt_wiz_filter_step / tmt_wiz_impute_step above): they follow the advanced settings.
+    .filter_step <- uiOutput("tmt_wiz_filter_step", container = tags$li)
+    # OSMSS 4.0: no k-NN by default on any design (compute_tmt_de(knn_imputation = FALSE)).
+    .impute_step <- uiOutput("tmt_wiz_impute_step", container = tags$li)
     .limma_step <- tags$li(paste0(
       "Limma DE: one model over all conditions",
       if (identical(dopt, 3L)) " plus a plex covariate" else "",
-      "; condition-level sample weights (arrayWeights by condition, estimated on ",
-      "proteins with no missing values, when at least 50 exist) \u2192 lmFit \u2192 ",
+      " (standard limma, every channel weighted equally unless the advanced setting asks ",
+      "for per-condition sample weights) \u2192 lmFit \u2192 ",
       "contrasts.fit \u2192 eBayes(trend = TRUE, robust = TRUE) \u2192 BH adjustment within ",
       "the selected contrast"))
     route_steps <- switch(route,
@@ -848,11 +882,8 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         tags$li("Zero and negative abundances \u2192 missing; log2 transformation"),
         if (!identical(dopt, 1L))
           tags$li("Plex coverage filter: a protein must be quantified in at least half of the plexes"),
-        if (identical(dopt, 1L)) uiOutput("tmt_wiz_norm_step", container = tags$li)
-        else tags$li(if (identical(dopt, 2L))
-          "Column-wise median centering, then IRS normalization (bridge-channel alignment across plexes)"
-        else
-          "Column-wise median centering (each channel shifted to the median of the channel medians)"),
+        if (!identical(dopt, 2L)) uiOutput("tmt_wiz_norm_step", container = tags$li)
+        else tags$li("Column-wise median centering, then IRS normalization (bridge-channel alignment across plexes)"),
         .filter_step, .impute_step, .limma_step
       ),
       limma_qf = tags$ol(class = "small mb-0",
@@ -915,7 +946,9 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
           route_steps
         )
       ),
-      tags$p(class = "small text-muted",
+      covariate_step_ui("tmt_wiz", note = "Enter one value per channel (bridge channels are left out)."),
+      advanced_settings_ui("tmt_wiz"),
+      tags$p(class = "small text-muted mt-2",
         "Click Summarize to process your data. Once complete, the ",
         tags$strong("Done"), " button will turn green."),
       actionButton("tmt_wiz_summarize_btn",
@@ -924,6 +957,30 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
       uiOutput("tmt_wiz_summarize_status")
     )
   }
+
+  # ── Covariates (shared step, global.R): biological channels, keyed by column ──
+  .tmt_cov_ann <- function() {
+    a <- tmt_upl_rv$annotation_map
+    if (is.null(a)) return(NULL)
+    a[!is.na(a$Condition) & nzchar(a$Condition) & !a$Condition %in% "Norm", , drop = FALSE]
+  }
+  tmt_cov <- covariate_step_server(input, output, "tmt_wiz",
+    samples_fn = function() { a <- .tmt_cov_ann(); if (is.null(a)) character(0) else a$ColumnName },
+    cond_fn    = function() { a <- .tmt_cov_ann(); if (is.null(a)) character(0) else a$Condition },
+    labels_fn  = function() { a <- .tmt_cov_ann(); a$BioReplicate %||% a$ColumnName },
+    # plex-as-covariate design: the plex term is in the model too
+    other_cols_fn = function() {
+      a <- .tmt_cov_ann()
+      if (identical(as.integer(tmt_upl_rv$design_option), 3L) && !is.null(a) &&
+          length(unique(a$Mixture)) >= 2)
+        stats::model.matrix(~ factor(a$Mixture))[, -1, drop = FALSE] else NULL
+    })
+  isolate(rv$on_experiment_reset)(function() tmt_cov$set(list()))
+
+  # ── Advanced settings (shared panel, global.R) ──
+  tmt_adv <- advanced_settings_server(input, output, "tmt_wiz",
+    route_fn = function() if (identical(as.integer(tmt_upl_rv$design_option %||% 1L), 2L)) "tmt_bridge" else "tmt")
+  isolate(rv$on_experiment_reset)(function() tmt_adv$set(list()))
 
   # ── Wizard title bar ──
   output$tmt_wiz_modal_title <- renderUI({
@@ -1053,12 +1110,18 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
   # =========================================================================
 
   observeEvent(input$tmt_wiz_open, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(tmt_cov$get()) && length(tmt_upl_rv$limma_cache$covariates)) tmt_cov$set(tmt_upl_rv$limma_cache$covariates)
+    if (is.null(tmt_adv$get()) && !is.null(tmt_upl_rv$limma_cache$advanced)) tmt_adv$set(advanced_store_from(tmt_upl_rv$limma_cache$advanced))
     tmt_upl_rv$wizard_step       <- 1L
     tmt_upl_rv$wizard_modal_open <- TRUE
     showModal(.tmt_wiz_build_modal())
   })
 
   observeEvent(input$tmt_wiz_reopen, {
+    # Show the covariates and advanced settings of the summary in memory (loaded or earlier)
+    if (!length(tmt_cov$get()) && length(tmt_upl_rv$limma_cache$covariates)) tmt_cov$set(tmt_upl_rv$limma_cache$covariates)
+    if (is.null(tmt_adv$get()) && !is.null(tmt_upl_rv$limma_cache$advanced)) tmt_adv$set(advanced_store_from(tmt_upl_rv$limma_cache$advanced))
     tmt_upl_rv$wizard_step       <- 1L
     tmt_upl_rv$wizard_modal_open <- TRUE
     showModal(.tmt_wiz_build_modal())
@@ -1162,6 +1225,30 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
   # Done — mark wizard complete, set rv$data_source, clear other caches
   observeEvent(input$tmt_wiz_close, {
+    if (!is.null(tmt_upl_rv$limma_cache) &&
+        !advanced_same(tmt_upl_rv$limma_cache$advanced, tmt_adv$get())) {
+      showNotification("The advanced settings changed after summarizing. Please click Summarize Data again.",
+                       type = "warning", duration = 10)
+      return()
+    }
+    .ck <- tmt_cov$check()
+    if (!is.null(.ck) && !isTRUE(.ck$ok)) {
+      showNotification(paste("Covariates:", paste(.ck$errors, collapse = " ")), type = "warning", duration = 10)
+      return()
+    }
+    # Covariates travel with the summary (keyed by channel column); no re-summarizing needed
+    if (!is.null(tmt_upl_rv$limma_cache)) {
+      # OSMSS 4.0 (A8): logged as "covariates", from the summary the wizard made
+      .base <- tmt_upl_rv$limma_cache
+      .base$covariates <- NULL
+      .lc <- osmss_step(rv, "tmt_step_log", "covariates", "osmss_set_covariates",
+        args = list(cache = .base, covariates = if (!is.null(.ck)) tmt_cov$get() else NULL),
+        from = list(cache = osmss_ref("finish")))
+      tmt_upl_rv$limma_cache <- .lc
+      rv$tmt_limma_cache     <- .lc
+      if (length(.lc$covariates))
+        logger(paste0("TMT Wizard: covariates ", paste(vapply(.lc$covariates, `[[`, "", "name"), collapse = ", ")))
+    }
     removeModal()
     tmt_upl_rv$wizard_modal_open <- FALSE
     tmt_upl_rv$wizard_completed  <- TRUE
@@ -1225,13 +1312,29 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
 
     logger(paste0("TMT Wizard: Starting async summarization (route=", route,
                   if (!apply_centering) ", median centering skipped: input reported as normalized" else "", ")"))
-    show_async_overlay(session,
-                       label  = paste0("TMT summarization (", route, ")"),
-                       detail = "Please wait...")
-    tmt_wiz_cancelled(FALSE)
+    # OSMSS 4.0 (A8): the uploaded files are read again as the first logged
+    # step and summarized from that, so the Script tab gives what ran. Without
+    # them (files synced from another TMT page), the old way, not logged.
+    .files <- tmt_upl_rv$files
+    .src   <- tmt_upl_rv$input_src
+    rv$tmt_step_log <- NULL
+    if (!is.null(.src) && length(.src$paths) && all(file.exists(.src$paths))) {
+      .rd <- withProgress(message = "Reading the uploaded file(s)...", value = 0.3, tryCatch(osmss_run_read(id = "read", fn = "tmt_read_files", path = .src$paths,
+        role = if (identical(.src$format, "pd")) "Proteome Discoverer TMT export (.csv)"
+               else "TMT peptide table from other software",
+        file_arg = "file_paths", args = list(format = .src$format, mappings = .src$mappings),
+        logger = logger,
+        # PD files were parsed at upload by the same calls as tmt_read_files(); only their
+        # names differ ("file i" in the record), so that parse is reused, not read again.
+        precomputed = if (identical(.src$format, "pd") && length(.src$parsed) == length(.src$paths))
+          tmt_disambiguate_plex_files(Map(function(p, i) { p$name <- paste0("file ", i); p },
+                                          .src$parsed, seq_along(.src$parsed)), function(...) invisible(NULL))),
+        error = function(e) { logger(paste0("TMT Wizard: logged read failed: ", e$message)); NULL }))
+      if (!is.null(.rd)) { rv$tmt_step_log <- .rd$log; .files <- .rd$result }
+    }
     tmt_wiz_task$invoke(
       route             = route,
-      files             = tmt_upl_rv$files,
+      files             = .files,
       annotation_map    = tmt_upl_rv$annotation_map,
       design_opt        = tmt_upl_rv$design_option,
       wizard_data_level = tmt_upl_rv$wizard_data_level,
@@ -1281,14 +1384,19 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
         # Recorded so an imported bundle reports the setting it was built with,
         # rather than whatever the current default happens to be.
         shared_peptides = lc$shared_peptide_handling %||% tmt_upl_rv$shared_peptides,
+        # OSMSS 4.0 (A8): the steps that made the summary, for the Script tab
+        step_log       = rv$tmt_step_log,
         exported_at    = Sys.time()
       )
       bundle$pca_thumbnail <- make_pca_thumbnail(bundle)
       bundle$n_features    <- count_bundle_features(bundle)
       rds_path     <- file.path(tempdir(), paste0(base, ".rds"))
       preview_path <- file.path(tempdir(), paste0(base, ".preview.rds"))
+      # OSMSS 4.0: every saved experiment records the version that made it
+      bundle$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(bundle, rds_path)
       preview <- save_prerun_preview(bundle, paste0(base, ".rds"), logger)
+      preview$osmss_version <- osmss_save_version(rv$provenance, "protein")
       saveRDS(preview, preview_path)
       osmss_zip(file, c(rds_path, preview_path))
       unlink(c(rds_path, preview_path))
@@ -1329,28 +1437,13 @@ server_tmt_upload <- function(input, output, session, rv, logger) {
     rv$tmt_conditions            <- bundle$conditions
     rv$tmt_design_option         <- bundle$design_option
     rv$tmt_limma_cache           <- bundle$limma_cache
+    rv$tmt_step_log              <- bundle$step_log   # OSMSS 4.0 (A8); NULL in older saves
     
     # 3. Reconstruct the legacy tmt_master_cache for Trend Clusters
     if (!is.null(bundle$limma_cache)) {
       res        <- bundle$limma_cache
-      ann_mc     <- res$annotation_map
-      pm_mc      <- res$protein_matrix
-      bio_ann_mc <- ann_mc[!is.na(ann_mc$Condition) & 
-                             !ann_mc$Condition %in% "Norm", , drop = FALSE]
-      shared_mc  <- intersect(bio_ann_mc$ColumnName, colnames(pm_mc))
-      
-      if (length(shared_mc) > 0) {
-        pld_mc <- do.call(rbind, lapply(shared_mc, function(ch) {
-          row_mc <- bio_ann_mc[bio_ann_mc$ColumnName == ch, , drop = FALSE]
-          data.frame(
-            Protein          = rownames(pm_mc),
-            Condition        = row_mc$Condition,
-            BioReplicate     = row_mc$BioReplicate,
-            Abundance        = pm_mc[, ch],
-            Run              = row_mc$Mixture,   
-            stringsAsFactors = FALSE
-          )
-        }))
+      pld_mc     <- tmt_protein_level_data(res)   # global.R
+      if (!is.null(pld_mc)) {
         rv$tmt_master_cache        <- list(ProteinLevelData = pld_mc)
         rv$tmt_master_cache_design <- res$design_option
         rv$tmt_master_cache_ann    <- res$annotation_map
