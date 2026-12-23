@@ -142,7 +142,7 @@ if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocMana
   - `BiocManager` picks the Bioconductor release that matches your R version and installs CRAN and Bioconductor packages together.
   - `msigdbr` downloads the MSigDB gene sets for GSEA the first time you use them.
 - **Missing packages:** if an optional package fails to install, OSMSS still starts. The module that needs it shows a message naming the missing package.
-- **To reproduce the manuscript's package versions exactly,** restore the lockfile instead. `renv.lock` records the release environment: R 4.6.1, Bioconductor 3.23 and 246 packages. From an R session in the OSMSS folder:
+- **To reproduce the manuscript's package versions exactly,** restore the lockfile instead. `renv.lock` records the environment of the OSMSS 4.0 release and its benchmarks: R 4.6.2, Bioconductor 3.24 and 251 packages (limma 4.0.0). From an R session in the OSMSS folder:
 
   ```r
   install.packages("renv")
