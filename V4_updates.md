@@ -60,7 +60,9 @@ workflows used for 3.1.
 - **Presence/absence results are marked "for hypothesis generation".** These proteins are chosen by their missing
   values and then tested on them, so confirm them with an independent measurement.
 - **Normalization check.** The check that tells whether your data were already normalized now also looks for
-  intensity-dependent differences, and gives its verdict where it was calibrated (DIA protein data).
+  intensity-dependent differences. Its thresholds were calibrated on DIA protein data and checked on other data, so
+  treat its verdict as a hint: the setting read from your files (or your own answer) decides. The QC page gives the
+  verdict for DIA protein data and the number alone for other data.
 
 ## What has not changed
 
